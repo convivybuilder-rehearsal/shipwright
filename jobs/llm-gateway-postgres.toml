@@ -1,0 +1,33 @@
+name = "llm-gateway-postgres"
+description = "Runs the model gateway's own Postgres cluster, under the Bosun's shared account, so the gateway's virtual keys and spend tracking survive a restart. Off by default; bin/stand-up-gateway builds the cluster and this launcher before enabling it."
+label = "com.convivy.llm-gateway-postgres"
+command = ["{home}/.local/libexec/llm-gateway-postgres-run.sh"]
+platforms = ["macos", "linux"]
+scope = "system"
+# The account the gateway runs as. `account-only` leaves this job out under
+# `--single-account`, where the operator's own database serves the gateway.
+account = "bosun"
+account-macos = "_bosun"
+account-only = true
+enabled-by-default = false
+
+# `bin/stand-up-gateway` writes the launcher here once the database is ready.
+directories = ["{home}/.local/libexec"]
+
+# The launcher turns SIGTERM into a fast shutdown, which still writes a checkpoint.
+stop-timeout-seconds = 30
+
+[log]
+stdout = "{state}/llm-gateway-postgres.log"
+stderr = "{state}/llm-gateway-postgres.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+
+[restart]
+policy = "always"
+delay-seconds = 10

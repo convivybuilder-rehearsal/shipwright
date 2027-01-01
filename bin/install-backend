@@ -136,6 +136,11 @@ REPOSITORIES = ("library", "agent-platform", "convivy-orient", "write-better")
 # (`default_ref_for`, or an explicit --ref).
 TAGGED_REPOSITORIES = tuple(name for name in REPOSITORIES if name != "write-better")
 
+# **NAMES THE LIBRARY FOR `DEPLOYED_COMMIT` BELOW, NEVER A PATH.** `REPOSITORIES`
+# lists it by this same string, which is what `Placement.name` carries into
+# `install_one` regardless of where an operator's checkouts happen to live.
+LIBRARY_REPOSITORY = "library"
+
 
 @dataclass(frozen=True)
 class Component:
@@ -243,6 +248,14 @@ STAMP = ".installed-by-install-backend"
 # this directory".
 MARKER = ".built-by-install-backend"
 
+# **THE COMMIT THE LIBRARY'S OWN `/health` REPORTS.** The Library's deploy area
+# carries no `.git` — `export_tree` reads a ref into a tar rather than copying a
+# checkout — so `git rev-parse HEAD` there finds nothing, and absent this file
+# the Library falls back to reporting no commit at all, which is what it has
+# always done. Written beside `STAMP`, into the Library's area alone, naming
+# the same commit the stamp does.
+DEPLOYED_COMMIT = "DEPLOYED_COMMIT"
+
 # Production dependencies only. `requirements-dev.txt` carries test and lint
 # tooling, and a deploy area is not where anything is tested.
 REQUIREMENTS = "requirements.txt"
@@ -262,6 +275,17 @@ LOCKFILES = {
 
 def lockfile_for(name: str) -> str:
     return LOCKFILES.get(name, DEFAULT_LOCKFILE)
+
+
+# **HASH-PINNED SETUPTOOLS, FOR THE ONE CASE A `--no-binary` LOCKFILE LINE
+# NEEDS A BUILD TOOL THE VENV MAY NOT CARRY.** See the comment on the
+# `--no-build-isolation` pip call in `_fill_venv`: a package a lockfile
+# exempts from `--only-binary` builds from sdist with the venv's OWN
+# setuptools, which `ensurepip` puts in a 3.11 venv and leaves out of a 3.12
+# one. Ships beside this file, so it resolves the same way from an operator
+# clone and from the root-owned tree `install-privileged` extracts with
+# `git archive` — both lay `bin/` out identically.
+BUILD_TOOLS_LOCK = Path(__file__).resolve().parent / "install-backend-build-tools.lock.txt"
 
 
 class Refused(Exception):
@@ -498,12 +522,22 @@ def escapes(path: str) -> bool:
     return path == ".." or path.startswith("../") or os.path.isabs(path)
 
 
-def checked_members(members: list[tarfile.TarInfo]) -> list[tarfile.TarInfo]:
+def checked_members(members: list[tarfile.TarInfo],
+                    reserved: tuple[str, ...] = ()) -> list[tarfile.TarInfo]:
     """Every archive entry, or a refusal naming the first one that is wrong.
 
-    **This exists because `filter="data"` is unavailable on the platform this
-    installer targets** — Ubuntu 22.04's `python3.11` package is 3.11.0rc1 and
-    the filter landed in 3.11.4, so passing it raises `TypeError` there.
+    `reserved` names further files this command itself writes into the area
+    being built, beyond `STAMP` and `MARKER`, which every placement refuses
+    regardless of `reserved`: `install_one` passes `DEPLOYED_COMMIT` only
+    while placing the Library, since that is the only area this writes it
+    into.
+
+    **This exists because `filter="data"` is unavailable on a supported
+    platform's own interpreter.** Debian 12's root steps run under its stock
+    `/usr/bin/python3`, 3.11.2, and the filter landed in 3.11.4, so passing it
+    there raises `TypeError`; Ubuntu 22.04's `python3.11` package, still
+    reachable through the explicit-interpreter fallback on an unsupported
+    machine, is the same release predating it (3.11.0rc1).
 
     **IT IS NOT THE WHOLE OF WHAT `data` DOES, AND AN EARLIER VERSION CLAIMED IT
     WAS.** A reviewer took that claim apart, and the useful part is that
@@ -574,7 +608,8 @@ def checked_members(members: list[tarfile.TarInfo]) -> list[tarfile.TarInfo]:
         # nothing: the predicate was run over `git ls-tree` in all four
         # shipping repositories and refuses nothing in any of them.
         folded = name.casefold()
-        if (folded in (STAMP.casefold(), MARKER.casefold())
+        if (folded in (STAMP.casefold(), MARKER.casefold(),
+                      *(r.casefold() for r in reserved))
                 or Path(folded).parts[:1] == (".venv",)):
             raise Refused(
                 f"refusing an archive that carries {name}, which is a name this "
@@ -644,8 +679,11 @@ def check_destination(into: Path, root: str, member: tarfile.TarInfo) -> str:
 
 
 def export_tree(repo: Path, commit: str, into: Path,
-                subtree: str | None = None) -> int:
+                subtree: str | None = None,
+                reserved: tuple[str, ...] = ()) -> int:
     """`repo` at `commit`, extracted into `into`. Returns the file count.
+
+    `reserved` is passed straight to `checked_members`.
 
     `git archive` reads tracked blobs at a ref and nothing else, so an ignored
     file cannot reach a deploy area even when it is sitting in the working tree
@@ -679,13 +717,16 @@ def export_tree(repo: Path, commit: str, into: Path,
                 f"could not archive {repo.name} at {said}: "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return extract_checked(archive, into)
+        return extract_checked(archive, into, reserved)
 
 
-def export_from_tree(source: Path, into: Path) -> int:
+def export_from_tree(source: Path, into: Path,
+                     reserved: tuple[str, ...] = ()) -> int:
     """`source`, a root-owned extracted tree with no `.git`, tarred and
     extracted into `into` through the same checks `export_tree` runs on a
     `git archive`. Returns the file count.
+
+    `reserved` is passed straight to `checked_members`.
 
     **Written into a tar here, rather than copied, so there is one extraction
     rather than two.** `checked_members` and `check_destination` read a
@@ -704,24 +745,30 @@ def export_from_tree(source: Path, into: Path) -> int:
         with tarfile.open(archive, "w") as tar:
             for child in sorted(source.iterdir()):
                 tar.add(child, arcname=child.name)
-        return extract_checked(archive, into)
+        return extract_checked(archive, into, reserved)
 
 
-def extract_checked(archive: Path, into: Path) -> int:
+def extract_checked(archive: Path, into: Path,
+                    reserved: tuple[str, ...] = ()) -> int:
     """`archive`, already built by `export_tree` or `export_from_tree`,
     extracted into `into`. Returns the file count.
 
     The one extraction loop both call, so `checked_members`, the pre-write
     `check_destination` and the final realpath sweep run identically whether
     the tar came from `git archive` or from a root-owned tree with no `.git`.
+
+    `reserved` is passed straight to `checked_members`.
     """
     root = os.path.realpath(into)
     with tarfile.open(archive) as tar:
-        members = checked_members(tar.getmembers())
-        # `filter="data"` IS NOT AVAILABLE ON THE PLATFORM THIS TARGETS.
-        # Ubuntu 22.04's `python3.11` package is 3.11.0rc1 — measured in a
-        # container — and the filter was backported in 3.11.4, so passing
-        # it there raises `TypeError`. It is applied where it exists, as a
+        members = checked_members(tar.getmembers(), reserved)
+        # `filter="data"` IS NOT AVAILABLE ON A SUPPORTED PLATFORM'S OWN
+        # INTERPRETER. Debian 12's stock `/usr/bin/python3` is 3.11.2 —
+        # measured in a container — and the filter was backported in 3.11.4,
+        # so passing it there raises `TypeError`; Ubuntu 22.04's `python3.11`
+        # package, still reachable through the explicit-interpreter fallback
+        # on an unsupported machine, is the same release predating it
+        # (3.11.0rc1). It is applied where it exists, as a
         # bonus rather than as the control.
         supports_filter = "filter" in inspect.signature(tarfile.TarFile.extract).parameters
         for member in members:
@@ -787,8 +834,11 @@ def extract_checked(archive: Path, into: Path) -> int:
 
 
 def export_extra(repo: Path, commit: str, paths: tuple[str, ...],
-                 into: Path) -> int:
+                 into: Path, from_tree: bool = False) -> int:
     """Blobs from `paths` at `commit`, written into `into` by basename.
+
+    With `from_tree`, `repo` is a root-owned extracted tree, and each file is
+    read from it directly.
 
     **READ WITH `git show`, NOT EXTRACTED FROM AN ARCHIVE, AND THE DIFFERENCE IS
     WHERE THE NAME COMES FROM.** `checked_members` exists because an archive's
@@ -813,16 +863,26 @@ def export_extra(repo: Path, commit: str, paths: tuple[str, ...],
                 f"refusing to place {path}: {name} is already in {repo.name}'s "
                 f"exported subtree, so one of the two would silently win"
             )
-        result = subprocess.run(
-            ["git", "-C", str(repo), "show", f"{commit}:{path}"],
-            capture_output=True, check=False,
-        )
-        if result.returncode != 0:
-            raise Refused(
-                f"{repo.name} at {commit[:9]} has no {path}, which this "
-                f"component needs beside its own files: "
-                f"{result.stderr.decode(errors='replace').strip()}"
+        if from_tree:
+            try:
+                data = (repo / path).read_bytes()
+            except OSError as exc:
+                raise Refused(
+                    f"{repo.name} has no {path}, which this component needs "
+                    f"beside its own files: {exc.strerror}"
+                ) from exc
+        else:
+            result = subprocess.run(
+                ["git", "-C", str(repo), "show", f"{commit}:{path}"],
+                capture_output=True, check=False,
             )
+            if result.returncode != 0:
+                raise Refused(
+                    f"{repo.name} at {commit[:9]} has no {path}, which this "
+                    f"component needs beside its own files: "
+                    f"{result.stderr.decode(errors='replace').strip()}"
+                )
+            data = result.stdout
         # **THE MODE IS SET AT CREATION, NOT INHERITED FROM THE UMASK**, which
         # is what `checked_members` already guarantees for everything arriving
         # through the archive: "Without this the same command produces a
@@ -849,7 +909,7 @@ def export_extra(repo: Path, commit: str, paths: tuple[str, ...],
         # enforced by the syscall.
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
-            os.write(fd, result.stdout)
+            os.write(fd, data)
         finally:
             os.close(fd)
         # `os.open`'s mode argument is itself masked by the umask, so the file
@@ -1065,6 +1125,37 @@ def seeded_registry(seed: str, knowledge: str) -> str:
     return json.dumps(data, indent=2) + "\n"
 
 
+def renamed_library_row(text: str, knowledge: str) -> tuple[str, str | None]:
+    """A kept registry with its `library` row renamed to the origin's
+    repository, when that row names the local repository alone and the origin
+    names another one.
+
+    Returns the registry text and a sentence for the install's report line, or
+    the text unchanged and None. A local origin's own repository name is the
+    row's correct value, so nothing changes there. A row naming more than one
+    repository is left alone and reported, since which entry the origin
+    replaces is not something this can know. Every other row and every other
+    field of the `library` row is kept."""
+    if knowledge == LOCAL_REMOTE_NAME:
+        return text, None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text, None
+    row = data.get("library") if isinstance(data, dict) else None
+    repos = row.get("repos") if isinstance(row, dict) else None
+    if not isinstance(repos, list) or repos == [knowledge]:
+        return text, None
+    if len(repos) == 1 and repos[0] == LOCAL_REMOTE_NAME:
+        row["repos"] = [knowledge]
+        return (json.dumps(data, indent=2) + "\n",
+                f"library row renamed from {LOCAL_REMOTE_NAME} to {knowledge}")
+    if len(repos) > 1:
+        return text, (f"library row names {len(repos)} repositories, more than "
+                      f"one, so it was left unchanged and not renamed to {knowledge}")
+    return text, None
+
+
 def builder_root(given: Path | None, home: Path,
                  staged: Path | None = None) -> Path | None:
     """The Builder root: `--root`, else what `builder-root` prints, else None.
@@ -1107,9 +1198,10 @@ def choose_registry(staging: Path, area: Path, install_repo: Path | None,
     for the install's report line, and the text chosen (None when there is
     none to give).
 
-    `knowledge` is asked only when the seed is used, so an update, or an
-    install from a tree carrying its own registry, never reads the remote. It
-    is given `staging`, the one tree whose `builder-root` it may run.
+    `knowledge` is asked when the seed is used and when a kept registry's
+    `library` row may still name the local repository, so an install from a
+    tree carrying its own registry never reads the remote. It is given
+    `staging`, the one tree whose `builder-root` it may run.
 
     **`seed_registry` IS FOR AN ADOPTER INSTALLING FROM SOURCE**, which until Builder is
     public is every adopter. The source repository tracks Convivy's own
@@ -1149,8 +1241,21 @@ def choose_registry(staging: Path, area: Path, install_repo: Path | None,
     text = kept if kept is not None else seed
     if text is not None:
         if kept is not None:
-            return (f"registry kept from {source}, not the tree's" if dropped
-                     else f"registry kept from {source}"), text
+            note = (f"registry kept from {source}, not the tree's" if dropped
+                    else f"registry kept from {source}")
+            if knowledge is not None:
+                try:
+                    name = knowledge(staging)
+                except Refused:
+                    # An origin that is not a GitHub repository this can read
+                    # (a local path, or none) leaves a kept registry as it
+                    # was, rather than refusing an update that worked before.
+                    name = None
+                if name is not None:
+                    kept, renamed = renamed_library_row(kept, name)
+                    if renamed is not None:
+                        note = f"{note}; {renamed}"
+            return note, kept
         unusable = (
             (area / REGISTRY).exists() or (area / REGISTRY).is_symlink()
             or (install_repo is not None
@@ -1388,6 +1493,25 @@ def build_venv(tree: Path, python: str, name: str, venv: Path | None = None,
     return f"{len(frozen.splitlines())} package(s) from {lockfile_name}"
 
 
+def _lockfile_needs_no_binary(lockfile: Path) -> bool:
+    """Whether `lockfile` exempts a package from `--only-binary` with its own
+    `--no-binary <name>` line (convivy-orient's lock has one, for `http_ece`,
+    which ships no wheel)."""
+    return re.search(r"(?m)^\s*--no-binary\b", lockfile.read_text(encoding="utf-8")) is not None
+
+
+def _venv_has_setuptools(venv: Path) -> bool:
+    """Whether the venv at `venv` can import setuptools, asked of ITS OWN
+    interpreter rather than the one that built it: a venv does not inherit
+    the outer interpreter's packages, so what `ensurepip` bootstrapped in is
+    what decides this, and that is a 3.11 venv but not a 3.12 one."""
+    try:
+        run(str(venv / "bin" / "python"), "-c", "import setuptools")
+    except Refused:
+        return False
+    return True
+
+
 def _fill_venv(tree: Path, venv: Path, python: str, program: Path | None,
                lockfile: Path, out_of_tree: bool) -> None:
     """Create the venv at `venv` and install `lockfile` into it, hash-checked.
@@ -1430,12 +1554,14 @@ def _fill_venv(tree: Path, venv: Path, python: str, program: Path | None,
     # development checkout into the deploy venv, which is precisely the
     # rule 4 failure this whole file exists to prevent.
     #
-    # **`--require-hashes`, AND NO OTHER `pip` CALL PRECEDES IT.** Every
+    # **`--require-hashes`, AND NO UNHASHED `pip` CALL PRECEDES IT.** Every
     # package this installs, `pip` included by `ensurepip` inside `python -m
     # venv`, has to come from something this venv already trusted before the
     # install ran — never a `pip install --upgrade pip` or a setuptools/wheel
     # bootstrap run unpinned ahead of the lockfile, which would be exactly the
     # unhashed install this whole change exists to remove, one step earlier.
+    # The hash-pinned setuptools install below, when it runs, is `--require-
+    # hashes` itself, so it does not reopen this.
     #
     # **`--only-binary :all:` AND `--no-build-isolation` BESIDE IT**, because
     # `--require-hashes` checks only what the lockfile names. When a wheel's
@@ -1445,8 +1571,10 @@ def _fill_venv(tree: Path, venv: Path, python: str, program: Path | None,
     # the fallback. A package that ships no wheel is exempted in its own
     # lockfile with a `--no-binary <name>` line (convivy-orient's `http_ece`),
     # and `--no-build-isolation` then builds it with the venv's own setuptools,
-    # which a Python 3.11 venv carries and a 3.12 one does not; on 3.12 that
-    # build fails here rather than reaching the index.
+    # which a Python 3.11 venv carries and a 3.12 one does not. **HANDLED
+    # BELOW**: on a venv with no setuptools, a hash-pinned wheel of it is
+    # installed first, with the same `--require-hashes --only-binary :all:`
+    # safety, from `BUILD_TOOLS_LOCK` rather than the index.
     #
     # **`--no-deps`, BECAUSE A LOCKFILE ALREADY NAMES EVERY PACKAGE AND THE
     # RESOLVER CAN ONLY MISREAD IT.** The pip 23.0.1 that Debian 12's Python 3.11
@@ -1455,6 +1583,10 @@ def _fill_venv(tree: Path, venv: Path, python: str, program: Path | None,
     # separately, and that pip's hash mode treats the extra as an unpinned
     # requirement. Skipping resolution also skips what caught a package missing
     # from the lockfile, so `pip check` below takes that job.
+    if _lockfile_needs_no_binary(lockfile) and not _venv_has_setuptools(venv):
+        run(str(pip), "install", "--quiet", "--disable-pip-version-check",
+            "--require-hashes", "--no-deps", "--only-binary", ":all:",
+            "-r", str(BUILD_TOOLS_LOCK), cwd=tree)
     run(str(pip), "install", "--quiet", "--disable-pip-version-check",
         "--require-hashes", "--no-deps", "--only-binary", ":all:",
         "--no-build-isolation", "-r", str(lockfile), cwd=tree)
@@ -1497,11 +1629,13 @@ def read_stamp(area: Path) -> dict | None:
         # **`RecursionError` IS A `RuntimeError`, NOT A `ValueError`**, so the
         # tuple above missed it and deeply nested JSON — `[` two hundred
         # thousand times — came out of `json.loads` as a traceback. Measured on
-        # 3.9.6 (stock macOS), 3.10.12 and 3.11.0rc1 (Ubuntu 22.04's two),
-        # 3.10.21, 3.11.16, 3.12.13, 3.13.15, 3.14.5 and 3.14.7: EVERY ONE
-        # raises it. **THE FIRST THREE ARE THE INTERPRETERS THIS FILE NAMES AS
-        # TARGETS ELSEWHERE, so a list that omits them cannot support a claim
-        # about what this command supports** — which is the shape a version
+        # 3.9.6 (stock macOS), 3.10.12 and 3.11.0rc1 (an old Ubuntu's stock
+        # `python3` and its `python3.11` package, the latter still reachable
+        # through the explicit-interpreter fallback on an unsupported
+        # machine), 3.10.21, 3.11.16, 3.12.13, 3.13.15, 3.14.5 and 3.14.7:
+        # EVERY ONE raises it. **THE FIRST THREE ARE INTERPRETERS THIS FILE
+        # MEASURES ELSEWHERE TOO, so a list that omits them cannot support a
+        # claim about what this command supports** — which is the shape a version
         # number takes when it is repeated from a message rather than run. Each
         # was measured, because a wrong one here would invite a later reader to
         # drop this handler as interpreter-specific.
@@ -1510,6 +1644,65 @@ def read_stamp(area: Path) -> dict | None:
         # than a crash — a hole in it made every run and every `--status`
         # fail until the file was removed by hand.
         return {"unreadable": True}
+
+
+def write_deployed_commit(area: Path, commit: str) -> None:
+    """`DEPLOYED_COMMIT`, written into the Library's own `area`, naming the
+    commit currently placed there.
+
+    Called after every `install_one` outcome that leaves the Library's area
+    serving `commit` — a fresh placement, a venv-only rebuild, an area
+    already current, and one just restored from a crashed run's parked
+    copy — so every one of those leaves `/health` able to name it. A no-op
+    when `DEPLOYED_COMMIT` already holds exactly this line, so calling it
+    against an area nothing else is touching does not move its modification
+    time.
+
+    **Refuses to replace an entry at `DEPLOYED_COMMIT` that is not a regular
+    file**, a symlink or a directory, the same as `checked_members` refuses a
+    tracked entry of that name in an incoming archive: a name this installer
+    writes into the deploy area itself is not the tar's, or an existing
+    area's, to redirect.
+
+    **Written to a fresh temporary name in `area` and renamed into place,
+    never opened for write at `DEPLOYED_COMMIT` itself.** `tempfile.mkstemp`
+    opens that name with `O_CREAT|O_EXCL`, and adds `O_NOFOLLOW` where the
+    platform has it, so it cannot be made to open through an existing
+    symlink; `os.replace` then replaces whatever directory entry sits at
+    `DEPLOYED_COMMIT` without following it, so the rename cannot land through
+    one either, and is what makes the swap atomic on both the Library's own
+    platform and the one Builder ships on. A reader of `/health` mid-write —
+    the whole reason this file exists — sees either the line this wrote or
+    the line from whatever placement came before, never half of one.
+    """
+    dest = area / DEPLOYED_COMMIT
+    line = f"commit: {commit}\n"
+    try:
+        existing = dest.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
+        raise Refused(
+            f"refusing to write {dest}: an entry already there is not a "
+            f"regular file"
+        )
+    if existing is not None and dest.read_text(encoding="utf-8") == line:
+        return
+    fd, tmp_name = tempfile.mkstemp(dir=area, prefix=f".{DEPLOYED_COMMIT}.")
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+        # Mode set at creation, the same reason `export_extra` gives:
+        # `mkstemp` creates at 0600 regardless of umask, narrower than every
+        # other file this command places.
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def ours_to_remove(path: Path) -> bool:
@@ -1803,6 +1996,15 @@ def install_one(name: str, source: Path, area: Path, ref: str,
             detail = (f"code at {commit[:9]} but its venv was built on {built_on} "
                       f"and --python is {asked} — rebuilding")
         elif venv_present() or not (area / REQUIREMENTS).is_file():
+            # **WRITTEN HERE TOO, NOT ONLY ON A FRESH PLACEMENT.** This is the
+            # outcome every machine already serving the Library hits on the
+            # first run after this file starts being written, since its
+            # commit has not moved — and `write_deployed_commit` is a no-op
+            # once the line is already right, so a truly unchanged run still
+            # touches nothing on disk. Skipped under `--dry-run`, which must
+            # predict without writing.
+            if name == LIBRARY_REPOSITORY and not dry_run:
+                write_deployed_commit(area, commit)
             return "unchanged", f"already serving {commit[:9]}"
         else:
             # The code is current and the interpreter is missing, which is half
@@ -1911,6 +2113,14 @@ def install_one(name: str, source: Path, area: Path, ref: str,
             # as "unchanged", the closing line read "nothing changed; every area
             # was already current", which is the one sentence an operator would
             # use to decide they need not look.
+            #
+            # **WRITTEN HERE TOO**, for the same reason as the "unchanged" case
+            # above: this leaves `area` serving `commit` without having gone
+            # through the placement below that would otherwise write it.
+            # `dry_run` has already returned above, so this point is only
+            # reached by a run that is actually restoring the parked copy.
+            if name == LIBRARY_REPOSITORY:
+                write_deployed_commit(area, commit)
             return "restored", f"restored and now serving {commit[:9]}"
     if staging.exists():
         remove_ours(staging)
@@ -1933,18 +2143,22 @@ def install_one(name: str, source: Path, area: Path, ref: str,
         f"replace this directory; delete it and the command will refuse.\n",
         encoding="utf-8",
     )
+    # **ONLY THE LIBRARY'S OWN SOURCE TREE IS CHECKED FOR `DEPLOYED_COMMIT`.**
+    # This command never writes that name into any other area, so refusing it
+    # elsewhere would protect nothing this places there.
+    reserved = (DEPLOYED_COMMIT,) if name == LIBRARY_REPOSITORY else ()
     try:
         # MINUS THE MARKER, which is this command's own file rather than
         # deployed content. `export_tree` and `export_from_tree` both count
         # what they extracted, so the subtraction that used to be implicit in
         # the ordering is now explicit; without it the stamp would report one
         # file more than the ref carries.
-        files = (export_from_tree(source, staging) if from_tree
-                 else export_tree(source, commit, staging, subtree))
+        files = (export_from_tree(source / subtree if subtree else source, staging, reserved)
+                 if from_tree else export_tree(source, commit, staging, subtree, reserved))
         # **INSIDE THE SAME `try`, SO A REFUSAL HERE CLEANS UP THE STAGING
         # DIRECTORY TOO.** Placed after it and the collision refusal would leave
         # a marked, half-built staging tree behind on every run.
-        files += export_extra(source, commit, extra, staging)
+        files += export_extra(source, commit, extra, staging, from_tree)
         registry = None
         if name == REGISTRY_REPOSITORY and subtree is None:
             # **ALREADY STAGED IS CHECKED BEFORE ANYTHING ELSE, INCLUDING THE
@@ -2023,17 +2237,26 @@ def install_one(name: str, source: Path, area: Path, ref: str,
                 "source": str(source),
                 # `datetime.timezone.utc` RATHER THAN `datetime.UTC`, and it is
                 # not a style preference. `datetime.UTC` arrived in 3.11, and
-                # Ubuntu 22.04's stock `python3` is 3.10 — measured in a
-                # container, where this file would not even IMPORT:
+                # an old Ubuntu's stock `python3` is 3.10 — measured in a
+                # 22.04 container, where this file would not even IMPORT:
                 # `cannot import name 'UTC' from 'datetime'`. Every shebang
-                # here is `#!/usr/bin/env python3`, so on the platform this
-                # installer exists to support, that import decided the command
-                # could not run at all.
+                # here is `#!/usr/bin/env python3`, which resolves to whatever
+                # `python3` a machine has, so that import would decide the
+                # command could not run at all on one old enough.
                 "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "files": files,
             }, indent=2) + "\n",
             encoding="utf-8",
         )
+        # **WRITTEN ON EVERY PLACEMENT OF THE LIBRARY, NOT ONLY A FRESH ONE.**
+        # This line is reached by the "rebuilding" details above too — the
+        # venv's interpreter gone, or missing outright, with the stamp's
+        # commit unchanged — and each of those still leaves a freshly swapped
+        # `area` with no `DEPLOYED_COMMIT` of its own yet. The "unchanged" and
+        # "restored" outcomes above write it themselves, since neither one
+        # reaches this placement at all.
+        if name == LIBRARY_REPOSITORY:
+            write_deployed_commit(area, commit)
     except BaseException:
         # Roll back to what was serving. Building after the swap buys a working
         # venv at the cost of a window where the area is new and unstamped, and
@@ -2081,9 +2304,10 @@ class Placement:
     program: Path | None = None
     extra: tuple[str, ...] = ()
     # Whether `source` is a root-owned extracted tree named by `--from-tree`,
-    # rather than a git checkout. Only ever true for a bare repository: a
-    # component's source is always derived from its repository's checkout.
+    # rather than a git checkout.
     from_tree: bool = False
+    # The repository a component comes out of; a repository's own is `name`.
+    repository: str | None = None
 
     def venv_present(self) -> bool:
         if self.program is not None:
@@ -2095,7 +2319,7 @@ class Placement:
         `--expect-commit` and `--release`: `source.name` ordinarily, since
         that is the checkout's own directory name, but `--from-tree`'s source
         is named `<repo>@<sha>` rather than the repository's own name."""
-        return self.name if self.from_tree else self.source.name
+        return (self.repository or self.name) if self.from_tree else self.source.name
 
 
 def status(placements: tuple[Placement, ...]) -> int:
@@ -2152,10 +2376,22 @@ def outstanding() -> list[str]:
             "destroys a working machine. The LLM gateway's code and venv ARE "
             "placed by this, so its one remaining requirement is the secrets "
             "file. It holds provider keys issued to you, which no install can "
-            "generate, and its refusal without one is deliberate. Create it yourself:"
+            "generate, and its refusal without one is deliberate."
         ),
+        "On the single-account shape, create it as yourself:",
         "    install -m 600 /dev/null ~/.config/convivy/llm-gateway.env",
         "    # then add KEY=value lines; see agent-platform gateway/README",
+        (
+            "On the two- and three-account shapes, the gateway runs as the "
+            "Bosun's own account (_bosun on macOS, bosun on Linux), so create "
+            "it there instead. Leave DATABASE_URL out; stand-up-gateway builds "
+            "the gateway's database and sets it:"
+        ),
+        "    sudo -u _bosun -H sh -c 'mkdir -p ~/.config/convivy &&",
+        "      install -m 600 /dev/null ~/.config/convivy/llm-gateway.env'",
+        "    # add KEY=value lines; see agent-platform gateway/README",
+        "    sudo bin/place-gateway-tls",
+        "    sudo bin/stand-up-gateway",
         "",
         (
             "The gateway's location is its launcher's rather than this "
@@ -2320,17 +2556,20 @@ def main(argv: list[str]) -> int:
     # `--from-tree`.** `primary_worktree()` asks git for `--git-common-dir`,
     # which a root-owned tree with no `.git` anywhere above it cannot answer —
     # and a run with nothing left to resolve from a checkout has no reason to
-    # ask. A component always needs it, since `--from-tree` only ever names a
-    # bare repository.
-    needs_source_root = any(name not in trees for name in names)
+    # ask. A component comes from its repository's tree.
+    def repository_of(name: str) -> str:
+        component = COMPONENTS_BY_NAME.get(name)
+        return name if component is None else component.repository
+
+    needs_source_root = any(repository_of(name) not in trees for name in names)
     source_root = ((args.source or primary_worktree().parent).expanduser().resolve()
                    if needs_source_root else None)
 
     placements = []
     for name in names:
         component = COMPONENTS_BY_NAME.get(name)
+        tree = trees.get(repository_of(name))
         if component is None:
-            tree = trees.get(name)
             if tree is not None:
                 # `.expanduser()` ONLY, NOT `.resolve()`: resolving would
                 # follow a symlink at `tree` itself, and the ownership check
@@ -2343,12 +2582,15 @@ def main(argv: list[str]) -> int:
         else:
             placements.append(Placement(
                 name=name,
-                source=source_root / component.repository,
+                source=(tree.expanduser() if tree is not None
+                        else source_root / component.repository),
                 area=component.lib_at(home),
                 subtree=component.subtree,
                 venv=component.venv_at(home),
                 program=component.program_at(home),
                 extra=component.extra,
+                from_tree=tree is not None,
+                repository=component.repository,
             ))
     placements = tuple(placements)
 

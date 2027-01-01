@@ -1,0 +1,36 @@
+name = "bosun-offsite-backup"
+description = "Wakes every five minutes and sends the model gateway's own spend record to the operator's own encrypted, versioned bucket once a day has passed since the last attempt, on the shapes where the Bosun has its own account. Does nothing until the operator sets a key and turns the set on."
+label = "com.convivy.bosun-offsite-backup"
+# THE ROOT-OWNED COPY AT /opt/builder/libexec, NEVER {bin}/builder-backup: the
+# Bosun's own carried copy has no builder_backup library beside it, so it
+# cannot run an off-site command — see jobs/library-offsite-backup.toml's own
+# comment, which places the same reasoning for the Library's carried copy.
+command = [
+  "{python}",
+  "/opt/builder/libexec/builder-backup",
+  "offsite-wake",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "bosun"
+# `_bosun` on macOS: see jobs/llm-gateway.toml's own account-macos comment.
+account-macos = "_bosun"
+# THE SINGLE-ACCOUNT SHAPE ALREADY SENDS THE GATEWAY-SPEND SET, in the same
+# pass jobs/offsite-backup.toml runs as the operator, who runs the gateway
+# itself there; converting this job to run as the operator too would attempt
+# the same set a second time, as the same account. See tools/jobs/FORMAT.md,
+# "account-only".
+account-only = true
+enabled-by-default = true
+
+[log]
+stdout = "{state}/bosun-offsite-backup.log"
+stderr = "{state}/bosun-offsite-backup.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 300

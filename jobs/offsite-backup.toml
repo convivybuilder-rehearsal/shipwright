@@ -1,0 +1,25 @@
+name = "offsite-backup"
+description = "Wakes every five minutes and sends this account's own off-site sets to the operator's own encrypted, versioned bucket once a day has passed since the last attempt; on a single account, every set. Does nothing until the operator sets a key and turns a set on."
+label = "com.convivy.offsite-backup"
+command = [
+  "{python}",
+  "{deploy}/builder-payload/bin/builder-backup",
+  "offsite-wake",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "agents"
+enabled-by-default = true
+working-directory = "{deploy}/builder-payload"
+
+[log]
+stdout = "{state}/offsite-backup.log"
+stderr = "{state}/offsite-backup.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 300

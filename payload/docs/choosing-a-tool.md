@@ -138,11 +138,12 @@ Builder installs, on models from other companies. [Why Builder](why-builder.md) 
 
 Builder asks for more setup than a workbench:
 
-- **You need a server and a Mac.** The server, a Linux machine or a Mac that stays on, runs Builder's
-  backend and every session. Deck, the app you work from, runs on a Mac.
+- **You need a Mac, or two.** Builder's backend and every session can run on the same Mac as Deck,
+  the app you work from, or on a second Mac that stays on; the second Mac is the recommended layout, and
+  [How many machines Builder runs on](where-everything-runs.md) says why.
 - **You need some patience.** Builder is early. Its first public release came out in October 2026,
-  and parts of it will change as people use it. [What works and what does not
-  yet](install-status.md) lists what has been seen working.
+  and parts of it will change as people use it. [What does not work
+  yet](install-status.md) lists the gaps.
 
 **Another tool will probably suit you better if:**
 

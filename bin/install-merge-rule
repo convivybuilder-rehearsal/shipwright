@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""Print the two- and three-account installs' GitHub merge rule, for an
+organisation owner to import, and confirm it afterwards.
+
+    bin/install-merge-rule --shape two|three [--org <name>] [--org-default <name>]
+    bin/install-merge-rule --shape two --org <name> --repo <owner/name>
+    bin/install-merge-rule --shape two|three --no-github-app
+
+`builder-install` runs this once, at the end of a two- or three-account
+install. It is the merge rule alone: the organisation ruleset
+`github-gate`'s own `merge_ruleset()` builds, which refuses any update to
+`main` except through a pull request merged by an organisation owner, and
+refuses creating a branch named `main`. The pull-request ruleset that names
+the project's own checks (`github-gate --ruleset --shape two`, or the
+approver-App-pinned review gate `--shape three` prints) stays the
+operator's own step, since it needs project checks or an approver key this
+command has no way to know yet.
+
+**This never creates or changes anything on GitHub.** It prints, in plain
+words, what the ruleset is and what it refuses and allows, then the ruleset
+JSON `github-gate --ruleset` would also print and the exact GitHub address
+where an organisation owner imports it, with step-by-step instructions.
+Importing it is that owner's own act, signed in as themselves; this asks
+for no permission, no sign-in and no token, from you or from any account
+Builder holds.
+
+**The confirmation read afterwards uses only the read access the agents'
+own GitHub App already has** -- the same `/repos/{owner}/{name}/rulesets?
+includes_parents=true` read `github-gate --check --shape two` already makes
+with that App's installation token -- never a credential of the
+organisation owner's. A ruleset that already matches is reported as in
+place; one that differs is reported, naming the field, and never touched.
+
+**On `--shape two`, both this probe and the confirmation read mint their
+token through the root Individuator daemon**, for a repository named with
+`--repo owner/name`: once install-individuator has shredded the operator's
+own copy of the agents' App key, that daemon is the only place left that
+can sign a JWT for it, and this process cannot list the App's own
+installation to find a repository itself, the way it still does on
+`--shape three`. Without `--repo` it asks for one on the terminal, as
+`builder-install` runs it. With no repository named, or when the daemon cannot answer (its
+socket missing, a refusal, or unreachable), both reads are refused by
+name -- never read as "unknown", and never signed locally as a fallback.
+`--shape three` needs no `--repo`: it still discovers one itself, by
+listing the App's own installation, and refuses `--repo` if given.
+
+**Organisation rulesets need GitHub Team or higher.** On Free, GitHub
+answers both reading and writing an organisation ruleset with 403 and
+"Upgrade to GitHub Team to enable this feature." This command tries to find
+that out first, with the agents' own App, and stops before printing the
+import steps when it can; when it cannot (the App is not configured,
+installed on the organisation, or reachable), it says so and goes on to the
+import steps anyway, and the confirmation read below then reports GitHub's
+own 403.
+
+`--no-github-app` defers the whole step, printing where to run it once the
+GitHub App is connected, the same way a fresh install's `--no-github-app`
+defers `create-github-app` itself.
+
+Exit 0 means the organisation's merge rule now matches. Exit 3 means it
+does not yet, for a reason this printed (Free plan, not imported yet, a
+mismatch, the confirmation read could not be made, or `--no-github-app`) --
+never fatal to the rest of the install.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PROG = "install-merge-rule"
+
+API = "https://api.github.com"
+
+
+class Refused(Exception):
+    """Something GitHub refused, or something wrong. Never a stack trace."""
+
+
+class Deferred(Exception):
+    """Nothing was changed, and the step is left for later: no terminal to
+    ask on, or a Free organisation. Distinct from Refused so the closing
+    message can read as "not yet" rather than "something is wrong"."""
+
+
+def _load_sibling(module_name: str, filename: str):
+    """`bin/github-gate`, loaded as a module, the way `install-privileged`
+    and `github-app-token` already load it."""
+    here = pathlib.Path(__file__).resolve().parent
+    loader = importlib.machinery.SourceFileLoader(module_name, str(here / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+def tty_path() -> str:
+    # Overridable so the tests drive the prompts with a pipe or pty of
+    # their own, never the real /dev/tty.
+    return os.environ.get("BUILDER_INSTALL_MERGE_RULE_TTY", "/dev/tty")
+
+
+# HTTP. One function, injectable, that every call in this file goes through.
+
+def http_json(method: str, url: str, *, token: str | None = None,
+              form: dict | None = None, json_body: dict | None = None) -> tuple[int, dict]:
+    headers = {"Accept": "application/json", "User-Agent": PROG}
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif json_body is not None:
+        data = json.dumps(json_body).encode()
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, (json.loads(raw) if raw else {})
+            except ValueError:
+                return resp.status, {}
+    except urllib.error.HTTPError as e:
+        # The same read-side failures can cut off an error status's body,
+        # and an exception raised here would escape the sibling handlers.
+        try:
+            raw = e.read()
+        except (OSError, http.client.HTTPException) as read_error:
+            raise Refused(f"GitHub's answer ({e.code}) could not be read ({read_error!r}).") from read_error
+        try:
+            return e.code, (json.loads(raw) if raw else {})
+        except ValueError:
+            return e.code, {}
+    except urllib.error.URLError as e:
+        raise Refused(f"GitHub could not be reached ({e.reason}).") from e
+    # urllib wraps only a failure to connect or send in URLError. A timeout or
+    # reset while the response is being read arrives as a bare OSError
+    # (socket.timeout, ConnectionResetError) or an http.client error, and has
+    # to become a Refused too, or it escapes every caller's refusal handling.
+    except (OSError, http.client.HTTPException) as e:
+        raise Refused(f"GitHub's answer could not be read ({e!r}).") from e
+
+
+def gg_request_adapter(request):
+    """`request`, reshaped to the `(method, url, bearer, body) -> (status,
+    payload)` signature `github-gate`'s own `GitHub` class calls, so this
+    file can reuse its functions (`agents_app_jwt`, `installation_for`,
+    `merge_ruleset`, `merge_problem`, ...) against the same injected
+    transport the tests drive."""
+    def _req(method: str, url: str, bearer: str, body: dict | None) -> tuple[int, dict]:
+        return request(method, url, token=bearer, json_body=body)
+    return _req
+
+
+# The organisation's plan.
+
+def plan_name(code: int, payload: object) -> str | None:
+    if code != 200 or not isinstance(payload, dict):
+        return None
+    plan = payload.get("plan")
+    if not isinstance(plan, dict):
+        return None
+    name = plan.get("name")
+    return name if isinstance(name, str) else None
+
+
+def read_plan_with_agents_app(gg_mod, org: str, home, request) -> str | None:
+    """The organisation's plan name, read with the agents' own GitHub App's
+    installation token. None when the App is not configured, not installed
+    on `org`, or the read otherwise failed, which the caller reads as "this
+    cannot say whether the organisation is on Free", never as "it is not"."""
+    try:
+        found = gg_mod.agents_app_jwt(home)
+    except (gg_mod.Refused, OSError, ValueError):
+        return None
+    if found is None:
+        return None
+    _, jwt = found
+    gh = gg_mod.GitHub(request=gg_request_adapter(request))
+    try:
+        inst = gg_mod.installation_for(gh, jwt, org)
+        token = gh.installation_token(jwt, inst["id"])
+    except (gg_mod.Refused, Refused):
+        return None
+    try:
+        code, payload = gh.get(f"/orgs/{org}", token)
+    except (gg_mod.Refused, Refused):
+        return None
+    finally:
+        # github-gate's revoke() swallows only its own Refused, and this
+        # file's transport raises this file's Refused on a network failure,
+        # which would otherwise escape and fail the whole install over a
+        # best-effort revoke of a token that expires within the hour.
+        try:
+            gh.revoke(token)
+        except (gg_mod.Refused, Refused):
+            pass
+    return plan_name(code, payload)
+
+
+def free_plan_message(org: str) -> str:
+    return (
+        f"{PROG}: {org} is on GitHub's Free plan, which does not allow an organisation-wide "
+        f"ruleset. Two- and three-account installs need {org} on GitHub Team or higher for this "
+        f"step; the single-account install is the alternative if that is not worth it for you. "
+        f"Nothing was changed."
+    )
+
+
+def plan_unknown_message(org: str) -> str:
+    return (
+        f"{PROG}: could not confirm {org}'s GitHub plan with the agents' own App (it may not be "
+        f"configured, installed on {org}, or reachable). Continuing: if {org} is on GitHub's "
+        f"Free plan, the confirmation read below will report GitHub's own 403 once the ruleset "
+        f"is imported."
+    )
+
+
+# The ruleset.
+
+def ref_display(ref: str) -> str:
+    return ref.rsplit("/", 1)[-1]
+
+
+def describe_desired(gg_mod, desired: dict, org: str) -> str:
+    main = ref_display(gg_mod.MAIN)
+    bits = []
+    for rule in desired["rules"]:
+        if rule["type"] == "update":
+            bits.append(f"refuses any update to {main} except through a pull request")
+        elif rule["type"] == "creation":
+            bits.append(f"refuses creating a branch named {main}")
+    bypass = "allows that pull request to be merged only by an owner of " + org
+    return (
+        f"{PROG}: this is one organisation ruleset on {org}, named {desired['name']!r}, "
+        f"covering every repository of {org}. It {'; '.join(bits)}, and {bypass}.\n"
+        f"{PROG}: creating an organisation ruleset is a GitHub organisation owner's own act. "
+        f"This prints it below, and the address to import it, and asks for nothing from you or "
+        f"from any account Builder holds -- no permission, no sign-in, no token.\n"
+        f"{PROG}: once it is imported, this reads {org}'s own copy of it back to confirm, using "
+        f"the read access the agents' GitHub App already has."
+    )
+
+
+def import_instructions(desired: dict, org: str) -> str:
+    return (
+        f"{PROG}: import this as an organisation ruleset yourself (save it to a file first):\n"
+        f"{json.dumps(desired, indent=2)}\n"
+        f"{PROG}: https://github.com/organizations/{org}/settings/rules, New ruleset, "
+        f"Import a ruleset."
+    )
+
+
+def find_merge_ruleset(gg_mod, org: str, home, request) -> tuple[bool, str | None]:
+    """Whether the organisation's merge ruleset is now in place, read with
+    the agents' own GitHub App's installation token against one repository
+    it is installed on in `org` -- the same `/repos/{owner}/{name}/
+    rulesets?includes_parents=true` read `check_two` makes, which already
+    resolves an organisation-wide ruleset's conditions for that repository.
+    Raises Refused when this cannot be read at all: no App configured, the
+    App not installed on `org` or on any repository there, or a network
+    failure -- never as "the ruleset is missing", which is a different,
+    readable answer."""
+    try:
+        found = gg_mod.agents_app_jwt(home)
+    except (gg_mod.Refused, OSError, ValueError) as exc:
+        raise Refused(f"the agents' App key could not sign a token: {exc}") from exc
+    if found is None:
+        raise Refused(
+            "the confirmation read needs the agents' own GitHub App, and none is configured for "
+            "this account (~/.config/convivy/github-app/app-id and app.pem); create-github-app "
+            "or connect-github sets it up."
+        )
+    _, jwt = found
+    gh = gg_mod.GitHub(request=gg_request_adapter(request))
+    inst = gg_mod.installation_for(gh, jwt, org)
+    token = gh.installation_token(jwt, inst["id"])
+    try:
+        repos = gh.pages("/installation/repositories", token, key="repositories")
+        names = sorted(full for r in repos if isinstance((full := r.get("full_name")), str))
+        if not names:
+            raise Refused(
+                f"the agents' App is installed on {org} but lists no repository to read the "
+                f"merge rule back from."
+            )
+        full = names[0]
+        rulesets = []
+        for summary in gh.pages(f"/repos/{full}/rulesets?includes_parents=true", token):
+            code, detail = gh.get(f"/repos/{full}/rulesets/{summary.get('id')}", token)
+            if code != 200 or not isinstance(detail, dict):
+                raise gg_mod.Refused(
+                    f"`GET /repos/{full}/rulesets/{summary.get('id')}` answered {code}: "
+                    f"{gg_mod.message(detail)}."
+                )
+            rulesets.append(detail)
+    finally:
+        # As in read_plan_with_agents_app: a network failure on this
+        # best-effort revoke raises this file's Refused, which github-gate's
+        # revoke() does not catch, and must not turn a ruleset already read
+        # into a failed confirmation.
+        try:
+            gh.revoke(token)
+        except (gg_mod.Refused, Refused):
+            pass
+    good = next((rs for rs in rulesets
+                if gg_mod.merge_problem(rs, None, read_as_agents_app=True) is None), None)
+    if good is not None:
+        return True, None
+    named = next((rs for rs in rulesets if rs.get("name") == gg_mod.MERGE_NAME), None)
+    if named is not None:
+        return False, gg_mod.merge_problem(named, None, read_as_agents_app=True)
+    return False, None
+
+
+# The two-account shape's own route: the agents' App key lives only behind
+# the root Individuator once install-individuator has shredded the
+# operator's own copy, so neither the Free-plan probe nor the confirmation
+# read can sign a JWT locally the way `read_plan_with_agents_app` and
+# `find_merge_ruleset` do above (those two stay `--shape three`'s own path,
+# unchanged). Both mint through the daemon instead, for one repository
+# named with `--repo` -- this process has no way to list the App's own
+# installation to find one itself, the way `find_merge_ruleset` does.
+
+def shape_two_token(gg_mod, repo: str | None, load_module) -> str:
+    """One `rulesets-read` token, minted through the root Individuator
+    daemon (`agent-platform`'s own `github_app.mint`) and scoped to `repo`
+    ("owner/name") -- shared by both the Free-plan probe and the
+    confirmation read below, so both ask GitHub with the identical token
+    rather than minting twice. Raises Refused, naming the reason, when
+    `repo` is not given, when no installed agent-platform tree can be
+    found to import `github_app` from, or when the daemon itself refuses
+    or cannot be reached -- never falls back to signing locally."""
+    if not repo:
+        raise Refused(
+            "--shape two needs --repo owner/name, naming a repository the agents' App is "
+            "installed on: its key lives only behind the root Individuator on this shape, "
+            "and this process cannot list its installation's own repositories to find one "
+            "itself, the way --shape three does.")
+    load = load_module or gg_mod.load_agent_platform_module
+    try:
+        github_app_mod = load("github_app", gg_mod.PREFIX)
+    except gg_mod.Refused as exc:
+        raise Refused(f"the two-account shape reads through the root Individuator daemon: "
+                      f"{exc}") from exc
+    try:
+        payload = github_app_mod.mint(repo, "rulesets-read")
+    except github_app_mod.Unreadable as exc:
+        raise Refused(str(exc)) from exc
+    return payload["token"]
+
+
+def read_plan_via_daemon(org: str, token: str | None, request) -> str | None:
+    """`read_plan_with_agents_app`'s own shape-two counterpart: the
+    organisation's plan name, read with the token `shape_two_token` minted
+    -- `None` when there is no token (the mint already failed) or the read
+    itself failed, which the caller reads exactly as it reads a `None` from
+    `read_plan_with_agents_app`: "this cannot say whether the organisation
+    is on Free", never as "it is not"."""
+    if token is None:
+        return None
+    try:
+        code, payload = request("GET", f"{API}/orgs/{org}", token=token)
+    except Refused:
+        return None
+    return plan_name(code, payload)
+
+
+def find_merge_ruleset_via_daemon(gg_mod, repo: str, token: str,
+                                  request) -> tuple[bool, str | None]:
+    """`find_merge_ruleset`'s own shape-two counterpart: the same
+    `/repos/{owner}/{name}/rulesets?includes_parents=true` read, against
+    `repo` directly (named with `--repo`, never discovered by listing),
+    with the token `shape_two_token` minted. Raises Refused when a ruleset
+    cannot be read at all, the same fail-closed contract
+    `find_merge_ruleset` keeps for shape three."""
+    gh = gg_mod.GitHub(request=gg_request_adapter(request))
+    rulesets = []
+    for summary in gh.pages(f"/repos/{repo}/rulesets?includes_parents=true", token):
+        code, detail = gh.get(f"/repos/{repo}/rulesets/{summary.get('id')}", token)
+        if code != 200 or not isinstance(detail, dict):
+            raise gg_mod.Refused(
+                f"`GET /repos/{repo}/rulesets/{summary.get('id')}` answered {code}: "
+                f"{gg_mod.message(detail)}."
+            )
+        rulesets.append(detail)
+    good = next((rs for rs in rulesets
+                if gg_mod.merge_problem(rs, None, read_as_agents_app=True) is None), None)
+    if good is not None:
+        return True, None
+    named = next((rs for rs in rulesets if rs.get("name") == gg_mod.MERGE_NAME), None)
+    if named is not None:
+        return False, gg_mod.merge_problem(named, None, read_as_agents_app=True)
+    return False, None
+
+
+# What the operator is asked.
+
+def open_tty():
+    try:
+        return open(tty_path(), "r")
+    except OSError:
+        return None
+
+
+def ask_org(ask=None, default: str | None = None, confirm=None) -> str:
+    """The organisation to use: an empty answer takes `default` when one is
+    given. A typed answer that differs from `default` is printed beside it
+    and confirmed once more, so a typo does not silently point the merge
+    gate at a different organisation than `install-privileged` already
+    configured; declining keeps `default`."""
+    if ask is not None:
+        answer = ask()
+    else:
+        tty = open_tty()
+        if tty is None:
+            raise Deferred("no terminal to ask on; run this again with --org <name>.")
+        prompt = (f"{PROG}: GitHub organisation your projects live under [{default}]: "
+                 if default else f"{PROG}: GitHub organisation your projects live under: ")
+        print(prompt, end="", flush=True)
+        with tty:
+            answer = tty.readline()
+    answer = (answer or "").strip()
+    if not answer:
+        if default:
+            return default
+        raise Deferred("no organisation named; run this again with --org <name>.")
+    if default and answer != default:
+        if confirm is not None:
+            use_typed = confirm()
+        else:
+            tty = open_tty()
+            if tty is None:
+                raise Deferred("no terminal to ask on; run this again with --org <name>.")
+            print(f"{PROG}: that differs from {default!r}, which this install already set up "
+                  f"for install-privileged. Use {answer!r} instead? [y/N]: ", end="", flush=True)
+            with tty:
+                use_typed = (tty.readline() or "").strip().lower() == "y"
+        if not use_typed:
+            return default
+    return answer
+
+
+def ask_repo(org: str, ask=None) -> str:
+    """`--shape two`'s repository to read the merge rule through, when
+    `--repo` was not given: builder-install cannot name one, since the root
+    Individuator answers whether the agents' App is installed on `org` but
+    not on which repositories. An empty or malformed answer, or no terminal
+    to ask on, raises Deferred, and the confirmation read is then refused
+    by name."""
+    if ask is not None:
+        answer = ask()
+    else:
+        tty = open_tty()
+        if tty is None:
+            raise Deferred("no terminal to ask on; run this again with --repo owner/name.")
+        print(f"{PROG}: a repository under {org} the agents' App is installed on, to read the "
+              f"merge rule through (owner/name; empty to skip): ", end="", flush=True)
+        with tty:
+            answer = tty.readline()
+    answer = (answer or "").strip()
+    owner, _, name = answer.partition("/")
+    if not owner or not name or "/" in name or any(c.isspace() for c in answer):
+        raise Deferred("no repository named as owner/name; run this again with --repo owner/name.")
+    return answer
+
+
+def wait_for_import(ask=None) -> None:
+    """Pauses for the person to say the ruleset above is imported, so the
+    confirmation read below runs after their answer rather than racing it.
+    With no terminal to ask on -- an unattended install -- this does not
+    block: the read runs immediately, the same way a rerun after the
+    manual import would, and reports what it finds."""
+    if ask is not None:
+        ask()
+        return
+    tty = open_tty()
+    if tty is None:
+        return
+    print(f"{PROG}: press enter once you have imported it (or to check now): ",
+          end="", flush=True)
+    with tty:
+        tty.readline()
+
+
+def closing_remaining(shape: str, org: str) -> str:
+    if shape == "two":
+        return (
+            f"{PROG}: the pull-request ruleset -- a pull request and the checks you name -- is "
+            f"still yours to set up: `github-gate --ruleset --shape two --org {org} "
+            f"--require-check <check>` prints it."
+        )
+    return (
+        f"{PROG}: the review-gate ruleset, which needs the approver App's key placed first, is "
+        f"still yours to set up: `github-gate --print-app --shape three --org {org}` says how."
+    )
+
+
+def main(argv: list[str], *, request=None, gg_mod=None, home=None,
+        ask_org_fn=None, ask_confirm_fn=None, load_module=None, ask_repo_fn=None) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--shape", choices=("two", "three"), required=True)
+    parser.add_argument("--org", help="the organisation your projects live under")
+    parser.add_argument("--org-default",
+                        help="the organisation builder-install already resolved for "
+                             "install-privileged; offered as the prompt's default, never used "
+                             "without the operator's own confirmation")
+    parser.add_argument("--no-github-app", action="store_true",
+                        help="defer: the GitHub App has not been connected yet")
+    parser.add_argument("--repo", metavar="OWNER/NAME",
+                        help="with --shape two, a repository the agents' App is installed on, "
+                             "to mint its ruleset-read token through the root Individuator "
+                             "daemon for; --shape three finds one itself and refuses --repo")
+    args = parser.parse_args(argv)
+
+    if args.repo and args.shape != "two":
+        print(f"{PROG}: --repo belongs to --shape two; --shape three finds a repository "
+              f"itself by listing the agents' App's installation.")
+        return 2
+
+    if args.no_github_app:
+        print(f"{PROG}: --no-github-app was given, so the merge rule waits until the GitHub App "
+              f"is connected. Run builder-install again once it is, or run this directly: "
+              f"{PROG} --shape {args.shape} --org <name>.")
+        return 3
+
+    request = request or http_json
+    gg_mod = gg_mod or _load_sibling("github_gate", "github-gate")
+
+    try:
+        org = args.org or ask_org(ask_org_fn, default=args.org_default)
+    except Deferred as exc:
+        print(f"{PROG}: {exc}")
+        return 3
+
+    token = None
+    mint_error: str | None = None
+    if args.shape == "two":
+        if not args.repo:
+            try:
+                args.repo = ask_repo(org, ask_repo_fn)
+            except Deferred as exc:
+                print(f"{PROG}: {exc}")
+        try:
+            token = shape_two_token(gg_mod, args.repo, load_module)
+        except Refused as exc:
+            mint_error = str(exc)
+        plan = read_plan_via_daemon(org, token, request)
+    else:
+        plan = read_plan_with_agents_app(gg_mod, org, home, request)
+    if plan is not None and plan.lower() == "free":
+        print(free_plan_message(org))
+        return 3
+    if plan is None:
+        print(plan_unknown_message(org))
+
+    desired = gg_mod.merge_ruleset(org)
+    print(describe_desired(gg_mod, desired, org))
+    print(import_instructions(desired, org))
+
+    wait_for_import(ask_confirm_fn)
+
+    try:
+        if args.shape == "two":
+            if mint_error is not None:
+                raise Refused(mint_error)
+            ok, problem = find_merge_ruleset_via_daemon(gg_mod, args.repo, token, request)
+        else:
+            ok, problem = find_merge_ruleset(gg_mod, org, home, request)
+    except (gg_mod.Refused, Refused) as exc:
+        print(f"{PROG}: the confirmation read could not be made: {exc}")
+        ok, problem = False, str(exc)
+    finally:
+        if token is not None:
+            try:
+                gg_mod.GitHub(request=gg_request_adapter(request)).revoke(token)
+            except (gg_mod.Refused, Refused):
+                pass
+
+    print(f"{PROG}: {args.shape}-account gate ({org}): "
+          f"{'ok' if ok else 'WRONG'} the merge rule on {ref_display(gg_mod.MAIN)}")
+    if not ok:
+        fallback = "no organisation ruleset lets only an owner merge into main yet"
+        print(f"         fix: {problem or fallback}")
+
+    print(closing_remaining(args.shape, org))
+    return 0 if ok else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

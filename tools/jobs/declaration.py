@@ -63,6 +63,14 @@ PLATFORMS = ("macos", "linux")
 SCOPES = ("user", "system")
 RESTART_POLICIES = ("always", "on-failure", "never")
 
+# The `account` value that means the operator's own OS account. Unlike every
+# other account name, it is not looked up in the directory service directly:
+# `bin/install-jobs` resolves it from the account `install.json` records under
+# `operator_offsite_backup` (see FORMAT.md, "account"), and drops the job
+# entirely while no account is recorded. It is reserved and never a real
+# service account name.
+OPERATOR_ACCOUNT = "operator"
+
 
 class DeclarationError(ValueError):
     """A declaration that cannot be rendered. Carries the file and the field."""
@@ -122,6 +130,7 @@ class Schedule:
 class Restart:
     policy: str = "never"
     delay_seconds: int | None = None
+    prevent_exit_status: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -169,6 +178,32 @@ class Job:
     # The account a system-scope job runs as, instead of root. See FORMAT.md,
     # "account".
     account: str | None = None
+    # The account's name on macOS alone, where it differs from `account`
+    # (company decision 0025 point 5: macOS's own convention for a daemon
+    # account's name). See FORMAT.md, "account".
+    account_macos: str | None = None
+    # What `{root}` resolves to for this job alone, in place of the install's
+    # own root, while the job's account is in force. See FORMAT.md, "own-root".
+    own_root: str | None = None
+    # Entries added to `environment` only while the job's account is in force.
+    # See FORMAT.md, "account-environment".
+    account_environment: dict[str, str] = field(default_factory=dict)
+    # Steps added to `prepare` only while the job's account is in force. See
+    # FORMAT.md, "account-prepare".
+    account_prepare: tuple[PrepareStep, ...] = ()
+    # Whether this job is left out entirely under `--single-account`, rather
+    # than converted to a user-scope job of the operator the way
+    # `as_invoker` converts every other job that names an account. See
+    # FORMAT.md, "account-only".
+    account_only: bool = False
+    # What `command` becomes for this job alone once `--single-account`
+    # converts it, in place of the declared `command`. See FORMAT.md,
+    # "single-account-command".
+    single_account_command: tuple[str, ...] = ()
+    # What `working-directory` becomes for this job alone once
+    # `--single-account` converts it, in place of the declared
+    # `working-directory`. See FORMAT.md, "single-account-working-directory".
+    single_account_working_directory: str | None = None
     source: str = "<memory>"
 
     def __post_init__(self) -> None:
@@ -193,8 +228,11 @@ class Job:
         _check_label(self.source, self.label)
         for index, part in enumerate(self.command):
             _check_no_control_characters(self.source, f"command[{index}]", part)
+        for index, part in enumerate(self.single_account_command):
+            _check_no_control_characters(self.source, f"single-account-command[{index}]", part)
         for field_name, value in (
             ("working-directory", self.working_directory),
+            ("single-account-working-directory", self.single_account_working_directory),
             ("log.stdout", self.stdout),
             ("log.stderr", self.stderr),
         ):
@@ -208,9 +246,18 @@ class Job:
                 _check_no_control_characters(self.source, f"prepare[{index}][{position}]", part)
             if step.creates is not None:
                 _check_no_control_characters(self.source, f"prepare[{index}].creates", step.creates)
+        for index, step in enumerate(self.account_prepare):
+            for position, part in enumerate(step.argv):
+                _check_no_control_characters(self.source, f"account-prepare[{index}][{position}]", part)
+            if step.creates is not None:
+                _check_no_control_characters(self.source, f"account-prepare[{index}].creates", step.creates)
         for key, value in self.environment.items():
             _check_no_control_characters(self.source, f"environment key {key!r}", key)
             _check_no_control_characters(self.source, f"environment[{key}]", value)
+            _check_environment_key(self.source, key)
+        for key, value in self.account_environment.items():
+            _check_no_control_characters(self.source, f"account-environment key {key!r}", key)
+            _check_no_control_characters(self.source, f"account-environment[{key}]", value)
             _check_environment_key(self.source, key)
         for program in self.programs:
             if not isinstance(program, str) or not PROGRAM.match(program):
@@ -247,6 +294,91 @@ class Job:
             # `User=` and `Group=` are written unquoted, like the working directory.
             _check_no_control_characters(self.source, "account", self.account)
             _check_no_backslash(self.source, "account", self.account)
+        if self.account_macos is not None:
+            if not isinstance(self.account_macos, str) or not self.account_macos:
+                raise DeclarationError(self.source, "account-macos must be a non-empty string")
+            if self.account is None:
+                raise DeclarationError(
+                    self.source,
+                    "account-macos overrides the account on macOS, so it needs "
+                    "account too",
+                )
+            if "macos" not in self.platforms:
+                raise DeclarationError(
+                    self.source,
+                    "account-macos is for a job whose platforms include \"macos\"; "
+                    "without macos in platforms it would never take effect",
+                )
+            _check_no_control_characters(self.source, "account-macos", self.account_macos)
+            _check_no_backslash(self.source, "account-macos", self.account_macos)
+        if self.own_root is not None:
+            if not isinstance(self.own_root, str) or not self.own_root:
+                raise DeclarationError(self.source, "own-root must be a non-empty string")
+            if self.account is None:
+                raise DeclarationError(
+                    self.source,
+                    "own-root replaces {root} only while a job's account is in force, "
+                    "so it needs account too; without one it could never take effect",
+                )
+            _check_no_control_characters(self.source, "own-root", self.own_root)
+            _check_no_backslash(self.source, "own-root", self.own_root)
+            if "{root}" in self.own_root:
+                raise DeclarationError(
+                    self.source,
+                    "own-root cannot use {root}; own-root is what {root} resolves to "
+                    "for this job, so a value naming {root} would need its own answer "
+                    "before it has one",
+                )
+        if self.account_environment:
+            if self.account is None:
+                raise DeclarationError(
+                    self.source,
+                    "account-environment applies only while a job's account is in "
+                    "force, so it needs account too; without one it could never "
+                    "take effect",
+                )
+            overlap = sorted(set(self.account_environment) & set(self.environment))
+            if overlap:
+                raise DeclarationError(
+                    self.source,
+                    f"account-environment names {', '.join(overlap)}, which "
+                    f"environment also names; a declaration should not say two "
+                    f"things about the same variable",
+                )
+        if self.account_prepare and self.account is None:
+            raise DeclarationError(
+                self.source,
+                "account-prepare applies only while a job's account is in force, "
+                "so it needs account too; without one it could never take effect",
+            )
+        if self.account_only and self.account is None:
+            raise DeclarationError(
+                self.source,
+                "account-only says this job is left out entirely under "
+                "--single-account, so it needs account too; without one there "
+                "would be no account for --single-account to drop",
+            )
+        if self.single_account_command and self.account is None:
+            raise DeclarationError(
+                self.source,
+                "single-account-command replaces command only once "
+                "--single-account converts this job, so it needs account too; "
+                "without one there would be no account for --single-account to "
+                "drop",
+            )
+        if self.single_account_working_directory is not None:
+            if not isinstance(self.single_account_working_directory, str) or not self.single_account_working_directory:
+                raise DeclarationError(
+                    self.source, "single-account-working-directory must be a non-empty string"
+                )
+            if self.account is None:
+                raise DeclarationError(
+                    self.source,
+                    "single-account-working-directory replaces working-directory "
+                    "only once --single-account converts this job, so it needs "
+                    "account too; without one there would be no account for "
+                    "--single-account to drop",
+                )
         # Here with the other fences because `import_launchd` builds a job from
         # a plist's `ExitTimeOut` without going through `parse` (security review).
         stop = self.stop_timeout_seconds
@@ -268,6 +400,21 @@ class Job:
 
     def runs_on(self, platform: str) -> bool:
         return platform in self.platforms
+
+
+def effective_account(job, platform: str) -> str | None:
+    """The account `job` actually runs as on `platform`: its own
+    `account_macos` on macOS when it names one, `account` otherwise.
+
+    A FUNCTION RATHER THAN A `Job` METHOD, so a duck-typed stand-in used in a
+    test for `prepare_jobs` or `resolve` — one that carries `account` but
+    never had a reason to carry `account_macos` — reads as naming no override,
+    through `getattr`'s default, rather than raising `AttributeError`.
+    """
+    account_macos = getattr(job, "account_macos", None)
+    if platform == "macos" and account_macos:
+        return account_macos
+    return job.account
 
 
 def _require(table: dict, key: str, source: str, kind: type):
@@ -494,6 +641,12 @@ def parse(text: str, source: str = "<memory>") -> Job:
     ):
         raise DeclarationError(source, "environment must be a table of string to string")
 
+    account_environment = table.get("account-environment", {})
+    if not isinstance(account_environment, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in account_environment.items()
+    ):
+        raise DeclarationError(source, "account-environment must be a table of string to string")
+
     log = table.get("log", {})
     if not isinstance(log, dict):
         raise DeclarationError(source, "log must be a table")
@@ -541,7 +694,7 @@ def parse(text: str, source: str = "<memory>") -> Job:
     restart_table = table.get("restart", {})
     if not isinstance(restart_table, dict):
         raise DeclarationError(source, "restart must be a table")
-    unknown_restart = set(restart_table) - {"policy", "delay-seconds"}
+    unknown_restart = set(restart_table) - {"policy", "delay-seconds", "prevent-exit-status"}
     if unknown_restart:
         raise DeclarationError(
             source, f"unknown restart field(s): {', '.join(sorted(unknown_restart))}"
@@ -563,6 +716,29 @@ def parse(text: str, source: str = "<memory>") -> Job:
         raise DeclarationError(
             source,
             "restart.delay-seconds has no meaning when restart.policy is never; "
+            "a reader would take it as evidence the job restarts",
+        )
+    prevent_exit_status = restart_table.get("prevent-exit-status", [])
+    if not isinstance(prevent_exit_status, list) or not all(
+        isinstance(code, int) and not isinstance(code, bool) for code in prevent_exit_status
+    ):
+        raise DeclarationError(
+            source, f"restart.prevent-exit-status must be a list of whole numbers, got {prevent_exit_status!r}"
+        )
+    for code in prevent_exit_status:
+        if not 1 <= code <= 255:
+            raise DeclarationError(
+                source,
+                f"restart.prevent-exit-status entries must be 1-255, got {code}",
+            )
+    if len(set(prevent_exit_status)) != len(prevent_exit_status):
+        raise DeclarationError(
+            source, "restart.prevent-exit-status names an exit code more than once"
+        )
+    if prevent_exit_status and policy == "never":
+        raise DeclarationError(
+            source,
+            "restart.prevent-exit-status has no meaning when restart.policy is never; "
             "a reader would take it as evidence the job restarts",
         )
 
@@ -603,6 +779,13 @@ def parse(text: str, source: str = "<memory>") -> Job:
         "programs",
         "macos",
         "account",
+        "account-macos",
+        "own-root",
+        "account-environment",
+        "account-prepare",
+        "account-only",
+        "single-account-command",
+        "single-account-working-directory",
     }
     if unknown_top:
         raise DeclarationError(
@@ -630,6 +813,12 @@ def parse(text: str, source: str = "<memory>") -> Job:
     if not isinstance(raw_prepare, list):
         raise DeclarationError(source, "prepare must be a list of commands")
     prepare = [_parse_prepare_step(entry, index, source) for index, entry in enumerate(raw_prepare)]
+    raw_account_prepare = table.get("account-prepare", [])
+    if not isinstance(raw_account_prepare, list):
+        raise DeclarationError(source, "account-prepare must be a list of commands")
+    account_prepare = [
+        _parse_prepare_step(entry, index, source) for index, entry in enumerate(raw_account_prepare)
+    ]
     # A PREPARE STEP RUNS SOMEWHERE THE JOB NAMES, AS THE ACCOUNT THAT RUNS THE
     # JOB. Without a working-directory it would run wherever the installer
     # happened to be invoked from. A system-scope job with no `account` is
@@ -644,7 +833,7 @@ def parse(text: str, source: str = "<memory>") -> Job:
             "jobs that name an account; a system-scope job with no account is "
             "installed as root, and its steps would run as root",
         )
-    if prepare and not working_directory:
+    if (prepare or account_prepare) and not working_directory:
         raise DeclarationError(
             source,
             "prepare needs a working-directory, so each step runs where the job "
@@ -685,6 +874,33 @@ def parse(text: str, source: str = "<memory>") -> Job:
     account = table.get("account")
     if account is not None and not isinstance(account, str):
         raise DeclarationError(source, "account must be a string")
+    account_macos = table.get("account-macos")
+    if account_macos is not None and not isinstance(account_macos, str):
+        raise DeclarationError(source, "account-macos must be a string")
+    own_root = table.get("own-root")
+    if own_root is not None and not isinstance(own_root, str):
+        raise DeclarationError(source, "own-root must be a string")
+    account_only = table.get("account-only", False)
+    if not isinstance(account_only, bool):
+        raise DeclarationError(source, "account-only must be true or false")
+
+    single_account_command = table.get("single-account-command")
+    if single_account_command is not None:
+        if not isinstance(single_account_command, list) or not single_account_command or not all(
+            isinstance(part, str) for part in single_account_command
+        ):
+            raise DeclarationError(
+                source,
+                "single-account-command must be a non-empty list of strings "
+                "(argv, not a shell line)",
+            )
+        single_account_command = tuple(single_account_command)
+    else:
+        single_account_command = ()
+
+    single_account_working_directory = table.get("single-account-working-directory")
+    if single_account_working_directory is not None and not isinstance(single_account_working_directory, str):
+        raise DeclarationError(source, "single-account-working-directory must be a string")
 
     # NO STRING FENCE RUNS HERE. They live on Job itself, so they hold for every
     # way a Job is built rather than only for this one — see Job.__post_init__,
@@ -708,13 +924,20 @@ def parse(text: str, source: str = "<memory>") -> Job:
         stdout=stdout,
         stderr=stderr,
         schedule=schedule,
-        restart=Restart(policy=policy, delay_seconds=delay),
+        restart=Restart(policy=policy, delay_seconds=delay, prevent_exit_status=tuple(prevent_exit_status)),
         directories=tuple(directories),
         prepare=tuple(prepare),
         stop_timeout_seconds=stop_timeout,
         programs=tuple(programs),
         abandon_process_group=abandon,
         account=account,
+        account_macos=account_macos,
+        own_root=own_root,
+        account_environment=dict(account_environment),
+        account_prepare=tuple(account_prepare),
+        account_only=account_only,
+        single_account_command=single_account_command,
+        single_account_working_directory=single_account_working_directory,
         source=source,
     )
 

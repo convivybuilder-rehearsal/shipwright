@@ -12,6 +12,9 @@ session, and every bare command over ssh, finds them.
     bin/link-commands --status     what is linked, and to what
     bin/link-commands --dry-run    say what would happen, change nothing
     bin/link-commands --check      report only; 1 if work is left, 2 if refused
+    bin/link-commands --login-path check PATH as this account's own login
+                                   shell reports it, not as this process
+                                   inherited it (for a run through sudo)
 
 **WITHOUT THIS, A FRESH INSTALL STOPS AT ITS FIRST CREW.** On a machine with an
 empty home, a steward can create an adopter's first crew and then cannot type
@@ -44,14 +47,31 @@ symlink, and a dangling link on PATH is a command that exits 127 saying `No
 such file or directory` — which reads as a broken PATH or a missing package
 rather than as an install that placed a link to nothing.
 
-**ANYTHING AT THE DESTINATION THAT IS NOT THIS COMMAND'S OWN LINK.** A regular
-file, a directory, or a symlink pointing somewhere other than the deploy area
-belongs to somebody else. **This fires on a machine Builder is developed on**,
-and correctly: `~/.local/bin` there may hold symlinks into an `agent-platform`
-WORKING TREE, which the deploy-area rule exempts on purpose, since a person
-re-invoking a binary at a prompt is working on it rather than using it. Such a
-link farm is a developer affordance keyed to a checkout. Replacing it would be this
-command deciding to end that, which is not its call.
+**ANYTHING AT THE DESTINATION THAT IS NOT THIS COMMAND'S OWN LINK OR
+WRAPPER.** A regular file, a directory, or a symlink pointing somewhere other
+than the deploy area belongs to somebody else. **This fires on a machine
+Builder is developed on**, and correctly: `~/.local/bin` there may hold
+symlinks into an `agent-platform` WORKING TREE, which the deploy-area rule
+exempts on purpose, since a person re-invoking a binary at a prompt is
+working on it rather than using it. Such a link farm is a developer
+affordance keyed to a checkout. Replacing it would be this command deciding
+to end that, which is not its call.
+
+## Why a python command is a wrapper rather than a bare symlink
+
+**MOST OF THE CORE SET IS A BARE SYMLINK, `<bin_dir>/<name>` -> the deployed
+script.** But a script whose deployed source starts `#!/usr/bin/env python3`
+would run under whatever `python3` a shell finds first on PATH, and on a
+clean Mac that is the Command Line Tools' python 3.9.6, which carries no
+PyYAML. **FOUND IN A TWO-ACCOUNT INSTALL REHEARSAL ON MACOS 26**: `agentctl
+kb merge`, run as the agents account, died in its audit step with
+`ModuleNotFoundError: No module named 'yaml'`. For exactly those commands,
+this writes a small `#!/bin/sh` wrapper instead, which `exec`s the
+deploy-pinned shared venv interpreter
+(`<deploy_root>/agent-platform-shared/venv/bin/python3`) against the script,
+so the right interpreter runs every time, never a `python3` this picks up
+from PATH. Every other command — another shebang, a shell script, or one of
+Builder's own payload commands — keeps the bare symlink, unchanged.
 
 ## What it reports rather than fixes
 
@@ -63,6 +83,19 @@ reported and not repaired: which file a login shell reads (`~/.profile`,
 `~/.zprofile`, and which of those an actual login runs) is a larger liberty
 than an installer should take, and depends on a login mode this command
 cannot see. **A bare, non-login command is different, and is fixed below.**
+
+**But WHOSE PATH is checked matters, and the process's own is not always the
+right answer.** `stand-up-backend` runs this as `agents` through `sudo -u
+agents -H`, and `sudo` replaces PATH with its own `secure_path` before this
+ever starts — never agents' own `~/.profile`, which on Debian puts
+`~/.local/bin` first. So the inherited PATH this process sees is sudo's, not
+agents'. `--login-path` checks the account's own login shell instead, by
+running it, which is this process's own account either way — this never
+reads or runs anything as root or as the administrator. For the single-
+account shape, the operator runs this directly in their own shell, with no
+sudo in between, and the process's own PATH already answers the question
+correctly; `stand-up-backend` passes `--login-path` only where sudo's
+`secure_path` would otherwise stand in for it.
 
 ## The session hook, and the PATH line — the two things here that are not links
 
@@ -101,6 +134,8 @@ import os
 import pwd
 import secrets
 import shlex
+import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -118,9 +153,39 @@ DEFAULT_SETTINGS = Path.home() / ".claude" / "settings.json"
 # in one place.
 SOURCE_REPOSITORY = "agent-platform"
 
+# **THE BARE SHEBANG A COMMAND IS WRAPPED FOR, RATHER THAN LINKED.** Compared
+# against the deployed source's first line, exactly — never a prefix match,
+# since `#!/usr/bin/env python3.11` names an interpreter this deploy area
+# does not pin and should run exactly as a shell would run it: by symlink,
+# off whatever PATH finds.
+PYTHON_SHEBANG = "#!/usr/bin/env python3"
+
+# Where this repository's own installer places the shared venv, for every
+# account it links commands for. Not one of `COMMANDS`' own repositories:
+# this names a directory of the deploy area, not a command inside one.
+SHARED_VENV_REPOSITORY = "agent-platform-shared"
+
+# **THE FIRST TWO LINES OF EVERY WRAPPER THIS WRITES, FIXED.** Read back to
+# tell a wrapper this wrote from a regular file somebody else put at the same
+# name — a marker a stranger's file could carry only by coincidence, never by
+# this command's own hand.
+WRAPPER_SHEBANG = "#!/bin/sh"
+WRAPPER_MARKER = "# written by Builder's link-commands: a python command wrapped for its interpreter"
+
+# **THE TWO LINES AGENT-PLATFORM READS A WRAPPER BY.** agentctl's spawn gate
+# (`_python_wrapper_checkout_root`) and check-deploy-pinned-jobs accept a
+# regular file at `~/.local/bin/agentctl` in place of a symlink only when it
+# carries this marker text and a `# checkout: <root>/bin/agentctl` line naming
+# the script it execs: they are agent-platform's own installer's wrapper
+# format, copied here verbatim because those readers match the literal text.
+# Without them the spawn gate finds no canonical lib for a wrapped agentctl and
+# refuses every `agentctl spawn`, as it did in a two-account install rehearsal.
+AGENT_PLATFORM_WRAPPER_MARKER = "agent-platform python3 wrapper (CQ-862)"
+AGENT_PLATFORM_CHECKOUT_PREFIX = "# checkout: "
+
 # **THE CORE SET, AS DATA.** Each entry says what
 # the command is FOR, because a reader deciding whether to add another needs to
-# know what the ten have in common: everything here is something a session, a
+# know what they have in common: everything here is something a session, a
 # steward skill, or the person at the prompt invokes by name.
 COMMANDS = (
     ("co", "start a session in a crew's directory — what new-crew runs"),
@@ -130,6 +195,7 @@ COMMANDS = (
     ("co-ask", "post a question for the operator to the crew's Slate, and resolve it"),
     ("knowledge-ctx", "individuate a session's agents and skills"),
     ("session-agent", "resolve which agent a session is running as"),
+    ("session-view", "render a session's transcript for Deck's session view"),
     ("builder-root", "print the Builder root every other tool resolves from"),
     ("mcp-kb-server", "the Reference Room, as a session's kb tools"),
     ("mcp-ops-server", "the work queue, as a session's ops tools"),
@@ -415,14 +481,190 @@ def classify(link: Path, want: Path) -> str:
     `resolve()` is wrong for the opposite reason: it follows the whole chain, so
     a link this command did not write, pointing at another link that happens to
     end in the deploy area, would read as ours.
+
+    **A REGULAR FILE CARRYING `WRAPPER_MARKER` IS THIS COMMAND'S OWN STALE
+    WRAPPER, NEVER "OCCUPIED".** A command this once wrapped, whose deployed
+    source no longer starts `PYTHON_SHEBANG`, wants a plain symlink here
+    instead -- and the marker is what tells that wrapper apart from a file
+    some stranger put at the same name, which the marker could carry only by
+    coincidence. An unmarked regular file is somebody else's and stays
+    "occupied".
     """
     if not os.path.lexists(link):
         return "absent"
     if not link.is_symlink():
+        if link.is_file():
+            try:
+                text = link.read_text()
+            except (OSError, UnicodeDecodeError):
+                return "occupied"
+            if WRAPPER_MARKER in text.splitlines():
+                return "absent"
         return "occupied"
     if Path(os.readlink(link)) == want:
         return "ours"
     return "occupied"
+
+
+def is_python_source(path: Path) -> bool:
+    """Whether `path`'s deployed source starts exactly `#!/usr/bin/env
+    python3`, the shebang that runs under whatever `python3` a shell finds
+    first on PATH -- which is why it is wrapped rather than linked.
+
+    **READ AS BYTES, NEVER TEXT.** A binary or non-UTF-8 deployed source
+    raises `UnicodeDecodeError` out of `str.readline()` -- a traceback in a
+    command whose own exception type exists so a person never sees one. The
+    shebang itself is ASCII, so a byte-for-byte comparison answers the
+    question without ever having to decode the rest of the line.
+    """
+    try:
+        with path.open("rb") as f:
+            first = f.readline()
+    except OSError:
+        return False
+    return first.rstrip(b"\r\n") == PYTHON_SHEBANG.encode("ascii")
+
+
+def shared_python_for(deploy_root: Path) -> Path:
+    return deploy_root / SHARED_VENV_REPOSITORY / "venv" / "bin" / "python3"
+
+
+def wrapper_text(source: Path, interpreter: Path) -> str:
+    """The wrapper this writes in place of a symlink for a command whose
+    deployed source is `PYTHON_SHEBANG`.
+
+    **NEVER A FALLBACK TO A `python3` FOUND ON PATH.** That is the defect
+    this exists to end: the Command Line Tools' python 3.9.6, first on a
+    clean Mac's PATH, carries no PyYAML, and a fallback would reintroduce
+    the same failure one layer down, silently, only on a machine that
+    happens to lack the deploy-pinned interpreter.
+
+    **BOTH PATHS RESOLVED AND QUOTED HERE, THE SAME WAY `link_one` RESOLVES
+    THE SYMLINK TARGET IT WRITES** -- as absolute paths fixed at write time,
+    not re-derived by the wrapper at run time.
+
+    **THE MISSING-INTERPRETER MESSAGE NEVER INTERPOLATES A PATH INSIDE SHELL
+    QUOTES.** `printf` takes the interpreter path as its own argument,
+    substituted into `%s`, so a deploy root holding a double quote, a
+    backtick, a dollar sign or a backslash is never parsed as shell syntax
+    -- unlike a path interpolated straight into a double-quoted `echo`
+    string, which those same characters break out of.
+    """
+    src = shlex.quote(str(source))
+    interp = shlex.quote(str(interpreter))
+    return (
+        f"{WRAPPER_SHEBANG}\n"
+        f"{WRAPPER_MARKER}\n"
+        f"# {AGENT_PLATFORM_WRAPPER_MARKER}: the format agent-platform's readers expect\n"
+        f"{AGENT_PLATFORM_CHECKOUT_PREFIX}{source}\n"
+        f"if [ -x {interp} ]; then\n"
+        f"    exec {interp} {src} \"$@\"\n"
+        f"fi\n"
+        f"printf '{PROG}: %s is missing; run bin/install-agent-platform-shared "
+        f"to place it\\n' {interp} >&2\n"
+        f"exit 127\n"
+    )
+
+
+def classify_wrapper(link: Path, source: Path, interpreter: Path) -> str:
+    """What stands at `link`, for a command wrapped rather than linked.
+
+    Mirrors `classify`: a symlink this command wrote before the command
+    needed wrapping -- pointing at `source`, the plain-link shape -- is
+    pending replacement, never "occupied". A regular file carrying
+    `WRAPPER_MARKER` is this command's own wrapper; one whose content no
+    longer matches what this would write now (the deploy root moved, say)
+    is pending rewrite, same as a missing one, never "occupied" either.
+    Anything else at the name belongs to somebody else.
+    """
+    if not os.path.lexists(link):
+        return "absent"
+    if link.is_symlink():
+        return "absent" if Path(os.readlink(link)) == source else "occupied"
+    if not link.is_file():
+        return "occupied"
+    try:
+        text = link.read_text()
+    except (OSError, UnicodeDecodeError):
+        return "occupied"
+    if WRAPPER_MARKER not in text.splitlines():
+        return "occupied"
+    if text != wrapper_text(source, interpreter):
+        return "absent"
+    # **CONTENT ALONE IS NOT ENOUGH.** A wrapper whose mode has drifted off
+    # 0755 -- narrowed by an umask, widened by a stray chmod -- is run the
+    # same as before only by luck; this reads it as pending, same as stale
+    # content, so the run rewrites it and `--check` reports it rather than
+    # calling it done.
+    try:
+        mode = link.stat().st_mode & 0o777
+    except OSError:
+        return "absent"
+    return "ours" if mode == 0o755 else "absent"
+
+
+def write_wrapper_one(item: dict, deploy_root: Path) -> None:
+    """Write one wrapper, atomically: a temporary file in the link
+    directory, mode 0755, then `os.replace` -- the same technique
+    `link_one` uses for a plain symlink, and for the same reason: the name
+    must never stop resolving to something runnable. `os.replace` is what
+    lets this land over an existing symlink of ours or an existing wrapper
+    of ours alike.
+
+    **VERIFIED IMMEDIATELY BEFORE THE RENAME, THE SAME DEFENSE `link_one`
+    GIVES ITS OWN STAGING NAME.** `os.replace` renames whatever sits at the
+    staging PATH when the syscall runs, never the inode this process wrote
+    through. In a group- or world-writable `--bin` (which `ensure_bin_dir`
+    warns about and leaves in place), another local user can unlink the
+    staging name between `mkstemp` and this rename and put their own file
+    there, and it lands at the command name. Comparing `os.lstat` of the
+    path against `os.fstat` of the descriptor this wrote through -- device
+    and inode -- tells our own file apart from a substitute; a symlink
+    fails that comparison too, since its inode is never the regular file we
+    created.
+    """
+    link, source = item["link"], item["want"]
+    interpreter = shared_python_for(deploy_root)
+    text = wrapper_text(source, interpreter)
+    try:
+        fd, staging = tempfile.mkstemp(prefix=f".{link.name}.link-commands.",
+                                       dir=link.parent)
+    except OSError as exc:
+        raise Refused(f"could not write in {link.parent} ({exc.strerror or exc}); "
+                      f"nothing was changed for {link.name}") from None
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+            os.fchmod(out.fileno(), 0o755)
+            written = os.fstat(out.fileno())
+        try:
+            landed = os.lstat(staging)
+        except OSError as exc:
+            raise Refused(
+                f"the staging file for {link} vanished before it could be "
+                f"put in place ({exc.strerror or exc}); nothing was changed "
+                f"for {link.name}"
+            ) from None
+        if (stat.S_ISLNK(landed.st_mode)
+                or (landed.st_dev, landed.st_ino) != (written.st_dev, written.st_ino)):
+            raise Refused(
+                f"the staging file for {link} changed under us; refusing to "
+                f"put it on PATH"
+            )
+        try:
+            os.replace(staging, link)
+        except OSError as exc:
+            raise Refused(f"could not put {link} in place ({exc.strerror or exc}); "
+                          f"nothing was changed for {link.name}") from None
+    except BaseException as exc:
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise Refused(f"could not write {link} ({exc.strerror or exc}); "
+                          f"nothing was changed for {link.name}") from None
+        raise
 
 
 def plan(deploy_root: Path, bin_dir: Path, skills_dir: Path | None = None,
@@ -430,14 +672,17 @@ def plan(deploy_root: Path, bin_dir: Path, skills_dir: Path | None = None,
          home: Path | None = None) -> list[dict]:
     """One record per link: where it should point, and what is there now.
 
-    A command is a file linked into `bin_dir`. A skill is a directory linked
-    into `skills_dir`, and counts as deployed when its `SKILL.md` is there.
-    `commands=False` plans the skills alone, for `--only skills`. The session
-    hook is one more record, with `link` naming the settings file it goes in.
-    The PATH line is a further one, with `link` naming the shell's own
-    startup file, or `None` for a login shell this knows no such file for —
-    `home` defaults to `Path.home()`, the real operator's, so a caller
-    testing this (or acting for another account entirely) must pass its own.
+    A command is a file linked into `bin_dir`, except one of `COMMANDS`
+    whose deployed source is `PYTHON_SHEBANG`, which is wrapped instead (see
+    "Why a python command is a wrapper rather than a bare symlink" above).
+    A skill is a directory linked into `skills_dir`, and counts as deployed
+    when its `SKILL.md` is there. `commands=False` plans the skills alone,
+    for `--only skills`. The session hook is one more record, with `link`
+    naming the settings file it goes in. The PATH line is a further one,
+    with `link` naming the shell's own startup file, or `None` for a login
+    shell this knows no such file for — `home` defaults to `Path.home()`,
+    the real operator's, so a caller testing this (or acting for another
+    account entirely) must pass its own.
     """
     items = []
     wanted = ([(n, w, SOURCE_REPOSITORY) for n, w in COMMANDS]
@@ -445,19 +690,29 @@ def plan(deploy_root: Path, bin_dir: Path, skills_dir: Path | None = None,
     for name, why, repository in wanted:
         want = source_for(name, deploy_root, repository)
         link = bin_dir / name
+        # **ONLY A COMMAND FROM `agent-platform` IS EVER WRAPPED.** A
+        # payload command keeps its bare symlink regardless of its own
+        # shebang -- `bin/install-payload` places those, and this is not
+        # its call to make.
+        wrapper = repository == SOURCE_REPOSITORY and want.is_file() and is_python_source(want)
+        if wrapper:
+            state = classify_wrapper(link, want, shared_python_for(deploy_root))
+        else:
+            state = classify(link, want)
         items.append({
             "name": name,
             "why": why,
             "repository": repository,
             "want": want,
             "link": link,
+            "wrapper": wrapper,
             # **THE SOURCE IS CHECKED, NOT ASSUMED FROM THE DEPLOY ROOT
             # EXISTING.** `install-backend` places the repository whole, so a
             # missing name here means the command was renamed or removed
             # upstream rather than that the install did not run — and those
             # want different messages.
             "deployed": want.is_file(),
-            "state": classify(link, want),
+            "state": state,
         })
     if commands and settings is not None:
         want = source_for("builder-backup", deploy_root, PAYLOAD_REPOSITORY)
@@ -603,6 +858,39 @@ def refuse_escaping(items: list[dict], deploy_root: Path) -> None:
         "this, so something else populated this one — and what these resolve "
         "to is what the operator would run by typing the name."
     )
+    raise Refused("\n".join(lines))
+
+
+def refuse_unsafe_wrapper_paths(items: list[dict], deploy_root: Path) -> None:
+    """A source or interpreter path headed for a wrapper is refused, before
+    anything is written, if it holds a newline or carriage return.
+
+    **`shlex.quote` DOES NOT PROTECT THE `# checkout: ...` COMMENT LINE,**
+    which holds the source path unquoted because agent-platform's readers
+    take the rest of that line as the path. A
+    newline inside the source path ends that shell comment, and whatever
+    follows in the path becomes a line of shell `wrapper_text` never meant
+    to write. The interpreter path reaches the same comment line through
+    nothing special about it either, so both are checked the same way,
+    before a single byte of any wrapper is written.
+    """
+    bad = []
+    for item in items:
+        if not item.get("wrapper"):
+            continue
+        source = str(item["want"])
+        if "\n" in source or "\r" in source:
+            bad.append((item["name"], source))
+    if any(item.get("wrapper") for item in items):
+        interpreter = str(shared_python_for(deploy_root))
+        if "\n" in interpreter or "\r" in interpreter:
+            bad.append(("the shared venv interpreter", interpreter))
+    if not bad:
+        return
+    lines = [f"{len(bad)} path(s) for a wrapped command hold a newline or "
+             f"carriage return, which breaks its comment line:"]
+    lines += [f"    {name}: {path!r}" for name, path in bad]
+    lines.append("Refusing to write any wrapper. Nothing was changed.")
     raise Refused("\n".join(lines))
 
 
@@ -785,7 +1073,7 @@ def link_one(item: dict) -> None:
     # `plan()` taking its snapshot and this write: only ABSENT names reach here,
     # so a plain `symlink` would be enough for the state `plan()` saw, and it
     # raises `FileExistsError` if anything has appeared at the name since —
-    # after some of the ten are already written. `os.replace` is atomic and
+    # after some of the others are already written. `os.replace` is atomic and
     # same-directory, so the run completes and the name never stops resolving.
     #
     # **AN EARLIER VERSION OF THIS COMMENT SAID "only 'ours' reaches here, so
@@ -886,8 +1174,45 @@ def path_entries() -> list[Path]:
     return [Path(part) for part in raw.split(os.pathsep) if part]
 
 
-def on_path(bin_dir: Path) -> bool:
+def login_shell_path() -> list[Path]:
+    """`PATH` as this account's own login shell reports it, by actually
+    running that shell — never this process's inherited environment.
+
+    **FOR `--login-path`, WHERE THIS PROCESS'S OWN PATH IS NOT THE ANSWER.**
+    `sudo -u agents -H link-commands --check` inherits sudo's `secure_path`,
+    never agents' own `~/.profile`, so `path_entries()` there reports a PATH
+    that no login of agents' ever actually has. This runs `agents`' login
+    shell — `-l` for a login shell, `-c` to run one command in it — AS
+    AGENTS, since this process already is agents by the time it runs; it
+    never escalates or runs as root. The same invocation covers a Mac: a
+    login `zsh` or `bash` there reads `/etc/zprofile` or `/etc/profile`,
+    which is what runs `path_helper`, so this needs no platform-specific
+    case.
+    """
+    shell = pwd.getpwuid(os.getuid()).pw_shell
+    try:
+        done = subprocess.run(
+            [shell, "-lc", 'printf %s "$PATH"'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused(
+            f"could not run {shell} -lc to read this account's own login PATH "
+            f"({exc}); --login-path cannot be honored"
+        ) from None
+    if done.returncode != 0:
+        raise Refused(
+            f"{shell} -lc exited {done.returncode} reading this account's own "
+            f"login PATH: {done.stderr.strip()}"
+        )
+    return [Path(part) for part in done.stdout.split(os.pathsep) if part]
+
+
+def on_path(bin_dir: Path, entries: list[Path] | None = None) -> bool:
     """Whether a shell searching `PATH` would find what is linked here.
+
+    `entries` defaults to this process's own `PATH`; `--login-path` passes
+    `login_shell_path()`'s instead.
 
     **COMPARED BY RESOLVED PATH.** `~/.local/bin` and the same path spelled out
     from `$HOME` are the same directory and different strings, and a string comparison reports a
@@ -898,7 +1223,7 @@ def on_path(bin_dir: Path) -> bool:
         target = bin_dir.resolve()
     except OSError:
         return False
-    for entry in path_entries():
+    for entry in (entries if entries is not None else path_entries()):
         try:
             if entry.resolve() == target:
                 return True
@@ -922,7 +1247,8 @@ def zsh_line_covers(items: list[dict], bin_dir: Path) -> bool:
     return False
 
 
-def report(items: list[dict], bin_dir: Path | None, changed: list[str], verb: str) -> None:
+def report(items: list[dict], bin_dir: Path | None, changed: list[str], verb: str,
+           path_source: list[Path] | None = None) -> None:
     for item in items:
         state = item["state"]
         if state == "ours" and item["name"] not in changed:
@@ -949,12 +1275,12 @@ def report(items: list[dict], bin_dir: Path | None, changed: list[str], verb: st
         print(f"\n{PROG}: {verb} {', '.join(changed)}")
     else:
         print(f"\n{PROG}: nothing changed; every command and skill was already linked")
-    if bin_dir is not None and not on_path(bin_dir) and zsh_line_covers(items, bin_dir):
+    if bin_dir is not None and not on_path(bin_dir, path_source) and zsh_line_covers(items, bin_dir):
         # THIS PROCESS'S PATH PREDATES THE LINE. On a test Mac the run that wrote
         # `~/.zshenv` still told the operator to add the same directory by hand.
         print(f"\n{PROG}: {bin_dir} is on PATH in any new shell, because zsh reads "
               f"~/.zshenv for all of them. Open a new shell to type these by name.")
-    elif bin_dir is not None and not on_path(bin_dir):
+    elif bin_dir is not None and not on_path(bin_dir, path_source):
         # REPORTED, NOT REPAIRED. The file docstring says why.
         print(
             f"\n{PROG}: {bin_dir} is NOT on PATH, so none of these can be typed "
@@ -964,7 +1290,7 @@ def report(items: list[dict], bin_dir: Path | None, changed: list[str], verb: st
         )
 
 
-def status(items: list[dict], bin_dir: Path | None) -> int:
+def status(items: list[dict], bin_dir: Path | None, path_source: list[Path] | None = None) -> int:
     missing = 0
     for item in items:
         link, state = item["link"], item["state"]
@@ -986,9 +1312,12 @@ def status(items: list[dict], bin_dir: Path | None) -> int:
                 missing += 1
             continue
         if state == "ours":
-            where = os.readlink(link)
             ok = "" if item["deployed"] else "  (TARGET MISSING)"
-            print(f"  {item['name']:<16} -> {where}{ok}")
+            if item.get("wrapper"):
+                print(f"  {item['name']:<16} wrapped -> {item['want']}{ok}")
+            else:
+                where = os.readlink(link)
+                print(f"  {item['name']:<16} -> {where}{ok}")
             if not item["deployed"]:
                 missing += 1
         elif state == "occupied":
@@ -998,7 +1327,7 @@ def status(items: list[dict], bin_dir: Path | None) -> int:
         else:
             print(f"  {item['name']:<16} not linked")
             missing += 1
-    if bin_dir is not None and not on_path(bin_dir):
+    if bin_dir is not None and not on_path(bin_dir, path_source):
         print(f"\n{PROG}: {bin_dir} is not on PATH")
     return 1 if missing else 0
 
@@ -1059,6 +1388,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--only", choices=("skills",), default=None,
                         help="link only the writing skills, and leave the link "
                              "directory alone")
+    parser.add_argument("--login-path", action="store_true",
+                        help="whether the link directory is on PATH as this "
+                             "account's own login shell reports it, by "
+                             "running that shell, rather than as this "
+                             "process's inherited PATH — for a run through "
+                             "sudo, whose secure_path replaces PATH entirely "
+                             "before this ever starts")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true",
                       help="what is linked, and to what")
@@ -1101,10 +1437,14 @@ def main(argv: list[str]) -> int:
     # The link directory is out of scope under `--only skills`, so nothing
     # below checks it or reports on PATH.
     path_dir = None if skills_only else bin_dir
+    # **COMPUTED ONCE, ONLY WHEN NEEDED.** `login_shell_path()` spawns a
+    # shell; `None` here means every PATH check below falls back to this
+    # process's own `path_entries()`, exactly as before `--login-path` existed.
+    path_source = login_shell_path() if (path_dir is not None and args.login_path) else None
 
     if args.status:
         print(header)
-        return status(items, path_dir)
+        return status(items, path_dir, path_source)
 
     # **BOTH REFUSALS BEFORE THE `--dry-run` RETURN**, which is the correction
     # `install-backend` had to make: a mode whose job is to predict must
@@ -1116,6 +1456,7 @@ def main(argv: list[str]) -> int:
         refuse_bad_bin(bin_dir)
     refuse_bad_bin(skills_dir, "--skills")
     refuse_undeployed(items, deploy_root)
+    refuse_unsafe_wrapper_paths(items, deploy_root)
     refuse_escaping(items, deploy_root)
     refuse_occupied(items)
 
@@ -1135,7 +1476,7 @@ def main(argv: list[str]) -> int:
             print(f"\n{PROG}: {len(pending)} command(s) or skill(s) not linked: "
                   f"{', '.join(item['name'] for item in pending)}")
             return 1
-        if path_dir is not None and not on_path(path_dir):
+        if path_dir is not None and not on_path(path_dir, path_source):
             print(f"\n{PROG}: every command is linked, but {path_dir} is not on "
                   f"PATH, so none of them can be typed by name")
             return 1
@@ -1147,7 +1488,7 @@ def main(argv: list[str]) -> int:
 
     print(header)
     if args.dry_run:
-        report(items, path_dir, [item["name"] for item in pending], "would link")
+        report(items, path_dir, [item["name"] for item in pending], "would link", path_source)
         return 0
 
     changed = []
@@ -1168,10 +1509,12 @@ def main(argv: list[str]) -> int:
             place_profile_line(item["link"])
         elif "command" in item:
             place_hook(item)
+        elif item.get("wrapper"):
+            write_wrapper_one(item, deploy_root)
         else:
             link_one(item)
         changed.append(item["name"])
-    report(items, path_dir, changed, "linked")
+    report(items, path_dir, changed, "linked", path_source)
 
     print()
     for line in outstanding(skills_only):

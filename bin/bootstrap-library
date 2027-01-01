@@ -100,8 +100,10 @@ def _python_too_old(version=None, executable: str | None = None) -> str | None:
 
     The same guard `bin/install-jobs` runs, for the same reason: this reads
     `jobs/library.toml`, which needs `tomllib`, so a stock Ubuntu 22.04
-    `python3` would otherwise fail inside `jobs.declaration`'s own import with
-    `ModuleNotFoundError`, which names the symptom and not the fix.
+    `python3` — no longer a platform the backend runs on but still one
+    someone can point this at by hand — would otherwise fail inside
+    `jobs.declaration`'s own import with `ModuleNotFoundError`, which names
+    the symptom and not the fix.
     """
     version = version or sys.version_info
     if version >= (3, 11):
@@ -133,6 +135,16 @@ LIBRARY_LABEL = "com.convivy.library"
 # writes into the same file that reads from.
 ENV_VAR = "CONVIVY_OPERATOR_CONFIG"
 
+# On the two- and three-account shapes, `CONVIVY_OPERATOR_CONFIG` names a
+# root-owned file this runs as the Library's own account, so it can read
+# `operator_marker` from it but cannot write `person_id` there.
+# `jobs/library.toml`'s own `account-environment` gives this a second,
+# Library-owned file to write instead, named by this variable; preferred
+# over `ENV_VAR` whenever both are set, which is also the single-account
+# shape's own case — there they name the same file, the operator's own, so
+# the two never disagree.
+WRITABLE_ENV_VAR = "LIBRARY_OPERATOR_CONFIG"
+
 PERSON_ID_KEY = "person_id"
 
 
@@ -140,9 +152,26 @@ class Refused(Exception):
     """Something the operator has to decide about. Never a stack trace."""
 
 
-def config_path() -> Path:
-    env = os.environ.get(ENV_VAR)
-    return Path(env) if env else Path.home() / ".config" / "convivy" / "operator.json"
+def config_path(resolved_env: dict | None = None) -> Path:
+    """The operator config file this writes `person_id` into.
+
+    `resolved_env` is the Library job's own resolved environment
+    (`main()`'s own `env`), checked first for `WRITABLE_ENV_VAR` and then
+    `ENV_VAR`, falling back to `os.environ` and then the plain default —
+    so a caller with no job declaration at all (there is none to resolve
+    an environment from) still gets today's behaviour.
+    """
+    sources = [resolved_env] if resolved_env is not None else []
+    sources.append(os.environ)
+    for source in sources:
+        writable = source.get(WRITABLE_ENV_VAR)
+        if writable:
+            return Path(writable)
+    for source in sources:
+        value = source.get(ENV_VAR)
+        if value:
+            return Path(value)
+    return Path.home() / ".config" / "convivy" / "operator.json"
 
 
 def builder_root(bin_dir: str) -> str | None:
@@ -488,7 +517,7 @@ def main(argv: list[str]) -> int:
     tokens_path = Path(env["LIBRARY_CLIENT_TOKENS"])
     venv_python = library_dir / ".venv" / "bin" / "python"
 
-    path = config_path()
+    path = config_path(env)
     print(f"{PROG}: {path}")
     existing = read_operator_config(path)
     present = PERSON_ID_KEY in existing

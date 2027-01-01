@@ -1,0 +1,51 @@
+name = "host-health-poll"
+description = "Probes every machine machines.json lists over ssh with a key that machine accepts only from this host, and records each answer as that machine's own host_health snapshot."
+label = "com.convivy.host-health-poll"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/host-health-poll",
+]
+# macOS ONLY, the same reason jobs/host-health-collect.toml's own comment
+# gives: Builder runs on macOS alone from 1.0.
+platforms = ["macos"]
+scope = "system"
+# PINNED TO THE FIRST ENTITY ALONE, the same way and for the same reason
+# jobs/host-health-collect.toml's own `account` comment gives: one poller
+# per machine, never one per entity, and the same account that owns the
+# machine list and the ssh key `payload/bin/host-health-machine ensure-config`
+# writes under its own home.
+account = "agents"
+enabled-by-default = true
+working-directory = "{deploy}/agent-platform-shared"
+# THERE IS NO `agent-platform-shared` ON THE SINGLE-ACCOUNT SHAPE, the same
+# reason jobs/host-health-collect.toml's own pair gives.
+single-account-command = [
+  "{deploy}/agent-platform/.venv/bin/python3",
+  "{deploy}/agent-platform/bin/host-health-poll",
+]
+single-account-working-directory = "{deploy}/agent-platform"
+
+# THE SSH KEY PAIR AND machines.json ARE CREATED HERE, NEVER WITH `creates`:
+# an update's own re-render of this declaration has to reach
+# `payload/bin/host-health-machine` every time, the same reason
+# `jobs/host-health-collect.toml`'s own `prepare` comment gives for
+# `host-health-config` — a later release reaching a host that installed
+# this job before either file existed. Both are left alone once present:
+# `host-health-machine ensure-config` never rewrites an existing key or an
+# existing machines.json, only creates either when it is absent.
+prepare = [
+  ["{python}", "{deploy}/builder-payload/bin/host-health-machine", "ensure-config",
+   "--home", "{home}"],
+]
+
+[log]
+stdout = "{state}/host-health-poll.log"
+stderr = "{state}/host-health-poll.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 600

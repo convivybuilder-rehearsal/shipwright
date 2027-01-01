@@ -12,46 +12,51 @@ not need to have written a program before.
 
 ## What you need
 
-- **Two machines.** This release needs a server, which stays on and runs every session, and a Mac
-  laptop, which runs Deck, the app you work from. The server can be a Linux machine, a virtual
-  machine in the cloud, or a Mac left plugged in.
-- **A terminal you are comfortable opening** on each machine. A terminal is a window where you type
-  commands, and on a Mac the application is called Terminal.
-- **An account of your own on each machine.** This release installs only the single-account shape,
-  which runs Builder on the server as one account, yours; Deck runs on the laptop as your account
-  there. The three-account install, which comes in a later release, runs Builder on the server under
-  two accounts of its own and needs the server's administrator password to create them. Both are
-  explained under Install, below.
+- **One Mac, or two.** Builder supports both, and recommends two. On one Mac, the backend, your
+  sessions and Deck, the app you work from, all run on that Mac. On two Macs, a server stays on and
+  runs every session, left plugged in, while your laptop runs Deck; the server keeps sessions going
+  while the laptop is closed or away, so you can work from anywhere. Most people try Builder on one
+  Mac first and move to two once they are using it. [How many machines Builder
+  runs on](where-everything-runs.md) says more.
+- **A terminal you are comfortable opening** on each Mac you use. A terminal is a window where you
+  type commands, and on a Mac the application is called Terminal.
+- **An account of your own on each Mac you use.** The single-account shape, the default, runs
+  Builder as one account, yours; Deck runs under your account too, on the same Mac or on your
+  laptop. The two-account install runs Builder under one account of its own, and the three-account
+  install under two, and both need the administrator password of the Mac that runs the backend to
+  create them. All three are explained under Install, below.
 - **Claude Code, signed in to your Claude account.** Claude Code is the program that lets you talk
   with Claude, an AI model, in a terminal. Every Builder session is a conversation with Claude in a
   terminal.
 - **A GitHub account, for the three-account install**, which keeps its merge gate on GitHub. GitHub
   is a website that stores a project's files and history, and the merge gate is the rule that a
-  change must pass review before it is accepted. The single-account install can start without a
-  GitHub account.
+  change must pass review before it is accepted. The single-account and two-account installs can
+  start without a GitHub account.
 
-On the three-account install, Homebrew installs anything else Builder needs; Homebrew is a free
-program for the Mac that installs other programs. The single-account install names anything missing
-for you to install. [What you need](what-you-need.md) covers the rest: the machine that keeps
-working while your laptop is shut, the accounts Builder acts through, and where the apps you build
-can live.
+On the two-account and three-account installs, Homebrew installs anything else Builder needs;
+Homebrew is a free program for the Mac that installs other programs. The single-account install
+installs most of the rest itself and names what it cannot. [What you need](what-you-need.md) covers
+everything else: the machine that keeps working while your laptop is shut, the accounts Builder acts
+through, and where the apps you build can live.
 
 ## Install
 
 Builder installs from a terminal with one command, which [Installing Builder](installing.md#the-one-command)
 gives along with a Homebrew route for a Mac, and you name the install's shape as you run it. The shape decides which user
-account on the server Builder runs as, and there are two.
+account on the server Builder runs as, and there are three.
 
 - **The three-account install** creates two accounts, `agents`, which runs Builder, and `reviewers`,
   which runs the agents that review a change, and asks you to turn on Remote Login for `agents` if
   it is off. Remote Login is the Mac setting that allows a login over SSH, which the next section
   uses. The install puts everything Builder owns under one folder in the `agents` account,
   `~/builder` unless you choose another. In a path, `~` stands for an account's home folder.
+- **The two-account install** creates `agents` alone, which runs Builder and also the agents that
+  review a change, so the account that writes a change is the one that reviews it.
 - **The single-account install** creates no account and puts `~/builder` in your own account.
 
-Today the single-account install is the only shape built, and [Installing Builder](installing.md)
-gives its steps. Once the three-account install is built, choose it when you have the administrator
-password, because it keeps the agents away from your own files and credentials. The first install
+[Installing Builder](installing.md) gives the steps for each shape. Choose the three-account install
+when you have the administrator password, because it keeps the agents away from your own files and
+credentials, and read [What does not work yet](install-status.md) first. The first install
 names the folder where you meet the steward. [One account vs. multiple
 accounts on the server](accounts-on-the-server.md) says how the shapes differ, and why the
 three-account install does not run Builder as you.
@@ -61,9 +66,10 @@ three-account install does not run Builder as you.
 The steward is the first session you meet, and it owns no project of its own. It asks what you want
 to build, then gets the smallest real version of that running with you.
 
-To meet it, open Deck on your laptop and add the server to it: [After the
-install](after-installing.md#meet-the-steward) gives the exact steps. Once the server is added, Deck
-creates the steward and shows it on the rail. Click its row to open a terminal attached to it, and
+To meet it, open Deck and add the Mac that runs your sessions, whether that is the same Mac Deck is
+running on or a separate laptop: [After the install](after-installing.md#meet-the-steward) gives the
+exact steps. Once the server is added, Deck creates the steward and shows it on the rail. Click its
+row to open a terminal attached to it, and
 tell it, in plain language, what you want to build.
 
 ## Your first crew
@@ -95,7 +101,7 @@ recommendation. You can decide some merges in advance: the agent policy,
 request an agent may merge once review passes. Out of the box it names none. `agentctl kb merge`,
 the command the Library merges through, reads the policy and refuses anything it does not permit. A
 merge you start from Deck or Orient takes a separate path, through a merge check in the Library, and
-that check approves every merge it is asked about for now, as [What works and what does not yet](install-status.md)
+that check approves every merge it is asked about for now, as [What does not work yet](install-status.md)
 says. Your knowledge repository holds the Reference Room, Builder's store of what your projects hold
 to be true, which many systems call a knowledge base.
 

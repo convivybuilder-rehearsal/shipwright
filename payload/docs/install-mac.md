@@ -2,8 +2,9 @@
 
 On a Mac, Builder installs into one ordinary account and needs no administrator rights to run.
 Everything runs as that account. These steps were run on macOS 26.4 by a standard account on a Mac
-whose administrator is someone else, except where a step says it was not run. The install has not
-been run on a clean Mac.
+whose administrator is someone else, except where a step says it was not run. The one-command
+install has been run on a clean Mac, with the limits [What does not work yet](install-status.md)
+lists; this page's own steps have not.
 
 **The one-command install does the next two sections' program installs itself, where it can.** If an
 administrator is at the keyboard (or Homebrew is already there) when you run it, skip ahead to [Run
@@ -72,10 +73,14 @@ settings; a laptop that travels does not.
 
 ## What the Mac's administrator does once
 
-**Install two programs.** The administrator installs Apple's Command Line Tools, which provide `git`
-and `python3`, and Homebrew's `tmux`. On a test Mac both were already there, and in the account's
-login shell `tmux` resolved through `/opt/homebrew/bin`, which the login shell adds to every
-account's path from `/etc/paths.d/homebrew`, a file Homebrew's installer writes.
+**Install three programs.** The administrator installs Apple's Command Line Tools, which provide
+`git` and `python3`, and Homebrew's `tmux` and `gnupg`, with `brew install tmux gnupg`. On a test
+Mac the first two were already there, and in the account's login shell `tmux` resolved through
+`/opt/homebrew/bin`, which the login shell adds to every account's path from
+`/etc/paths.d/homebrew`, a file Homebrew's installer writes. `gnupg` provides `gpg`, which Orient
+uses to check that each commit it deploys is a merge GitHub signed; a clean macOS 26 has no `gpg`,
+and without it `provision-backend --no-install` stops, names `gpg` as missing and says to install
+`gnupg`.
 
 **Never run the account's copy of Builder as an administrator.** The account can change those files,
 so running them with administrator rights would hand it those rights. When `provision-backend
@@ -92,6 +97,8 @@ credentials the install writes. So first:
 - Make the password a passphrase of four or more words drawn by a generator from a list of 7,776
   words, such as [the EFF's long word list](https://www.eff.org/dice), which gives about 52 bits,
   and use it nowhere else.
+- On the one-Mac layout, with no Tailscale network, skip this `ping` step and the Tailscale check
+  after the sharing step; the router, address and local-network checks still apply.
 - Before you narrow anything in the next step, from a device on the Tailscale network that will be
   outside the allowed set, run `ping -c 3 <the Mac's Tailscale address>` and see replies. That shows
   the device has a route to the Mac, so a probe below that fails is not failing for want of one.
@@ -254,11 +261,31 @@ sh ~/src/shipwright/bin/install-payload
 python3 ~/src/shipwright/bin/stand-up-backend --shape single --seed-registry --activate
 ```
 
-`provision-backend --no-install` never uses `sudo`. It checks every program and, if one is missing,
-stops, names it and says how to install it, and installs nothing. On the test Mac, `stand-up-backend`
-reported `registry seeded, not the tree's` as it placed the backend, which means it started your
-projects registry from Builder's seed as it should. [Installing on Debian or Ubuntu with
-sudo](install-linux.md#run-the-install) says what each of the three commands does.
+On the test Mac, `stand-up-backend` reported `registry seeded, not the tree's` as it placed the
+backend, which means it started your projects registry from Builder's seed as it should.
+
+**What each command does:**
+
+1. `provision-backend --no-install` never uses `sudo`. It checks every program Builder needs —
+   `git`, `tmux`, `gnupg`, which provides `gpg`, and Python 3.11 — and, if one is missing, stops,
+   names it and says how to install it, installing nothing itself.
+2. `install-payload` puts the steward, its skills and your knowledge repository in place. On a
+   first install, it names the folder where you meet the steward as it places the steward there.
+3. `stand-up-backend --shape single --seed-registry --activate` installs Builder as your own
+   account, the single-account shape, which is the one these steps install. `--seed-registry`
+   starts your projects registry, the list of your projects, from Builder's seed, because the
+   source repositories carry the registry of the crews that build Builder, which is not yours. It
+   writes `operator.json`, the file that names you as the operator, into the settings folder
+   `~/.config/convivy`, unless you already have one. It places Builder's backend, links its
+   commands and the two writing skills, registers the tools a session uses to reach the Library,
+   and installs and starts the background services. Before the Library first starts, it creates
+   the Library's database and two credentials Orient uses to reach the Library. It prints what
+   each step did and ends with `every step reported success`, followed by how many steps ran out
+   of how many this setup has, such as `(8 of 8 ran)`.
+
+The other two commands are safe to run again. A second run changes only what is missing or out of
+date, and it never replaces a credential: it prints `skipped … since … exists` for each one already
+there.
 
 Then open a new login shell, so the commands the install linked are on your `PATH`, and check with
 `command -v co agentctl`, which prints two paths under `~/.local/bin`. Those two paths are how you
@@ -293,8 +320,24 @@ After that one login, Builder's services and the tmux server the desktop login s
 themselves, and a Claude session started inside that server, which is where Deck starts crews, came
 up signed in.
 
+## Updating
+
+Move to a later release with either:
+
+```
+curl -fsSL https://convivybuilder.org/install.sh | sh -s -- --update --shape single
+brew upgrade builder && builder-install --update --shape single
+```
+
+[Moving to a later release](after-installing.md#moving-to-a-later-release) says what that does,
+and what it refuses.
+
 ## Next
 
 Go on to [After the install](after-installing.md), which shows what the install put where and takes
 you to the steward and your first crew. If a step refused, find its message under [When something
 goes wrong](installing.md#when-something-goes-wrong).
+
+If you installed the two- or three-account shape instead of the single account this page covers,
+finish its certificate ceremony with your signing Mac before you dispatch anything; [After the
+install](after-installing.md#enrolling-this-machines-certificates) says how.

@@ -6,7 +6,7 @@ describing every change since the release before it, and this tool reads those
 digests against the fork so its owner can choose which changes to take.
 
     upstream.py report  [--upstream REF] [--base BRANCH] [--json]
-    upstream.py apply   CHANGE_ID... [--upstream REF] [--base BRANCH] [--open-prs] [--remote NAME]
+    upstream.py apply   CHANGE_ID... [--upstream REF] [--base BRANCH]
     upstream.py decline CHANGE_ID... [--upstream REF] [--base BRANCH]
     upstream.py merged  CHANGE_ID... [--upstream REF] [--base BRANCH]
 
@@ -35,9 +35,10 @@ conflicts if any file does, is taken if every file is, and applies cleanly if
 not.
 
 WHAT APPLY DOES. For each change it builds one branch from the base branch with
-git plumbing, leaving the working tree and the current branch alone, commits the
-change's files with its What and Why, and with --open-prs pushes the branch and
-opens one pull request, so each change goes through the fork's own review.
+git plumbing, leaving the working tree and the current branch alone, and commits
+the change's files with its What and Why. Pushing the branch and opening its
+pull request, so each change goes through the fork's own review, happens
+outside this tool.
 
 WHAT DECLINE AND MERGED DO. Each records the operator's decision about a change
 in DECISIONS, in the working tree, for the operator to commit through the fork's
@@ -423,26 +424,8 @@ def build_branch(change: dict, base: str) -> str:
     return branch
 
 
-def github_repo(remote: str) -> str:
-    """OWNER/REPO for a GitHub remote, so `gh` opens the pull request on the fork itself."""
-    url = git("remote", "get-url", remote).decode().strip()
-    match = re.match(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-                     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", url)
-    if not match:
-        raise Refused(
-            f"--open-prs needs {remote} to be a GitHub repository, and its URL is {url}. "
-            f"Leave out --open-prs and open the pull requests by hand."
-        )
-    return match.group(1)
-
-
 def apply(args) -> int:
     _, _, changes = survey(args.upstream, args.base)
-    # WITHOUT --repo, gh CHOOSES THE REPOSITORY ITSELF, and with an `upstream`
-    # remote beside `origin` it can open the pull request on Builder's own
-    # repository instead of the fork (review, round 1). Resolved before any
-    # branch is made, so a refusal here leaves nothing behind.
-    repo = github_repo(args.remote) if args.open_prs else None
     chosen = pick(changes, args.changes)
     blocked = [c["id"] + f" ({c['status']})" for c in chosen if c["status"] != "clean"]
     if blocked:
@@ -454,21 +437,6 @@ def apply(args) -> int:
     for change in chosen:
         branch = build_branch(change, args.base)
         print(f"{change['id']}: committed on {branch}")
-        if args.open_prs:
-            git("push", args.remote, f"refs/heads/{branch}:refs/heads/{branch}")
-            body = (
-                f"What: {change.get('what', '')}\n\nWhy: {change.get('why', '')}\n\n"
-                f"If your fork has diverged: {change.get('diverged', '')}\n\n"
-                f"Taken from upstream release {change['release']} ({change['id']}).\n"
-            )
-            result = subprocess.run(
-                ["gh", "pr", "create", "--repo", repo, "--head", branch, "--base", args.base,
-                 "--title", change["title"], "--body", body],
-                capture_output=True, text=True, check=False,
-            )
-            if result.returncode != 0:
-                raise Refused(f"gh pr create for {branch} failed: {result.stderr.strip()}")
-            print(f"{change['id']}: pull request {result.stdout.strip()}")
     return 0
 
 
@@ -501,9 +469,6 @@ def main(argv: list[str]) -> int:
             p.add_argument("--json", action="store_true", help="print the report as JSON")
         else:
             p.add_argument("changes", nargs="+", metavar="CHANGE_ID")
-        if name == "apply":
-            p.add_argument("--open-prs", action="store_true", help="push each branch and open its pull request")
-            p.add_argument("--remote", default="origin", help="the fork's remote to push to")
     args = parser.parse_args(argv)
     if not Path(".git").exists():
         raise Refused(f"run {PROG} from the root of the fork's checkout")

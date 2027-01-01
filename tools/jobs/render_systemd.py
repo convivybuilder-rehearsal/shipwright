@@ -1,6 +1,6 @@
 """Render a job declaration as systemd units.
 
-systemd is the supervisor on Ubuntu 22.04, a platform the backend is committed
+systemd is the supervisor on Ubuntu 24.04, a platform the backend is committed
 to run on alongside macOS. A scheduled job becomes two units, a `.service`
 saying what to run and a `.timer` saying when; a long-running job becomes a
 `.service` alone.
@@ -149,6 +149,11 @@ def _service_body(job: Job, directory: accounts.Directory) -> list[str]:
         lines.append("Restart=on-failure")
     if job.restart.delay_seconds is not None:
         lines.append(f"RestartSec={job.restart.delay_seconds}")
+    if job.restart.prevent_exit_status:
+        lines.append(
+            "RestartPreventExitStatus="
+            + " ".join(str(code) for code in job.restart.prevent_exit_status)
+        )
     if job.stop_timeout_seconds is not None:
         lines.append(f"TimeoutStopSec={job.stop_timeout_seconds}")
 

@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""library-deploy — root's deploy step for an install that follows the Library's `main`.
+
+    sudo /opt/builder/libexec/library-deploy                one cycle; what the root job runs
+    sudo /opt/builder/libexec/library-deploy --accept <sha>  a person accepts and places <sha>
+    sudo /opt/builder/libexec/library-deploy --accept <fix> --accept <unservable>
+                                                              a person names more than one commit;
+                                                              see `orient-deploy`'s own "A COMMIT
+                                                              NO MERGE MADE HALTS DEPLOYS"
+    sudo /opt/builder/libexec/library-deploy --enable --bypass-list-confirmed
+    sudo /opt/builder/libexec/library-deploy --disable
+
+**THE LIBRARY'S OWN COUNTERPART OF `orient-deploy`.** The Library runs under
+its own no-login account (`_library` on macOS, `library` on Linux, company
+decision 0025 point 5), which runs no agent-platform code and holds no
+checkout of its own, so an old self-deploy job cannot run there. This is
+root's replacement, sharing `bin/deploy_core.py` with `orient-deploy`: the
+token mint, the fetch, the signed-merge check against the web-flow keyring,
+the records and the one signal per commit and reason. Read `orient-deploy`'s
+own docstring for what the two share; this documents only what differs.
+
+**OFF UNLESS A PERSON TURNS IT ON**, by `install.json`'s `follow_library_main`,
+which only `--enable` writes (and `--bypass-list-confirmed` guards the same
+way as `orient-deploy`'s own, against the ruleset guarding the Library's
+`main`).
+
+**WHAT A CYCLE DOES, BEYOND THE SHARED STEPS.** Once a fetched tip's
+first-parent path is accepted, the commit is extracted into its own
+root-owned tree and placed — `install-backend --from-tree`, as the
+Library's own account — before `library-predeploy` ever runs: the venv
+`library-predeploy` runs alembic with is the placed area's, which
+`install-backend` builds at `<placed>/.venv`, and the extracted tree has no
+venv at all. Once placed, this runs, in a child dropped to the Library's own
+account:
+
+    <placed>/bin/library-predeploy --tree <placed> --db <vault>
+
+`<placed>` is `{deploy}/library`, resolved against the Library's own account
+home exactly as `jobs/library.toml`'s own `{deploy}` is, and exactly as
+`install-backend`'s own default `--deploy` is when it runs as that account
+with neither `--deploy` nor `BUILDER_DEPLOY_ROOT` of its own set — this never
+passes either. `<vault>` is `LIBRARY_DB`, read from `jobs/library.toml`'s own
+declaration, resolved the same way (never read from a live process, which a
+dropped child inherits none of). `library-predeploy` is the Library's own
+entry point, never reimplemented here. It does the pending-migration check,
+the `LIBRARY_AUTO_APPLY` test, the backup and the `alembic upgrade` itself,
+and its exit status decides what happens next:
+
+  0: nothing pending, or migrated and confirmed; its stdout may name a
+     backup, logged here. This goes on to restart the Library and wait for
+     it to serve.
+  2: refused — a person must act (an unknown vault revision, or one
+     `LIBRARY_AUTO_APPLY` would otherwise migrate unattended), with the
+     reason on stderr. The placed area, which already holds this commit's
+     files, is re-placed with the previously deployed commit —
+     `install-backend` alone, no `library-predeploy` — so it matches what
+     the Library is still running; the Library is never restarted, and it
+     keeps serving the deployed commit. On the very first deploy, before any
+     commit is recorded as deployed, there is no earlier commit to re-place
+     by name, so the placed area is instead swapped back to whatever it
+     held before this run — `install-backend`'s own `<area>.previous`,
+     which its `swap()` parks rather than deletes. A later main commit is a
+     new target and tries once; `--accept` on the same target reruns
+     `library-predeploy`, but a cause that still holds still answers 2, so
+     `--accept` never turns a 2 into a deploy on its own.
+  1, or any other status: failed (the backup, the upgrade, or re-reading
+     the vault afterward), with its reason and the kept backup path on
+     stderr. Recorded and signalled the same way as a 2, re-placing the
+     previously deployed commit the same way; `--accept` reruns it, and a
+     cause that has since cleared may now succeed.
+
+A placed area with no `bin/library-predeploy`, or one that is not
+executable, is refused as failed, saying so, the same way a 1 is — and
+re-places the previously deployed commit the same way.
+
+**NEITHER A ROLLED-BACK SWAP NOR A RE-PLACEMENT AFTER A REFUSED OR FAILED
+PREDEPLOY EVER RE-RUNS `library-predeploy`.** The commit either one places
+already passed its own migration when it was first placed, so both place it
+with `install-backend` alone.
+
+**HEALTH.** A cycle calls a placed commit served only once both read it:
+the Library's own marker, under its own control directory (a line
+`commit: <sha>`, read only as its own account), and `GET
+http://127.0.0.1:<port>/health`'s own `commit` field (`staged_commit` only
+reports). The port, like `LIBRARY_DB` above, is read from `jobs/library.toml`'s
+own declaration; `8100` when it names none, matching every other reader of
+the Library's own API in this repository. The deadline is
+`_DRAIN_DEADLINE_SECONDS`, read as a line of text from the extracted tree's
+own `app.py` (never imported — root never runs a line of the Library's own
+code outside the dropped child that runs `library-predeploy`), plus a
+startup allowance.
+
+**SIGNALS.** `deploy_failure` is posted with the credential at
+`<Library home>/.library/deploy-watch-token` — `.library` is the Library's
+own existing control-directory convention (see `bin/enroll-signer`'s and
+`bin/make-orient-statement-key`'s own `.library/person-save`), not a new one.
+This code never mints that credential; a missing one is logged, and the
+refusal is still recorded regardless.
+
+**THE READ APP.** On the three-account shape, the approver App mints the
+read token, exactly as it does for `orient-deploy`. On the two-account
+shape, a dedicated Library read key, placed with `github-gate --place-key
+--shape two --library-read`, mints it instead — the same shape as
+`orient-deploy`'s own Orient read key, since this shape has no approver App
+and the Library's repository may be private.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import platform as platform_mod
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROG = "library-deploy"
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# `install-privileged` refuses, before anything else loads, unless it sits in
+# root's own extracted tree, so loading it checks this tree too. Its bare-copy,
+# token, fetch, ancestry, extraction and atomic-write code is reused as it is.
+ip = _load_sibling("install_privileged", "install-privileged")
+gg = ip.gg
+Refused = ip.Refused
+# The dropped-child runner (`run_as_account`) and the account lookups
+# (`account_home`, `account_ids`, `owned_by`), each written generically
+# despite living beside Orient's own placement code.
+po = _load_sibling("place_orient", "place-orient")
+# What this shares with `orient-deploy`: the token, fetch, ancestry and
+# signed-merge check, the records, and the signal.
+dc = _load_sibling("deploy_core", "deploy_core.py")
+Refusal = dc.Refusal
+signal_once = dc.signal_once
+locked = dc.locked
+sys.path.insert(0, str(HERE.parent / "tools"))
+
+FOLLOW_KEY = ip.FOLLOW_LIBRARY_MAIN_KEY
+SHA = dc.SHA
+utc_stamp = dc.utc_stamp
+
+# Root's own records, under the root-owned prefix.
+RECORD_DIR = ("var", "library-deploy")
+
+# The state file a person reads: root 644, in a root 755 directory under the
+# root-owned `run`.
+STATE_DIR = ("run", "library-deploy")
+STATE_FIELDS = ("checked_at", "main_tip", "deployed_commit", "last_refusal")
+
+# Duplicated from `bin/provision-accounts`' own `LIBRARY_ACCOUNT_NAMES` and
+# `bin/install-privileged`'s own copy of the same table, the way
+# `bin/place-orient` duplicates `ORIENT_ACCOUNT_NAMES` rather than importing
+# either.
+LIBRARY_ACCOUNT_NAMES = {"macos": "_library", "linux": "library"}
+
+# The Library's own control directory under its home: the same `.library`
+# name its person-save and statement-key tools already write under (see
+# `bin/enroll-signer`'s and `bin/make-orient-statement-key`'s own
+# `.library/person-save`), not a new convention. The deploy-watch
+# credential's own name under it is this CQ's own.
+LIBRARY_CONTROL = ".library"
+CAPTURE_TOKEN = (LIBRARY_CONTROL, "deploy-watch-token")
+# The marker the Library's own install step writes once it is serving a
+# commit: a line `commit: <sha>`, read only as the Library's own account.
+SERVING_MARKER = (LIBRARY_CONTROL, "library-serving-commit")
+SERVING_LINE = re.compile(r"commit:\s*([0-9a-f]{40})")
+
+# The Library's own job declaration in this tree, read for its label, its
+# `LIBRARY_DB` and its port.
+LIBRARY_JOB = Path("jobs", "library.toml")
+FOLLOW_JOBS = Path("jobs", "follow-library-main")
+FOLLOW_LABEL = "com.convivy.library-deploy"
+
+# How often a placed commit is asked whether it is serving; the deadline
+# itself is read per commit from its own tree's `app.py` (see
+# `Host.drain_deadline`), plus this startup allowance.
+SERVE_POLL_SECONDS = 2
+STARTUP_ALLOWANCE_SECONDS = 30
+# `app.py`'s own drain-deadline constant, read as a line of text, never
+# imported.
+DRAIN_DEADLINE_LINE = re.compile(r"^_DRAIN_DEADLINE_SECONDS\s*=\s*([0-9]+)", re.MULTILINE)
+# The default port, matching every other reader of the Library's own API in
+# this repository (`tools/record-releases`, `orient-deploy`'s own
+# `LIBRARY_URL`) when `jobs/library.toml` names none.
+DEFAULT_LIBRARY_PORT = "8100"
+
+SIGNAL_SOURCE = "library-deploy"
+SIGNAL_KIND = "deploy_failure"
+SIGNAL_PRODUCT = "library"
+
+
+def follows_main(stored: dict) -> bool:
+    """Only the JSON value `true` turns the step on; anything else is off."""
+    return stored.get(FOLLOW_KEY) is True
+
+
+def library_account_name(platform: str | None = None) -> str:
+    return LIBRARY_ACCOUNT_NAMES[platform or ("macos" if platform_mod.system() == "Darwin" else "linux")]
+
+
+# --- the host: everything that reaches outside this tree's own files ---------
+
+
+class Host:
+    """The side effects a cycle has on the machine: the token, `library-predeploy`,
+    the placement, the restart, the Library's own marker and health, and the
+    signal. Tests replace it."""
+
+    def __init__(self, ctx: "Context") -> None:
+        self.ctx = ctx
+        self._label: str | None = None
+        self._environment: dict | None = None
+
+    # The Library's account, resolved when first needed.
+    def library(self) -> tuple[str, Path, int, int]:
+        name = library_account_name()
+        home = po.account_home(name)
+        ids = po.account_ids(name)
+        if home is None or ids is None:
+            raise Refused(f"there is no {name} account on this machine, so there is no Library "
+                          f"account to place into.")
+        if not po.owned_by(home, ids[0]):
+            raise Refused(f"{home} (home of {name}) is not owned by its own account.")
+        return name, Path(home), ids[0], ids[1]
+
+    def read_token(self) -> tuple[str, object]:
+        cfg = self.ctx.cfg
+        key_path, app_id = gg.placed_key(self.ctx.prefix, library_read=cfg["shape"] == "two")
+        gh = gg.GitHub(api=cfg["api_base"])
+        value = ip.read_token(gh, gg.app_jwt(key_path, app_id), cfg["org"], self.ctx.repo)
+        return value, gh.revoke
+
+    def _machine(self):
+        """This account's `{deploy}`, `{state}` and so on, resolved against
+        the Library's own account home — never read from a live process,
+        which a dropped child inherits none of. `environment()` resolves
+        `jobs/library.toml` against this same machine, and `placed_tree()`
+        reads its `{deploy}` from it too."""
+        from jobs import placeholders
+        _name, home, _uid, _gid = self.library()
+        return placeholders.Machine.for_home(str(home), root="", python=sys.executable)
+
+    def environment(self) -> dict:
+        """`jobs/library.toml`'s own environment, resolved against the
+        Library's own account home — never read from a live process, which a
+        dropped child inherits none of."""
+        if self._environment is None:
+            from jobs import declaration, placeholders
+            job = declaration.load(HERE.parent / LIBRARY_JOB)
+            self._environment = placeholders.resolve(job, self._machine()).environment
+        return self._environment
+
+    def db_path(self) -> str:
+        db = self.environment().get("LIBRARY_DB")
+        if not db:
+            raise Refused(f"{LIBRARY_JOB} names no LIBRARY_DB. Nothing was deployed.")
+        return db
+
+    def port(self) -> str:
+        return self.environment().get("LIBRARY_PORT") or DEFAULT_LIBRARY_PORT
+
+    def placed_tree(self) -> str:
+        """Where `install-backend --from-tree library=<tree>` places the
+        Library: `{deploy}/library`. `{deploy}` is resolved exactly as
+        `jobs/library.toml`'s own `{deploy}` is, in `_machine()` above, and
+        that is also `install-backend`'s own default `--deploy` when it runs
+        as the Library's account with neither `--deploy` nor
+        `BUILDER_DEPLOY_ROOT` of its own set — `install()` below passes
+        neither. `library` is the repository name `install()` already
+        passes to `--only` and `--from-tree`."""
+        return os.path.join(self._machine().deploy, "library")
+
+    def predeploy(self, tree: str, sha: str) -> None:
+        """Run `<tree>/bin/library-predeploy --tree <tree> --db <vault>` as a
+        child dropped to the Library's own account, raising a `Refusal`
+        naming the right reason for anything but a clean exit. Never
+        reimplements a line of what `library-predeploy` itself does.
+
+        `tree` is the PLACED area (`placed_tree()`), never the extracted
+        tree: `library-predeploy` runs alembic with `<tree>/.venv/bin/python`,
+        and only the placed area has a `.venv` — `install()` builds it
+        there. An extracted tree has none, so this is called after
+        `install()`, not before."""
+        name, _home, _uid, _gid = self.library()
+        script = os.path.join(tree, "bin", "library-predeploy")
+        if not os.path.isfile(script) or not os.access(script, os.X_OK):
+            raise Refusal("predeploy-missing", sha,
+                          f"{sha} has no executable bin/library-predeploy. Nothing was deployed.")
+        argv = [po.SUDO, "-u", name, "-H", script, "--tree", tree, "--db", self.db_path()]
+        done = subprocess.run(argv, env=ip.CLEAN_ENV, cwd="/", capture_output=True, check=False)
+        out = done.stdout.decode("utf-8", "replace").strip()
+        err = done.stderr.decode("utf-8", "replace").strip()
+        if done.returncode == 0:
+            if out:
+                print(f"library-predeploy: {out}")
+            return
+        if done.returncode == 2:
+            raise Refusal("predeploy-refused", sha, err or "library-predeploy refused (exit 2).")
+        raise Refusal("predeploy-failed", sha,
+                      err or f"library-predeploy exited {done.returncode}.")
+
+    def install(self, tree: str, sha: str) -> None:
+        """`install-backend --from-tree`, as the Library's own account: the
+        placement alone, no migration step. Used after `predeploy` succeeds,
+        and for a swap-back to a commit already migrated when it was first
+        placed."""
+        name, _home, _uid, _gid = self.library()
+        argv = [po.SUDO, "-u", name, "-H", sys.executable, str(HERE / "install-backend"),
+                "--only", "library", "--from-tree", f"library={tree}",
+                "--expect-commit", f"library={sha}", "--python", sys.executable]
+        print(f"→ place: {' '.join(argv[4:])}")
+        done = subprocess.run(argv, env=ip.CLEAN_ENV, cwd="/", check=False)
+        if done.returncode != 0:
+            raise Refused(f"install-backend exited {done.returncode} placing {sha}")
+
+    def restore_unplaced(self, tree: str) -> bool:
+        """Undo `install()`'s own swap on the one occasion
+        `restore_previous_placement` has no earlier commit to re-place by
+        name: the first deploy, before any commit is recorded as deployed.
+
+        Reuses `install-backend`'s own convention rather than a backup of
+        its own: `swap()` parks whatever occupied `tree` before a placement
+        at `<tree>.previous` and only deletes it at the START of the next
+        swap, so the tree `install-library` originally placed is still
+        there. This renames it back into `tree`, as the Library's own
+        account, with the commit `install()` just placed becoming the new
+        `.previous` — the next real deploy's own `swap()` already knows how
+        to clear that. Returns whether there was something parked to
+        restore; false only if `tree` held nothing before this run, which an
+        install-library placement rules out in practice."""
+        _name, _home, uid, gid = self.library()
+        area = Path(tree)
+        previous = area.with_name(area.name + ".previous")
+        unplaced = area.with_name(area.name + ".unplaced")
+
+        def restore() -> bool:
+            # LSTAT, NEVER is_dir(): on a first --accept the refused tree's
+            # own library-predeploy has just run as this account, before any
+            # signed-merge check, and can have planted a symlink at either
+            # name. is_dir() follows one, and the renames below would then
+            # move whatever it points at into the area the Library loads.
+            # install-backend's swap() refuses a symlink here
+            # (refuse_foreign) for the same reason.
+            for path in (area, previous):
+                try:
+                    st = os.lstat(path)
+                except FileNotFoundError:
+                    if path == previous:
+                        return False
+                    raise Refused(f"{path} is missing, so there is nothing to swap back.")
+                if stat.S_ISLNK(st.st_mode):
+                    raise Refused(f"{path} is a symlink. Refusing to restore through it: "
+                                  f"following a link here would place whatever it points at.")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise Refused(f"{path} is not a directory. Refusing to restore through it.")
+            os.rename(area, unplaced)
+            os.rename(previous, area)
+            os.rename(unplaced, previous)
+            return True
+
+        return po.run_as_account(uid, gid, restore)
+
+    def label(self) -> str:
+        """The Library's own job label, read from this tree's own
+        declaration. Imported here, when a restart needs it, the same reason
+        `orient-deploy`'s own `Host.label` defers the import."""
+        if self._label is None:
+            from jobs import declaration
+            self._label = declaration.load(HERE.parent / LIBRARY_JOB).label
+        return self._label
+
+    def restart(self) -> None:
+        if sys.platform == "darwin":
+            argv = ["/bin/launchctl", "kickstart", "-k", f"system/{self.label()}"]
+        else:
+            argv = ["/usr/bin/systemctl", "restart", f"{self.label()}.service"]
+        done = subprocess.run(argv, env=ip.CLEAN_ENV, cwd="/", capture_output=True, check=False)
+        if done.returncode != 0:
+            raise Refused(f"{' '.join(argv)} exited {done.returncode}: {ip.tail(done.stderr)}")
+
+    def serving_commit(self) -> str | None:
+        _name, home, uid, gid = self.library()
+
+        def read() -> str | None:
+            data = ip.read_beneath(str(home), SERVING_MARKER)
+            if data is None:
+                return None
+            m = SERVING_LINE.search(data.decode("utf-8", "replace"))
+            return m.group(1) if m else None
+
+        return po.run_as_account(uid, gid, read)
+
+    def health_commit(self) -> str | None:
+        """`GET /health`'s own `commit` field, read directly: the loopback
+        port is not another account's to cross through a dropped child."""
+        url = f"http://127.0.0.1:{self.port()}/health"
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        return payload.get("commit") if isinstance(payload, dict) else None
+
+    def is_serving(self, sha: str) -> bool:
+        return self.serving_commit() == sha and self.health_commit() == sha
+
+    def drain_deadline(self, tree: str) -> int:
+        text = ip.read_tree_file(tree, "app.py").decode("utf-8", "replace")
+        m = DRAIN_DEADLINE_LINE.search(text)
+        if not m:
+            raise Refused(f"{tree}/app.py names no _DRAIN_DEADLINE_SECONDS. Nothing was deployed.")
+        return int(m.group(1))
+
+    def post_signal(self, payload: dict) -> None:
+        _name, home, uid, gid = self.library()
+        url = f"http://127.0.0.1:{self.port()}/signals"
+
+        def post() -> int:
+            token = ip.read_beneath(str(home), CAPTURE_TOKEN, one_name=True)
+            if not token or not token.strip():
+                raise Refused(f"the Library's account holds no deploy-watch-token under {home}.")
+            request = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"), method="POST",
+                headers={"Content-Type": "application/json", "Library-Protocol": "1",
+                         "Authorization": f"Bearer {token.decode('utf-8', 'replace').strip()}"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    status = response.status
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+            if status not in (200, 201):
+                raise Refused(f"the Library answered {status} to the signal")
+            return status
+
+        po.run_as_account(uid, gid, post)
+
+    def now(self) -> float:
+        return time.time()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+class Context:
+    """One run's settings, paths and host."""
+
+    def __init__(self, prefix: str, cfg: dict, stored: dict, host_factory=Host) -> None:
+        self.prefix = prefix
+        self.cfg = cfg
+        self.stored = stored
+        self.ip = ip
+        self.prog = PROG
+        self.repo = cfg["library_repo"]
+        self.bare = os.path.join(prefix, "src", f"{self.repo}.git")
+        self.url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{self.repo}"
+        self.signal_source = SIGNAL_SOURCE
+        self.signal_kind = SIGNAL_KIND
+        self.signal_product = SIGNAL_PRODUCT
+        self.state_dir = STATE_DIR
+        self.state_fields = STATE_FIELDS
+        self.serve_poll = SERVE_POLL_SECONDS
+        self.host = host_factory(self)
+
+    @classmethod
+    def load(cls, prefix: str, host_factory=Host) -> "Context":
+        stored = ip.load_config(prefix)
+        fixtures = ip.fixture_settings(prefix)
+        cfg = {**ip.DEFAULTS, **{k: stored[k] for k in ip.PERSISTED if k in stored}, **fixtures}
+        return cls(prefix, cfg, stored, host_factory)
+
+    def gpg_program(self) -> str:
+        return dc.GPG_PROGRAMS.get(platform_mod.system(), dc.GPG_PROGRAMS["Linux"])
+
+    def record_dir(self) -> str:
+        var = os.path.join(self.prefix, "var")
+        ip.make_dir(var, 0o755)
+        path = os.path.join(var, *RECORD_DIR[1:])
+        ip.make_dir(path, 0o755)
+        return path
+
+    def record_path(self, name: str) -> str:
+        return os.path.join(self.record_dir(), name)
+
+    def read_record(self, name: str) -> bytes | None:
+        self.record_dir()
+        return ip.read_beneath(self.prefix, (*RECORD_DIR, name))
+
+    def check_settings(self) -> None:
+        if self.cfg.get("shape") not in ("two", "three"):
+            raise Refused(f"{ip.CONFIG} names shape {self.cfg.get('shape')!r}; the deploy step "
+                          f"runs on the two- and three-account shapes only.")
+        if not self.cfg.get("org") or not ip.ORG.fullmatch(str(self.cfg["org"])):
+            raise Refused(f"{ip.CONFIG} names no GitHub organisation.")
+
+
+# The lock, the records and the signal are `deploy_core`'s own.
+deployed_commit = dc.deployed_commit
+write_deployed = dc.write_deployed
+read_failed = dc.read_failed
+write_failed = dc.write_failed
+clear_failed = dc.clear_failed
+record_acceptance = dc.record_acceptance
+write_state = dc.write_state
+
+# --- fetching, checking, placing ---------------------------------------------
+
+# The token mint, the fetch and the signed-merge check are `deploy_core`'s own.
+fetch_tip = dc.fetch_tip
+check_path = dc.check_path
+newest_of = dc.newest_of
+
+
+def wait_serving(ctx: Context, sha: str, tree: str) -> bool:
+    timeout = ctx.host.drain_deadline(tree) + STARTUP_ALLOWANCE_SECONDS
+
+    def is_serving() -> bool:
+        return ctx.host.is_serving(sha)
+
+    def report(exc: Exception) -> None:
+        print(f"{PROG}: asking whether {sha} is serving: {exc}", file=sys.stderr)
+
+    return dc.wait_until(ctx, is_serving, timeout, ctx.serve_poll, on_error=report)
+
+
+def restore_previous_placement(ctx: Context, previous: str | None, sha: str, cause: Refusal) -> None:
+    """A predeploy refusal or failure leaves the placed area (which
+    `install()` already overwrote) matching `sha` rather than what the
+    Library is still running. Since `install-backend` replaces the deploy
+    area's files in place rather than switching a pointer between per-commit
+    directories, this re-places `previous` with `install-backend` alone — no
+    `library-predeploy`, since `previous` already passed its own migration
+    when it was first placed — so the placed area matches what the Library
+    is still running and a later unplanned restart cannot start `sha`'s
+    unmigrated code. Never restarts the Library.
+
+    `previous` is `None` only on the very first deploy, before any commit is
+    recorded as deployed — there is then no commit to re-place by name, so
+    this instead undoes `install()`'s own swap (`Host.restore_unplaced`),
+    leaving the placed area exactly as it was before this run."""
+    if previous is None:
+        try:
+            restored = ctx.host.restore_unplaced(ctx.host.placed_tree())
+        except Exception as exc:
+            print(f"{PROG}: {cause.reason} on {sha}, and restoring the placed area to what it "
+                  f"held before this run failed too ({exc}). The placed area may still hold "
+                  f"{sha}'s own files.", file=sys.stderr)
+            return
+        if not restored:
+            print(f"{PROG}: {cause.reason} on {sha}, and there was nothing parked to restore the "
+                  f"placed area to. The placed area may still hold {sha}'s own files.",
+                  file=sys.stderr)
+        return
+    try:
+        previous_tree = ip.extract(ctx.prefix, ctx.bare, ctx.repo, previous)
+        ctx.host.install(previous_tree, previous)
+    except Exception as exc:
+        print(f"{PROG}: {cause.reason} on {sha}, and re-placing {previous} failed too ({exc}). "
+              f"The placed area may still hold {sha}'s own files.", file=sys.stderr)
+
+
+def place_and_confirm(ctx: Context, previous: str | None, sha: str) -> None:
+    """Place `sha` from its own root-owned tree with `install-backend`, then
+    run `library-predeploy` against the placed area — never the extracted
+    tree, which has no `.venv` for it to run alembic with — restart the
+    Library, and wait for it to serve. A failed build leaves the running
+    version alone. A predeploy refusal or failure re-places `previous`
+    (`restore_previous_placement`) and never restarts. A server that does
+    not come up is swapped back to `previous`, which is placed again with no
+    migration step, since it already passed its own when it was first
+    placed."""
+    try:
+        tree = ip.extract(ctx.prefix, ctx.bare, ctx.repo, sha)
+        ctx.host.install(tree, sha)
+    except Exception as exc:
+        raise Refusal("build-failed", sha, f"placing {sha} failed ({exc}). The site still "
+                                           f"serves {previous or 'what it served'}.")
+    try:
+        ctx.host.predeploy(ctx.host.placed_tree(), sha)
+    except Refusal as exc:
+        restore_previous_placement(ctx, previous, sha, exc)
+        raise
+    try:
+        ctx.host.restart()
+    except Exception as exc:
+        failed = f"restarting the Library on {sha} failed ({exc})"
+        up = False
+    else:
+        up = wait_serving(ctx, sha, tree)
+        failed = f"{sha} did not come up in time"
+    if up:
+        return
+    if previous is None:
+        raise Refusal("not-serving", sha, f"{failed}, and there is no earlier commit to swap back to.")
+    try:
+        previous_tree = ip.extract(ctx.prefix, ctx.bare, ctx.repo, previous)
+        ctx.host.install(previous_tree, previous)
+    except Exception as exc:
+        how = f"swapping back to {previous} failed too ({exc})"
+    else:
+        try:
+            ctx.host.restart()
+        except Exception as exc:
+            how = f"restarting the Library on {previous} failed too ({exc})"
+        else:
+            back = wait_serving(ctx, previous, previous_tree)
+            how = f"swapped back to {previous}, which is serving again" if back else (
+                f"swapped back to {previous}, which has not come up either")
+    raise Refusal("not-serving", sha, f"{failed}; {how}.")
+
+
+# --- the modes ---------------------------------------------------------------
+
+
+def cycle(ctx: Context) -> int:
+    """One cycle: 0 when the tip is serving, 1 when this cycle refused."""
+    state = {"checked_at": utc_stamp(ctx.host.now()), "main_tip": None,
+             "deployed_commit": None, "last_refusal": None}
+    refusal: Refusal | None = None
+    try:
+        ctx.check_settings()
+        deployed = deployed_commit(ctx)
+        state["deployed_commit"] = deployed
+        tip = fetch_tip(ctx, deployed)
+        state["main_tip"] = tip
+        if deployed is None:
+            raise Refusal("no-deployed-commit", tip,
+                          f"nothing records which commit of {ctx.repo} is deployed, so there is "
+                          f"nothing to check main against. A person names the commit to start "
+                          f"from with `{PROG} --accept <sha>`.")
+        if tip != deployed:
+            check_path(ctx, deployed, tip)
+            failed = read_failed(ctx)
+            if failed is not None and failed["commit"] == tip:
+                raise Refusal(failed["reason"], tip,
+                              f"{tip} already failed on an earlier cycle ({failed['reason']}), and "
+                              f"main has not moved past it, so it is not placed again. The "
+                              f"site still serves {deployed}. A person can retry it sooner with "
+                              f"`{PROG} --accept {tip}`.")
+            # The Library polls nothing of root's, but a fresh record before
+            # the restart still lets a person watching state.json see the
+            # cycle in progress rather than its last finished shape.
+            write_state(ctx, dict(state))
+            try:
+                place_and_confirm(ctx, deployed, tip)
+            except Refusal as exc:
+                write_failed(ctx, tip, exc.reason)
+                raise
+            state["deployed_commit"] = tip
+            clear_failed(ctx)
+            print(f"{PROG}: deployed {tip}")
+        if ctx.read_record(dc.DEPLOYED) is None or tip != deployed:
+            write_deployed(ctx, tip)
+    except Refusal as exc:
+        refusal = exc
+    except Exception as exc:
+        refusal = Refusal("error", state["main_tip"] or state["deployed_commit"],
+                          f"{type(exc).__name__}: {exc}. Nothing was deployed.")
+    if refusal is not None:
+        print(f"{PROG}: {refusal.reason}: {refusal.message}", file=sys.stderr)
+        state["last_refusal"] = refusal.as_state()
+        try:
+            signal_once(ctx, refusal)
+        except Exception as exc:
+            print(f"{PROG}: could not record the signal: {exc}", file=sys.stderr)
+    write_state(ctx, state)
+    return 0 if refusal is None else 1
+
+
+def accept(ctx: Context, shas: list[str], who: str) -> int:
+    """A person accepts one or more commits named with `--accept`, each of
+    which must be on the Library's `main`. The newest of them, by
+    first-parent order, must descend from the deployed commit, and is the
+    one placed; every other name must lie on the first-parent path from the
+    deployed commit to it. This always attempts placement, `library-predeploy`
+    included, whatever a previous cycle's own record says: a commit that
+    still answers 2 still refuses, and one that answered 1 may now succeed."""
+    bad = next((sha for sha in shas if not SHA.fullmatch(sha)), None)
+    if bad is not None:
+        raise Refused(f"--accept takes a full 40-character commit, and {ip.printable(bad)!r} is not one.")
+    ctx.check_settings()
+    deployed = deployed_commit(ctx)
+    if deployed is None and len(shas) > 1:
+        raise Refused("nothing records a deployed commit yet, so --accept names only the "
+                      "commit to start from, once. Nothing was placed.")
+    try:
+        tip = fetch_tip(ctx, deployed)
+        for sha in shas:
+            if not ip.is_ancestor(ctx.bare, sha, tip):
+                raise Refused(f"{sha} is not on {ctx.repo}'s main, whose tip is {tip}. Nothing was placed.")
+        newest = newest_of(ctx, shas)
+        if deployed == newest:
+            print(f"{PROG}: {newest} is already deployed; nothing to accept.")
+            return 0
+        if deployed is not None:
+            path = dc.first_parent_path(ip, ctx.bare, deployed, newest)
+            off_path = next((sha for sha in shas if sha != newest and sha not in path), None)
+            if off_path is not None:
+                raise Refused(f"{off_path} does not lie on main's first-parent path from the "
+                              f"deployed commit {deployed} to {newest}. Nothing was placed.")
+            check_path(ctx, deployed, newest, spare=frozenset(shas))
+        write_state(ctx, {"checked_at": utc_stamp(ctx.host.now()), "main_tip": tip,
+                          "deployed_commit": deployed, "last_refusal": None})
+        try:
+            place_and_confirm(ctx, deployed, newest)
+        except Refusal as exc:
+            write_failed(ctx, newest, exc.reason)
+            write_state(ctx, {"checked_at": utc_stamp(ctx.host.now()), "main_tip": tip,
+                              "deployed_commit": deployed, "last_refusal": exc.as_state()})
+            raise
+    except Refusal as exc:
+        raise Refused(f"{exc.reason}: {exc.message}")
+    clear_failed(ctx)
+    write_deployed(ctx, newest)
+    for sha in shas:
+        record_acceptance(ctx, sha, who)
+    write_state(ctx, {"checked_at": utc_stamp(ctx.host.now()), "main_tip": tip,
+                      "deployed_commit": newest, "last_refusal": None})
+    print(f"{PROG}: accepted and deployed {newest}; recorded in {ctx.record_path(dc.ACCEPTED)}")
+    return 0
+
+
+def write_config(ctx: Context, stored: dict) -> None:
+    data = (json.dumps(stored, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    ip.write_atomic(os.path.join(ctx.prefix, ip.CONFIG), data, 0o644)
+
+
+def install_jobs_argv(ctx: Context, *flags: str) -> list[str]:
+    """Root's own copy of install-jobs, from this tree, over the follow-main
+    declarations alone, with its record under the root-owned prefix."""
+    return [sys.executable, "-I", str(HERE / "install-jobs"),
+            "--jobs", str(HERE.parent / FOLLOW_JOBS),
+            "--record", os.path.join(ctx.prefix, "var", "install-jobs", "library-deploy-units.json"),
+            *flags]
+
+
+def enable(ctx: Context, confirmed: bool, run=subprocess.run) -> int:
+    if not confirmed:
+        raise Refused(
+            "the deploy step places whatever is on the Library's main, so it is as safe as "
+            "the rule that decides who can move main. Read the ruleset guarding the Library's "
+            "main with your own credential, confirm that no App on its bypass list is "
+            "installed on the Library's repository and that the agents' App is not on it, "
+            "then run this again with --bypass-list-confirmed. Nothing was changed.")
+    ctx.check_settings()
+    stored = dict(ctx.stored)
+    stored[FOLLOW_KEY] = True
+    write_config(ctx, stored)
+    print(f"{PROG}: {ip.CONFIG} now follows the Library's main")
+    return run(install_jobs_argv(ctx, "--activate"), cwd="/", check=False).returncode
+
+
+def disable(ctx: Context, run=subprocess.run) -> int:
+    stored = dict(ctx.stored)
+    stored.pop(FOLLOW_KEY, None)
+    write_config(ctx, stored)
+    print(f"{PROG}: {ip.CONFIG} no longer follows the Library's main; each cycle now does nothing")
+    return run(install_jobs_argv(ctx, "--stop", FOLLOW_LABEL), cwd="/", check=False).returncode
+
+
+def main(argv: list[str] | None = None, host_factory=Host) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description="Root's deploy step for the Library's main.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--accept", metavar="SHA", action="append",
+                      help="accept and place this commit of the Library's main; give more "
+                           "than once to also name an earlier unservable commit the newest "
+                           "one still depends on")
+    mode.add_argument("--enable", action="store_true", help="follow the Library's main, and start the job")
+    mode.add_argument("--disable", action="store_true", help="stop following the Library's main")
+    parser.add_argument("--bypass-list-confirmed", action="store_true",
+                        help="with --enable: the operator has read the bypass list guarding "
+                             "the Library's main with their own credential")
+    args = parser.parse_args(argv)
+    os.chdir("/")
+    euid = os.geteuid()
+    gg.ROOT_UID, gg.ROOT_GID = (0, 0) if euid == 0 else (euid, os.getegid())
+    try:
+        ctx = Context.load(ip.RUN_PREFIX, host_factory)
+        if euid != 0 and ctx.cfg.get("require_root", True):
+            raise Refused("this places the Library's code and reads a root-only key, so only "
+                          "root may run it. Run it with sudo.")
+        if args.enable:
+            return enable(ctx, args.bypass_list_confirmed)
+        if args.disable:
+            return disable(ctx)
+        if not follows_main(ctx.stored):
+            print(f"{PROG}: this install does not follow the Library's main; nothing to do.")
+            return 0
+        if args.accept:
+            who = os.environ.get("SUDO_USER") or f"uid {os.getuid()}"
+            with locked(ctx, wait=True):
+                return accept(ctx, args.accept, who)
+        with locked(ctx, wait=False) as held:
+            if not held:
+                print(f"{PROG}: another run holds the lock; this cycle does nothing.")
+                return 0
+            return cycle(ctx)
+    except Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

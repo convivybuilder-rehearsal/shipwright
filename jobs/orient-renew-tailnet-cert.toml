@@ -1,0 +1,53 @@
+name = "orient-renew-tailnet-cert"
+description = "Renews Orient's own tailnet TLS certificate daily, running convivy-orient's own bin/renew_tailnet_cert.py — a no-op when Orient's own tailnet.json does not carry cert_file, key_file and dns_name together."
+label = "com.convivy.orient-renew-tailnet-cert"
+command = [
+  "{deploy}/convivy-orient/.venv/bin/python",
+  "{deploy}/convivy-orient/bin/renew_tailnet_cert.py",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "orient"
+# `_orient` on macOS: see jobs/orient.toml's own account-macos comment.
+account-macos = "_orient"
+# ONLY ONCE ORIENT HAS ITS OWN ACCOUNT: see tools/jobs/FORMAT.md,
+# "account-only".
+account-only = true
+# convivy-orient's own script exits non-zero every day against a
+# tailnet.json that does not carry cert_file, key_file and dns_name
+# together, which is exactly a fresh install's own tailnet.json — so this
+# starts disabled, and bin/stand-up-backend starts it itself, right after
+# supervise has rendered this unit, once bin/migrate-orient-account's own
+# --from-account move has recorded that the tailnet.json it carried is
+# complete (see that tool's own start_renew_tailnet_cert_job() and
+# --start-renew-tailnet-cert-job).
+enabled-by-default = false
+working-directory = "{deploy}/convivy-orient"
+
+[log]
+stdout = "{state}/orient-renew-tailnet-cert.log"
+stderr = "{state}/orient-renew-tailnet-cert.log"
+
+# PATH NAMES NO HOMEBREW PREFIX. Reaching a Homebrew-installed `tailscale`
+# from a system-scope job cannot use the `programs` placeholder
+# (`{tailscale}`): tools/jobs/FORMAT.md reserves that mechanism for
+# user-scope jobs, "because a system-scope job runs as root and a program
+# found on PATH could be one another account placed." A literal
+# `/opt/homebrew/bin` is refused by this same lint
+# (`tools/jobs/placeholders.py`'s `HOSTILE_TO_PORTABILITY`) as naming one
+# machine's layout. `/usr/local/bin` is not Homebrew's own prefix, and it is
+# where Tailscale's standalone package, which runs tailscaled as a root
+# LaunchDaemon, places the `tailscale` command; Orient's script finds the
+# command by an ordinary PATH lookup. Reaching a Homebrew-only tailscale on an
+# Apple Silicon Mac is convivy-orient's own script's problem to solve, the
+# same way bin/place-orient already falls back to the Mac app's own CLI when
+# `tailscale` is not found on PATH.
+[environment]
+HOME = "{home}"
+ORIENT_CONFIG_ROOT = "{state}/orient"
+ORIENT_STATE_ROOT = "{state}/orient"
+PATH = "{bin}:/usr/local/bin:/usr/bin:/bin"
+
+[[schedule.calendar]]
+hour = 3
+minute = 15

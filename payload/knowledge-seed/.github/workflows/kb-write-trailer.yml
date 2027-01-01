@@ -1,0 +1,23 @@
+name: Knowledge write trailer
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kb-write-trailer:
+    name: kb-write-trailer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Check KB-Write trailers on kb/ branches
+        run: python3 .github/scripts/kb_write_trailer.py
+        env:
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}

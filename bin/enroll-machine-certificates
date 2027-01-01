@@ -1,0 +1,2040 @@
+#!/usr/bin/env python3
+"""enroll-machine-certificates — give the Bosun and the Individuator the
+certificates they need before either will serve, on the two- and
+three-account install shapes.
+
+    sudo python3 bin/enroll-machine-certificates --prepare --machine-name <name>
+    sudo python3 bin/enroll-machine-certificates --finish --from <folder>
+    sudo python3 bin/enroll-machine-certificates --prepare-library
+    sudo python3 bin/enroll-machine-certificates --finish-library --from <folder>
+
+**The problem this closes.** `bosun-server` refuses to start without its own
+certificate (`jobs/bosun-server.toml`'s `enabled-by-default = false`), and
+the root Individuator's own machine certificate is what lets it register
+with the Library at all. Neither certificate exists on a fresh two- or
+three-account install, so the first `agentctl spawn` refuses with
+`registration_refused: certificate_missing`. The root key that signs both
+certificates lives on the operator's own signing Mac, behind Touch ID
+(`payload/docs/after-installing.md`'s "Approving from Deck with a Touch ID
+press" explains the same root for a different certificate), so only a
+certificate signing request ever leaves this machine, and only a signed
+certificate and the root certificate ever come back. This command is the
+two halves of that round trip.
+
+**`--prepare`** makes `_bosun` its own key and certificate signing request,
+asks the root Individuator for its own, and copies both requests — never a
+key — into a folder the operator's own account owns, printing the exact
+`root-ca sign` commands to run on the signing Mac.
+
+**`--finish`** reads back the two signed certificates and the root
+certificate the operator carried over, each exactly once, and copies the
+bytes it read into a fresh root-owned staging directory that every later
+step reads from instead — never a second read of a file the operator's own
+account could rewrite in between. It checks that the file names in `--from`
+name the same machine `--prepare` actually made keys for, by comparing them
+against the name `--prepare` recorded rather than trusting the file names
+alone; that neither certificate's own `subjectAltName` names the Library's
+own reserved machine name (`<name>-library`); that none of the Library's own
+`LIBRARY_TLS_CERT`/`LIBRARY_TLS_KEY`/`LIBRARY_TLS_CA` is missing (refusing,
+and naming `--prepare-library`/`--finish-library` as the step to run first,
+when none of the three exists yet) and that `root.crt` is the TLS anchor the
+install's own Library actually serves with; that each signed certificate
+chains to `root.crt` and carries the public key the key it was requested for
+actually holds; and that each names, in its own `subjectAltName`, that same
+recorded machine name. Once those hold, it:
+installs `_bosun`'s own certificate and writes its `bosun-server.env`;
+mints the Library credential `bosun-server` presents to verify a
+registering Individuator, and delivers it to `_bosun`; enrolls both
+machines with the Library, under custody set by whichever key each leaf
+matched, never a default, and reports when enrolling one replaces (and so
+revokes) a certificate already active under that name; starts
+`bosun-server`; points the root Individuator at the Bosun and adopts its own
+certificate; and makes one registration as the `agents` account to confirm
+the whole chain actually works.
+
+**Every cross-account read or write happens in a process already dropped to
+that account's own uid and gid** — this process is root, which can reach
+`_bosun`'s and `_library`'s homes, and dropping first is what keeps a name
+either account could have planted (a symlink, say) from being opened by
+root directly. The same discipline `bin/hand-library-inputs` and
+`bin/enroll-signer` already follow.
+
+**Neither mode ever prints a token.** The machine-verify credential crosses
+this process's own memory only.
+
+**`--prepare-library` and `--finish-library`** are a separate, attended pass
+that gives the Library itself a served TLS certificate, so the root
+Individuator's daemon can reach `GET /registry` over mutual TLS — the gap a
+fresh two- or three-account install also leaves, distinct from the Bosun's
+and the Individuator's own certificates above, and run before `--finish`
+registers either of those (platform's revocation-registry decision, as
+amended 2026-12-28). `--prepare-library` reads the machine name `--prepare`
+already recorded, refuses if the Library's registry already holds an active
+row for this install's reserved name `<name>-library`, makes `_library`'s
+own key and certificate signing request with the Library's own
+`generate_csr.py --server` — the key never leaves that account — and prints
+its own public-key fingerprint for you to compare against the one `root-ca
+sign` prints, before giving it the Touch ID gesture. `--finish-library`
+refuses outright, before changing anything, if the Library's registry
+already holds an active row for this install's Bosun or Individuator
+machine — meaning `--finish` already ran, so staging the Library's own
+certificate now is too late — or if any of the Library's own
+`LIBRARY_TLS_CERT`/`LIBRARY_TLS_KEY`/`LIBRARY_TLS_CA` already exists.
+Otherwise, it checks the signed certificate the same way `--finish` checks
+the Bosun's and the Individuator's, then writes all three, restarts the
+Library, confirms that `127.0.0.1:8443` actually presents the certificate
+just written, and registers it with the Library under custody `file`.
+`--finish` itself refuses to register either certificate whose own
+`subjectAltName` names `<name>-library`, since that name is reserved for the
+Library's own certificate alone — a machine whose own name happens to end in
+`-library` is not refused for that reason.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import errno
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROG = "enroll-machine-certificates"
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "bin"))
+
+import account_entities as ae  # noqa: E402
+
+OPENSSL = "/usr/bin/openssl"
+INDIVIDUATOR_BIN = "/usr/local/libexec/individuator/individuator"
+BOSUN_ACCOUNT = "_bosun"
+LIBRARY_ACCOUNT = "_library"
+
+# The Library's own job is always system-scope (`jobs/library.toml`'s own
+# `scope = "system"`), so its property list is always here on macOS,
+# whatever account it runs as. Overridable so a test can point this at a
+# fixture plist rather than the real `/Library/LaunchDaemons`.
+LIBRARY_PLIST_PATH = Path("/Library/LaunchDaemons/com.convivy.library.plist")
+
+# Root's own record of the machine name `--prepare` used for the key and
+# certificate signing requests it made, read back by `--finish` so the
+# machine name the SAN checks compare against comes from this record, never
+# from the file names in the operator's own `--from` folder, which the
+# operator's account can rename. Overridable for the same reason
+# `LIBRARY_PLIST_PATH` is.
+MACHINE_NAME_RECORD_PATH = Path("/opt/builder/var/enrollment/machine-name")
+
+# Root's own record of what agent-platform commit is placed where, the same
+# record `bin/migrate-bosun-files`' own `individuator_tool_path` reads.
+AGENT_PLATFORM_INSTALLED_RECORD = Path("/opt/builder/src/installed")
+AGENT_PLATFORM_SRC = Path("/opt/builder/src")
+
+PRIVILEGED_PREFIX = Path("/opt/builder")
+REGISTER_SOCKET = "/var/db/individuator-daemon/register.sock"
+ROOT_CA_PEM = "/etc/individuator/root-ca.pem"
+BOSUN_LABEL = "com.convivy.bosun-server"
+BOSUN_ADDRESS = "127.0.0.1:8710"
+
+MACHINE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+# The library protocol's own peer-identity rule for a machine certificate
+# (`bin/run-register-api`'s own `_SAN_URI_RE`, duplicated here for the same
+# reason `enroll-signer`'s own signer-URI regex is not imported): exactly
+# one `uniformResourceIdentifier` naming `convivy://machine/<name>`.
+SAN_URI_RE = re.compile(r"^convivy://machine/([a-z0-9][a-z0-9-]{0,63})$")
+
+# Custody names the Library's registry records: which account's files hold
+# the private key a registered certificate matches. Returned by the check
+# that actually matched the key, never written at a call site on its own,
+# so a registration's custody can never be a default guess.
+CUSTODY_BOSUN = "file"
+CUSTODY_INDIVIDUATOR = "root-file"
+
+# The default TLS anchor file under the Library's own account, read when
+# its launchd job names no `LIBRARY_TLS_CA` of its own.
+DEFAULT_LIBRARY_TLS_ANCHOR = (".library", "tls", "ca.crt")
+
+# The default server certificate file under the Library's own account, read
+# the same way, when its launchd job names no `LIBRARY_TLS_CERT` of its own —
+# `resolve_trust_anchor` checks for this file's presence, alongside
+# `DEFAULT_LIBRARY_TLS_KEY`'s own file, to tell "the Library serves TLS but
+# this ceremony cannot find its CA file" from "none of the Library's own
+# served TLS files exist yet, so --prepare-library and --finish-library have
+# to run before --finish" (platform's revocation-registry decision, rule 1).
+DEFAULT_LIBRARY_TLS_CERT = (".library", "tls", "server.crt")
+
+# The default server key file under the Library's own account, read the same
+# way, when its launchd job names no `LIBRARY_TLS_KEY` of its own —
+# `write_library_tls_files` resolves all three this way, and
+# `resolve_trust_anchor` now reads this one too, for the same "none of the
+# three files exist yet" check above.
+DEFAULT_LIBRARY_TLS_KEY = (".library", "tls", "server.key")
+
+# No certificate this ceremony ever handles needs anywhere near this much
+# room; a file past it is refused by `_read_certificate_file` rather than
+# read.
+MAX_CERTIFICATE_FILE_BYTES = 64 * 1024
+
+# Where the root Individuator daemon's forwarding endpoint dials the
+# Library's own mutual-TLS listener — `jobs/library.toml`'s own
+# `LIBRARY_TLS_CERT`/`_KEY`/`_CA` always serve on this one address, on every
+# two- and three-account install, so this is never a flag.
+LIBRARY_TLS_ADDRESS = "127.0.0.1:8443"
+
+# `launchctl kickstart -k`'s own target for the Library's launchd job —
+# `jobs/library.toml`'s own `label`, system-scope the same way the
+# Individuator's own admission target is (`individuator_admission.py`'s own
+# `INDIVIDUATOR_LAUNCHD_TARGET`).
+LIBRARY_LAUNCHD_TARGET = "system/com.convivy.library"
+LAUNCHCTL = "/bin/launchctl"
+
+
+class Refused(Exception):
+    """Something the operator has to fix. Never a stack trace."""
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise Refused("this must run as root (sudo). Nothing was changed.")
+
+
+# --- privilege dropping, duplicated from bin/enroll-signer / bin/hand-library-inputs,
+# which duplicated it from bin/deliver-library-credentials: the same protocol
+# each already uses to keep root from opening another account's home
+# directly. ------------------------------------------------------------------
+
+
+def _drop_privileges(uid: int, gid: int) -> None:
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def run_as_account(uid: int, gid: int, action, *, drop=None):
+    """Run `action()` in a child dropped to `(uid, gid)` first, and return
+    what it returns (JSON-able), or raise `Refused` with what it raised."""
+    if drop is None:
+        drop = _drop_privileges
+    read_fd, write_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            drop(uid, gid)
+            result = action()
+            payload = json.dumps({"ok": True, "result": result}).encode("utf-8")
+        except BaseException as exc:
+            payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                out.write(len(payload).to_bytes(8, "big"))
+                out.write(payload)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as inp:
+        header = inp.read(8)
+        size = int.from_bytes(header, "big") if header else 0
+        data = inp.read(size) if size else b""
+    os.waitpid(pid, 0)
+    decoded = json.loads(data.decode("utf-8")) if data else {"ok": False, "error": "the child reported nothing"}
+    if not decoded.get("ok"):
+        raise Refused(decoded.get("error") or "the child failed silently")
+    return decoded.get("result")
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(value: str) -> bytes:
+    return base64.b64decode(value.encode("ascii"))
+
+
+def _shred_file(path: Path) -> None:
+    """Best-effort secure erase of `path`, then unlinks it — a no-op when
+    it is already gone. macOS has no `shred` binary, so this overwrites the
+    file's own bytes with zeros before unlinking, the same fallback
+    `bin/builder-install`'s own `shred_file` uses there, in Python here
+    since this staging copy is written by this process, never a shell."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return
+    try:
+        with open(path, "r+b") as f:
+            f.write(b"\x00" * size)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        pass
+    path.unlink(missing_ok=True)
+
+
+# --- accounts ------------------------------------------------------------
+
+
+def account_ids(name: str) -> tuple[int, int, Path]:
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        raise Refused(f"the `{name}` account does not exist. Run the two- or three-account "
+                      f"install first. Nothing was changed.")
+    return entry.pw_uid, entry.pw_gid, Path(entry.pw_dir)
+
+
+def operator_account_name() -> str:
+    """The account to hand the two certificate signing requests to: this
+    process's own login, or `SUDO_USER` under root — `bin/stand-up-backend`'s
+    own `orient_key_operator` resolves the same way, for the same reason."""
+    if os.geteuid() != 0:
+        return pwd.getpwuid(os.getuid()).pw_name
+    operator = os.environ.get("SUDO_USER")
+    if not operator or operator == "root":
+        raise Refused("running as root with no SUDO_USER, so the operator account to hand "
+                      "the certificate signing requests to is unknown. Run this with sudo "
+                      "from the operator's own login. Nothing was changed.")
+    return operator
+
+
+def primary_agents_account() -> str:
+    """The agents account this registers through: the bare `agents` with one
+    entity, the first entity's own otherwise — `bin/hand-library-inputs`'
+    own `primary_agents_account`, duplicated here for the same reason it is
+    duplicated there rather than imported."""
+    entities = ae.read_entities(str(PRIVILEGED_PREFIX / "install.json"))
+    return ae.account_pairs(entities)[0][0]
+
+
+# --- running a command, with a Refused on a non-zero exit -------------------
+
+
+def _run(argv: list[str], *, run=None, on_fail: str) -> subprocess.CompletedProcess:
+    run = run or subprocess.run
+    done = run(argv, capture_output=True, check=False)
+    if done.returncode != 0:
+        detail = done.stderr if isinstance(done.stderr, bytes) else (done.stderr or "").encode()
+        if not detail:
+            detail = done.stdout if isinstance(done.stdout, bytes) else (done.stdout or "").encode()
+        raise Refused(f"{on_fail}: {detail.decode('utf-8', 'replace').strip() or f'exited {done.returncode}'}. "
+                      f"Nothing further ran.")
+    return done
+
+
+# --- the recorded machine name --prepare used ------------------------------
+
+
+def record_machine_name(machine_name: str) -> None:
+    """Writes the machine name `--prepare` used for this round of keys into
+    a root-owned record, so `--finish` can check the names it reads from
+    the operator's own `--from` folder against the name these keys were
+    actually made for. Reads the module-level `MACHINE_NAME_RECORD_PATH`
+    rather than a default argument, for the same reason
+    `library_job_environment` reads `LIBRARY_PLIST_PATH` this way."""
+    record_path = MACHINE_NAME_RECORD_PATH
+    record_dir = record_path.parent
+    if record_dir.is_symlink():
+        raise Refused(f"{record_dir} is a symlink. Nothing was changed.")
+    record_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(record_dir, 0o755)
+    if record_path.is_symlink():
+        raise Refused(f"{record_path} is a symlink, not the machine-name record itself. "
+                      f"Nothing was changed.")
+    fd = os.open(str(record_path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(machine_name + "\n")
+    os.chmod(record_path, 0o644)
+
+
+def recorded_machine_name() -> str:
+    """The machine name `--prepare` recorded, read back before `--finish`
+    trusts any name taken from the file names in the operator's own
+    `--from` folder. Refuses, reading nothing further, when the record is
+    missing, a symlink, or does not hold a valid machine name. Reads the
+    module-level `MACHINE_NAME_RECORD_PATH` for the same reason
+    `record_machine_name` writes it there."""
+    record_path = MACHINE_NAME_RECORD_PATH
+    if record_path.is_symlink():
+        raise Refused(f"{record_path} is a symlink, not the machine-name record itself. "
+                      f"Nothing was changed.")
+    try:
+        value = record_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise Refused(f"{record_path} does not exist; run --prepare first. Nothing was changed.")
+    if not MACHINE_NAME_RE.fullmatch(value):
+        raise Refused(f"{record_path} does not hold a valid machine name ({value!r}). "
+                      f"Nothing was changed.")
+    return value
+
+
+# --- --prepare: _bosun's own key and CSR, and the Individuator's own CSR ----
+
+
+def ensure_bosun_key_and_csr(home: Path, machine_name: str) -> tuple[bool, bytes]:
+    """Runs inside a child already dropped to `_bosun`'s own uid/gid.
+    `home` is `_bosun`'s own home, resolved by the parent before the fork —
+    never read back from `os.getuid()` inside the child, which a test's own
+    no-op `drop` leaves at this process's real uid.
+
+    Makes `_bosun`'s own P-256 key once, under `~/.config/bosun/tls`, and
+    reuses it on every later call — the key is what the Bosun's own
+    certificate has to match, so replacing it would strand a certificate
+    already signed for it. The certificate signing request is rebuilt every
+    call: nothing about it needs to persist, only the key underneath it.
+    """
+    tls_dir = home / ".config" / "bosun" / "tls"
+    if tls_dir.is_symlink() or (tls_dir.exists() and not tls_dir.is_dir()):
+        raise Refused(f"{tls_dir} exists and is not a directory. Nothing was changed.")
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(tls_dir, 0o700)
+    key_path = tls_dir / "server.key"
+    csr_path = tls_dir / "server.csr"
+    if key_path.is_symlink():
+        raise Refused(f"{key_path} is a symlink, not the key itself. Nothing was changed.")
+    key_existed = key_path.is_file()
+    if not key_existed:
+        _run([OPENSSL, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_path)],
+             on_fail="could not generate _bosun's own key")
+        os.chmod(key_path, 0o600)
+    cn = f"{machine_name}-bosun"
+    if csr_path.is_symlink():
+        raise Refused(f"{csr_path} is a symlink, not the certificate signing request itself. "
+                      f"Nothing was changed.")
+    _run([OPENSSL, "req", "-new", "-key", str(key_path), "-subj", f"/CN={cn}", "-out", str(csr_path)],
+         on_fail="could not build _bosun's own certificate signing request")
+    return key_existed, csr_path.read_bytes()
+
+
+def individuator_csr(machine_name: str, *, run=None) -> bytes:
+    """The root Individuator's own certificate signing request, asked for
+    fresh every call — the daemon's own key persists under its own install;
+    this only asks it to print a request for the key it already holds."""
+    with tempfile.TemporaryDirectory(prefix="enroll-machine-certificates.") as tmp:
+        out_path = Path(tmp) / f"{machine_name}.csr"
+        _run([INDIVIDUATOR_BIN, "csr", "--machine-name", machine_name, "--out", str(out_path)],
+             run=run, on_fail=f"{INDIVIDUATOR_BIN} csr --machine-name {machine_name} failed")
+        if not out_path.is_file():
+            raise Refused(f"{INDIVIDUATOR_BIN} csr exited 0 but wrote no certificate signing "
+                          f"request at {out_path}. Nothing was changed.")
+        return out_path.read_bytes()
+
+
+def place_requests_for_operator(home: Path, bosun_name: str, bosun_csr: bytes, machine_name: str,
+                                individuator_csr_bytes: bytes,
+                                enrollment_dir: Path | None = None) -> str:
+    """Runs inside a child already dropped to the operator's own uid/gid.
+    `home` is the operator's own home, resolved by the parent before the
+    fork. Copies only the two certificate signing requests — never a key —
+    into the operator's own enrollment folder, created if missing."""
+    dest_dir = enrollment_dir or (home / "builder-enrollment")
+    if dest_dir.is_symlink() or (dest_dir.exists() and not dest_dir.is_dir()):
+        raise Refused(f"{dest_dir} exists and is not a directory. Nothing was changed.")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+    for name, data in ((f"{bosun_name}.csr", bosun_csr), (f"{machine_name}.csr", individuator_csr_bytes)):
+        dest = dest_dir / name
+        if dest.is_symlink():
+            raise Refused(f"{dest} is a symlink. Nothing was changed.")
+        fd = os.open(str(dest), os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    return str(dest_dir)
+
+
+def prepare(machine_name: str, *, enrollment_dir: Path | None = None, run=None,
+           drop=None, report=print) -> int:
+    require_root()
+    if not MACHINE_NAME_RE.fullmatch(machine_name):
+        raise Refused(f"--machine-name must be 1 to 64 lowercase letters, digits or hyphens, "
+                      f"starting with a letter or digit, not {machine_name!r}. Nothing was changed.")
+    record_machine_name(machine_name)
+    bosun_uid, bosun_gid, bosun_home = account_ids(BOSUN_ACCOUNT)
+    operator_name = operator_account_name()
+    operator_uid, operator_gid, operator_home = account_ids(operator_name)
+
+    bosun_name = f"{machine_name}-bosun"
+    key_existed, bosun_csr = run_as_account(
+        bosun_uid, bosun_gid,
+        lambda: (lambda r: (r[0], _b64(r[1])))(ensure_bosun_key_and_csr(bosun_home, machine_name)),
+        drop=drop,
+    )
+    bosun_csr_bytes = _unb64(bosun_csr)
+    report(f"{PROG}: {'reusing the existing' if key_existed else 'generated a new'} "
+           f"{BOSUN_ACCOUNT} key under its own ~/.config/bosun/tls")
+
+    individuator_csr_bytes = individuator_csr(machine_name, run=run)
+
+    dest_dir = run_as_account(
+        operator_uid, operator_gid,
+        lambda: place_requests_for_operator(
+            operator_home, bosun_name, bosun_csr_bytes, machine_name, individuator_csr_bytes,
+            enrollment_dir),
+        drop=drop,
+    )
+    report(f"{PROG}: wrote {bosun_name}.csr and {machine_name}.csr to {dest_dir}")
+    report(f"{PROG}: copy both files to the signing Mac, then run there (naming your own root "
+           f"certificate in place of root-ca.crt):")
+    report(f"    root-ca sign --machine {bosun_name} --kind server --csr {bosun_name}.csr "
+           f"--custody file --root-cert root-ca.crt --out {bosun_name}.crt")
+    report(f"    root-ca sign --machine {machine_name} --kind client --csr {machine_name}.csr "
+           f"--custody root-file --root-cert root-ca.crt --out {machine_name}.crt")
+    report(f"{PROG}: before running --finish, give the Library its own served certificate: run "
+           f"`sudo {sys.executable} {Path(__file__).resolve()} --prepare-library` and follow its "
+           f"own printed steps through --finish-library")
+    report(f"{PROG}: once that is done, copy {bosun_name}.crt, {machine_name}.crt and a copy of "
+           f"your root certificate named root.crt back into {dest_dir}, then run:")
+    report(f"    sudo {sys.executable} {Path(__file__).resolve()} --finish --from {dest_dir}")
+    return 0
+
+
+# --- --finish: check, then place --------------------------------------------
+
+
+def _read_certificate_file(path: Path, label: str) -> bytes:
+    """Opens `path` by file descriptor rather than by name throughout, so
+    nothing this does can be swapped out between one check and the next:
+    `O_NOFOLLOW` refuses a symlink at open time rather than after a
+    separate `is_symlink()` call, and every check below reads the opened
+    descriptor's own `fstat`, never a second `stat` of the name. Refuses
+    unless the descriptor names a regular file (never a FIFO, which
+    `O_NONBLOCK` also keeps this from blocking on) with exactly one hard
+    link (so a name planted elsewhere cannot rewrite what this already
+    opened) of at most `MAX_CERTIFICATE_FILE_BYTES`, then reads at most
+    that many bytes from the same descriptor. Raises `FileNotFoundError`,
+    uncaught, when `path` does not exist at all, so a caller that treats a
+    missing file differently from a present-but-bad one still can."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused(f"{label} {path} is a symlink, not the certificate itself. "
+                          f"Nothing was changed.")
+        raise Refused(f"{label} {path} could not be opened: {exc.strerror or exc}. "
+                      f"Nothing was changed.")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{label} {path} is not a regular file. Nothing was changed.")
+        if st.st_nlink != 1:
+            raise Refused(f"{label} {path} has more than one hard link, which a certificate "
+                          f"file never needs. Nothing was changed.")
+        if st.st_size > MAX_CERTIFICATE_FILE_BYTES:
+            raise Refused(f"{label} {path} is larger than {MAX_CERTIFICATE_FILE_BYTES} bytes, "
+                          f"more than a certificate needs. Nothing was changed.")
+        return os.read(fd, MAX_CERTIFICATE_FILE_BYTES)
+    finally:
+        os.close(fd)
+
+
+def _single_pem_certificate(path: Path, label: str) -> bytes:
+    try:
+        data = _read_certificate_file(path, label)
+    except FileNotFoundError as exc:
+        raise Refused(f"{label} {path} could not be read: {exc.strerror or exc}. Nothing was changed.")
+    count = data.count(b"-----BEGIN CERTIFICATE-----")
+    if count != 1:
+        raise Refused(f"{label} {path} holds {count} certificate(s), and exactly one is "
+                      f"required. Nothing was changed.")
+    return data
+
+
+def find_machine_names(from_dir: Path) -> tuple[str, str]:
+    """`(bosun_name, machine_name)` from the three files `--from` must hold:
+    `root.crt`, one `<bosun_name>.crt` ending in `-bosun.crt`, and one
+    `<machine_name>.crt` with `bosun_name == f"{machine_name}-bosun"`."""
+    names = sorted(p.name[:-4] for p in from_dir.glob("*.crt") if p.name != "root.crt")
+    if len(names) != 2:
+        raise Refused(f"{from_dir} must hold exactly two certificates besides root.crt, and "
+                      f"holds {names!r}. Nothing was changed.")
+    bosun_candidates = [n for n in names if n.endswith("-bosun")]
+    if len(bosun_candidates) != 1:
+        raise Refused(f"{from_dir} must hold exactly one certificate named <machine>-bosun.crt, "
+                      f"and holds {names!r}. Nothing was changed.")
+    bosun_name = bosun_candidates[0]
+    machine_name = bosun_name[: -len("-bosun")]
+    other = [n for n in names if n != bosun_name]
+    if other != [machine_name]:
+        raise Refused(f"{from_dir} holds {bosun_name}.crt but not {machine_name}.crt, holding "
+                      f"{names!r} instead. Nothing was changed.")
+    return bosun_name, machine_name
+
+
+def _chains_directly(root_path: Path, leaf_path: Path, *, run=None) -> None:
+    run = run or subprocess.run
+    done = run([OPENSSL, "verify", "-CAfile", str(root_path), str(leaf_path)],
+              capture_output=True, text=True, check=False)
+    if done.returncode != 0 or not (done.stdout or "").strip().endswith(": OK"):
+        raise Refused(f"{leaf_path} does not chain directly to {root_path}'s key: "
+                      f"{(done.stderr or done.stdout or '').strip() or 'openssl refused'}. "
+                      f"Nothing was changed.")
+
+
+def _spki_sha256_from_cert(cert_path: Path) -> str:
+    pem = subprocess.run([OPENSSL, "x509", "-in", str(cert_path), "-pubkey", "-noout"],
+                         capture_output=True, text=True, check=False)
+    if pem.returncode != 0:
+        raise Refused(f"openssl could not read {cert_path}'s public key: "
+                      f"{pem.stderr.strip() or 'refused'}. Nothing was changed.")
+    der = subprocess.run([OPENSSL, "pkey", "-pubin", "-outform", "DER"],
+                         input=pem.stdout.encode(), capture_output=True, check=False)
+    if der.returncode != 0:
+        raise Refused(f"openssl could not re-encode {cert_path}'s public key: "
+                      f"{der.stderr.decode('utf-8', 'replace').strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    return hashlib.sha256(der.stdout).hexdigest()
+
+
+def _bosun_key_spki_sha256(home: Path) -> str:
+    """Runs inside a child already dropped to `_bosun`'s own uid/gid. `home`
+    is `_bosun`'s own home, resolved by the parent before the fork. Opens
+    the key itself with `O_NOFOLLOW`, so a symlink `_bosun`'s own account
+    could have planted there is refused rather than followed, and hands
+    openssl the opened bytes on stdin — never the path — so nothing
+    re-resolves the name a second time. Only the hex digest crosses back to
+    the parent; the key's own bytes never do."""
+    key_path = home / ".config" / "bosun" / "tls" / "server.key"
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise Refused(f"{key_path} does not exist; run --prepare first. Nothing was changed.")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused(f"{key_path} is a symlink, not the key itself. Nothing was changed.")
+        raise Refused(f"{key_path} could not be opened: {exc.strerror or exc}. Nothing was changed.")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{key_path} is not a regular file. Nothing was changed.")
+        key_bytes = os.read(fd, 1 << 20)
+    finally:
+        os.close(fd)
+    der = subprocess.run([OPENSSL, "pkey", "-pubout", "-outform", "DER"],
+                         input=key_bytes, capture_output=True, check=False)
+    if der.returncode != 0:
+        raise Refused(f"openssl could not read _bosun's own key: "
+                      f"{der.stderr.decode('utf-8', 'replace').strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    return hashlib.sha256(der.stdout).hexdigest()
+
+
+def _normalize_fingerprint(value: str) -> str:
+    return value.strip().lower().replace(":", "").replace(" ", "")
+
+
+def _cert_san_machine_name(cert_path: Path) -> str:
+    """The one machine name `cert_path`'s own `subjectAltName` carries as a
+    `convivy://machine/<name>` URI — read from `openssl x509 -text`'s own
+    extensions section, the same output shape `bin/enroll-signer`'s own
+    `_read_extensions` already reads a signer certificate's SAN from."""
+    done = subprocess.run([OPENSSL, "x509", "-in", str(cert_path), "-noout", "-text"],
+                         capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Refused(f"openssl could not read {cert_path}'s extensions: "
+                      f"{done.stderr.strip() or 'refused'}. Nothing was changed.")
+    san_value = None
+    for block in re.split(r"(?m)^[ \t]*X509v3 ", done.stdout):
+        header, _, rest = block.partition(":")
+        if header.strip() != "Subject Alternative Name":
+            continue
+        _, _, value_part = rest.partition("\n")
+        value_lines = [line.strip() for line in value_part.splitlines() if line.strip()]
+        san_value = value_lines[0] if value_lines else ""
+        break
+    if san_value is None:
+        raise Refused(f"{cert_path} has no subjectAltName. Nothing was changed.")
+    uris = [e[len("URI:"):] for e in (p.strip() for p in san_value.split(",")) if e.startswith("URI:")]
+    if len(uris) != 1:
+        raise Refused(f"{cert_path}'s subjectAltName must carry exactly one URI, and carries "
+                      f"{san_value!r}. Nothing was changed.")
+    match = SAN_URI_RE.match(uris[0])
+    if not match:
+        raise Refused(f"{cert_path}'s subjectAltName URI {uris[0]!r} does not name a machine "
+                      f"(convivy://machine/<name>). Nothing was changed.")
+    return match.group(1)
+
+
+def _check_san_name(leaf_path: Path, expected_name: str) -> None:
+    san_name = _cert_san_machine_name(leaf_path)
+    if san_name != expected_name:
+        raise Refused(f"{leaf_path}'s own subjectAltName names {san_name!r}, not {expected_name!r} "
+                      f"as --prepare used for this key. Nothing was changed.")
+
+
+def check_bosun_leaf(leaf_path: Path, root_path: Path, bosun_key_digest: str, expected_name: str,
+                     *, run=None) -> str:
+    """`bosun_key_digest` is the SHA-256 of `_bosun`'s own key's SubjectPublicKeyInfo, already
+    computed inside a child dropped to `_bosun`'s own uid/gid (`_bosun_key_spki_sha256`) — this
+    never opens the key itself, so root never reads an account's key file directly."""
+    _chains_directly(root_path, leaf_path, run=run)
+    cert_digest = _spki_sha256_from_cert(leaf_path)
+    if cert_digest != bosun_key_digest:
+        raise Refused(f"{leaf_path}'s public key does not match _bosun's own key. "
+                      f"Nothing was changed.")
+    _check_san_name(leaf_path, expected_name)
+    return CUSTODY_BOSUN
+
+
+def check_individuator_leaf(leaf_path: Path, root_path: Path, expected_name: str,
+                            *, run=None) -> str:
+    """Checks the Individuator's own leaf against `individuator fingerprint`'s
+    own answer, which this takes to be the SHA-256 digest of the daemon's own
+    public key in SubjectPublicKeyInfo DER form — the same shape this reads a
+    certificate's own public key fingerprint in, above."""
+    _chains_directly(root_path, leaf_path, run=run)
+    done = (run or subprocess.run)([INDIVIDUATOR_BIN, "fingerprint"],
+                                   capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Refused(f"{INDIVIDUATOR_BIN} fingerprint failed: "
+                      f"{(done.stderr or done.stdout or '').strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    daemon_fingerprint = _normalize_fingerprint(done.stdout)
+    cert_digest = _spki_sha256_from_cert(leaf_path)
+    if daemon_fingerprint != cert_digest:
+        raise Refused(f"{leaf_path}'s public key does not match the root Individuator's own "
+                      f"key ({INDIVIDUATOR_BIN} fingerprint printed {daemon_fingerprint!r}, "
+                      f"the certificate's own public key is {cert_digest!r}). "
+                      f"Nothing was changed.")
+    _check_san_name(leaf_path, expected_name)
+    return CUSTODY_INDIVIDUATOR
+
+
+def _cert_fingerprint_and_not_after(cert_path: Path) -> tuple[str, str]:
+    fp = subprocess.run([OPENSSL, "x509", "-in", str(cert_path), "-noout", "-fingerprint", "-sha256"],
+                        capture_output=True, text=True, check=False)
+    if fp.returncode != 0:
+        raise Refused(f"openssl could not fingerprint {cert_path}: {fp.stderr.strip()}. "
+                      f"Nothing was changed.")
+    fingerprint = fp.stdout.strip().partition("=")[2].replace(":", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise Refused(f"openssl printed a fingerprint for {cert_path} this cannot read: "
+                      f"{fp.stdout!r}")
+    end = subprocess.run([OPENSSL, "x509", "-in", str(cert_path), "-noout", "-enddate"],
+                         capture_output=True, text=True, check=False)
+    if end.returncode != 0:
+        raise Refused(f"openssl could not read {cert_path}'s expiry: {end.stderr.strip()}. "
+                      f"Nothing was changed.")
+    value = end.stdout.strip().partition("=")[2]
+    try:
+        when = datetime.datetime.strptime(value, "%b %d %H:%M:%S %Y %Z")
+    except ValueError:
+        raise Refused(f"openssl printed an expiry for {cert_path} this cannot read: {value!r}")
+    return fingerprint, when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- --finish: placing the Bosun's own certificate and env file ------------
+
+
+def place_bosun_certificate(home: Path, server_crt: bytes, ca_crt: bytes) -> str:
+    """Runs inside a child already dropped to `_bosun`'s own uid/gid. `home`
+    is `_bosun`'s own home, resolved by the parent before the fork.
+    Overwrites a certificate already there with a renewed one — unlike the
+    key underneath it, a leaf certificate is meant to be replaced when a
+    fresher one arrives for the same key."""
+    tls_dir = home / ".config" / "bosun" / "tls"
+    if not tls_dir.is_dir():
+        raise Refused(f"{tls_dir} does not exist; run --prepare first. Nothing was changed.")
+    for name, data in (("server.crt", server_crt), ("ca.crt", ca_crt)):
+        dest = tls_dir / name
+        if dest.is_symlink():
+            raise Refused(f"{dest} is a symlink. Nothing was changed.")
+        fd = os.open(str(dest), os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(dest, 0o600)
+    env_path = home / ".config" / "convivy" / "bosun-server.env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(env_path.parent, 0o700)
+    if env_path.is_symlink():
+        raise Refused(f"{env_path} is a symlink. Nothing was changed.")
+    body = (
+        f"BOSUN_TLS_CERT={tls_dir / 'server.crt'}\n"
+        f"BOSUN_TLS_KEY={tls_dir / 'server.key'}\n"
+        f"LIBRARY_TLS_CA={tls_dir / 'ca.crt'}\n"
+        f"BOSUN_REGISTRATION_HOST=127.0.0.1\n"
+    )
+    fd = os.open(str(env_path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(body.encode("utf-8"))
+    os.chmod(env_path, 0o600)
+    return str(env_path)
+
+
+# --- --finish: minting and delivering the machine-verify token -------------
+
+
+def library_job_environment() -> tuple[dict, str]:
+    """`EnvironmentVariables` and `WorkingDirectory` from the Library's own
+    installed property list — always system-scope, so always here on macOS,
+    whatever account the Library runs as.
+
+    Reads the module-level `LIBRARY_PLIST_PATH` rather than taking it as a
+    default argument, so a test that points it elsewhere, after this module
+    has loaded, is read on every call — the same reason `bin/enroll-signer`'s
+    own `library_account_name` reads `INSTALL_RECORD` the same way."""
+    plist_path = LIBRARY_PLIST_PATH
+    import plistlib
+    try:
+        with open(plist_path, "rb") as f:
+            plist = plistlib.load(f)
+    except FileNotFoundError:
+        raise Refused(f"{plist_path} does not exist; the Library is not installed yet. "
+                      f"Nothing was changed.")
+    except (OSError, plistlib.InvalidFileException) as exc:
+        raise Refused(f"{plist_path} could not be read as a property list ({exc}). "
+                      f"Nothing was changed.")
+    env = plist.get("EnvironmentVariables")
+    working_directory = plist.get("WorkingDirectory")
+    if not isinstance(env, dict) or not isinstance(working_directory, str):
+        raise Refused(f"{plist_path} carries no EnvironmentVariables/WorkingDirectory; the "
+                      f"Library's own installed job is not in the shape this expects. "
+                      f"Nothing was changed.")
+    return dict(env), working_directory
+
+
+# --- --finish: the Library's own trust anchor, checked before registering ---
+
+
+def resolve_trust_anchor(library_home: Path, library_env: dict) -> tuple[str, str]:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `(anchor_b64, path_str)`: the plist's own `LIBRARY_TLS_CA` when set,
+    otherwise the default file under this account's own home. Refuses,
+    changing nothing, when none of the Library's own `LIBRARY_TLS_CERT`,
+    `LIBRARY_TLS_KEY` or `LIBRARY_TLS_CA` exists yet, naming
+    `--prepare-library` and `--finish-library` as the step to run first
+    (platform's revocation-registry decision, rule 1: the staging pass has
+    to run before `--finish` registers either machine, so a fresh install
+    that has never served TLS can no longer fall through to "no anchor
+    configured" here). Also refuses, as before, when the CA file alone is
+    missing while the certificate or key file the same plist names is
+    present — a Library serving TLS whose CA file this ceremony cannot
+    find. Reads only — never creates the Library's own tls folder, even
+    when a default file inside it is missing."""
+    cert_path, key_path, ca_path = resolve_library_tls_paths(library_home, library_env)
+    try:
+        data = _read_certificate_file(ca_path, "the Library's own TLS anchor")
+    except FileNotFoundError:
+        pass
+    else:
+        return _b64(data), str(ca_path)
+
+    if cert_path.is_file() or key_path.is_file():
+        raise Refused(f"{LIBRARY_PLIST_PATH} names LIBRARY_TLS_CA={ca_path}, which does not "
+                      f"exist, while its own LIBRARY_TLS_CERT={cert_path} or "
+                      f"LIBRARY_TLS_KEY={key_path} does. Nothing was changed.")
+
+    raise Refused(f"none of the Library's own LIBRARY_TLS_CERT ({cert_path}), LIBRARY_TLS_KEY "
+                  f"({key_path}) or LIBRARY_TLS_CA ({ca_path}) exists yet. Run --prepare-library "
+                  f"and --finish-library first, then run --finish again. Nothing was changed.")
+
+
+def _cert_der(data: bytes, label: str) -> bytes:
+    result = subprocess.run([OPENSSL, "x509", "-outform", "DER"], input=data,
+                            capture_output=True, check=False)
+    if result.returncode != 0:
+        raise Refused(f"openssl could not read {label} as a certificate: "
+                      f"{result.stderr.decode('utf-8', 'replace').strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    return result.stdout
+
+
+def check_trust_anchor(library_uid: int, library_gid: int, library_home: Path, library_env: dict,
+                       root_bytes: bytes, *, drop=None, report=print) -> None:
+    """Before registering anything, the root certificate `--from` supplied
+    must be the one the install's own Library actually serves TLS with —
+    never a second root that merely also signs certificates this ceremony
+    checks against. Refuses, changing nothing, when the two differ, when a
+    configured anchor does not exist, or when none of the Library's own
+    served TLS files exists yet (`resolve_trust_anchor`'s own refusal);
+    otherwise reports what it found."""
+    anchor_b64, anchor_path = run_as_account(
+        library_uid, library_gid,
+        lambda: resolve_trust_anchor(library_home, library_env),
+        drop=drop,
+    )
+    anchor_bytes = _unb64(anchor_b64)
+    if _cert_der(anchor_bytes, anchor_path) != _cert_der(root_bytes, "root.crt"):
+        raise Refused(f"root.crt does not match the Library's own TLS anchor at {anchor_path}. "
+                      f"Nothing was changed.")
+    report(f"{PROG}: root.crt matches the Library's own TLS anchor at {anchor_path}")
+
+
+# Computes `--withholds` from the Library's own `identity.ROLE_CAPS["agent"]`
+# at mint time, never written out here, so a capability a later release adds
+# to that role is withheld too rather than silently granted — the same
+# reason `jobs/library.toml`'s own mints (`capture-token`, `kb-person-save`)
+# compute theirs this way. `machine.verify` is not an agent-role capability
+# at all, so nothing is excluded from the withhold list, unlike those two.
+MACHINE_VERIFY_MINT_SNIPPET = (
+    "import os, subprocess, sys; "
+    "os.environ.setdefault(\"LIBRARY_DB\", \"/nonexistent/mint-credential-placeholder.db\"); "
+    "import identity; "
+    "name, tokens_file, out = sys.argv[1:4]; "
+    "withholds = \",\".join(sorted(identity.ROLE_CAPS[\"agent\"])); "
+    "sys.exit(subprocess.run([sys.executable, \"mint_credential.py\", \"--file\", \"agents\", "
+    "\"--name\", name, \"--kind\", \"agent\", \"--grants\", \"machine.verify\", "
+    "\"--withholds\", withholds, \"--tokens-file\", tokens_file, \"--out\", out]).returncode)"
+)
+
+
+def mint_machine_verify_token(home: Path, bosun_name: str, library_dir: str, env: dict) -> bytes:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the fork.
+    Mints into a staging file under this account's own `.orient-control`,
+    the same convention `mint-crew-ops-credentials` already uses, and
+    returns its bytes; a staging file already there from an earlier,
+    partially finished run is reused rather than minted again."""
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    tokens_file = env.get("LIBRARY_API_TOKENS") or str(home / ".local" / "state" / "library" / "api-tokens.json")
+    staging = home / ".orient-control" / f"{bosun_name}-machine-verify-token"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(staging.parent, 0o700)
+    if staging.is_file():
+        return staging.read_bytes()
+    full_env = {**os.environ, **env}
+    name = f"{bosun_name}-machine-verify"
+    result = subprocess.run(
+        [venv_python, "-c", MACHINE_VERIFY_MINT_SNIPPET, name, tokens_file, str(staging)],
+        cwd=library_dir, env=full_env, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       f"mint_credential.py exited {result.returncode}").strip())
+    return staging.read_bytes()
+
+
+def place_machine_verify_token(home: Path, token_bytes: bytes) -> bool:
+    """Runs inside a child already dropped to `_bosun`'s own uid/gid. `home`
+    is `_bosun`'s own home, resolved by the parent before the fork. Returns
+    whether this call actually wrote the token: `False` on a rerun that
+    finds the very bytes `token_bytes` already there, from the Library's
+    own staged copy an earlier, partially finished run already delivered —
+    `mint_machine_verify_token` reuses that same staging file rather than
+    minting again, so a rerun's `token_bytes` is identical to what a prior
+    run placed. Never overwrites a file holding anything else: a second
+    mint under the same name would leave the first token, whatever held
+    it, still valid and now undiscoverable."""
+    dest_dir = home / ".config" / "bosun"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+    dest = dest_dir / "library-machine-verify.token"
+    if dest.exists() or dest.is_symlink():
+        try:
+            fd = os.open(str(dest), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise Refused(f"{dest} already holds a file that could not be read "
+                          f"({exc.strerror or exc}); refusing to replace the machine-verify "
+                          f"token. Nothing was changed.")
+        with os.fdopen(fd, "rb") as f:
+            existing = f.read()
+        if existing == token_bytes:
+            return False
+        raise Refused(f"{dest} already holds a different machine-verify token; refusing to "
+                      f"replace it. Nothing was changed.")
+    fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(token_bytes)
+    return True
+
+
+# The exact read `mint_machine_verify_token` already runs for a different
+# purpose: the Library's own venv python, cwd the Library's own working
+# directory, the plist's own `EnvironmentVariables` merged over
+# `os.environ`. `store.connect()` is the Library's own read-only
+# connection; it raises when the database is missing, which reaches the
+# caller as a `Refused` below, the same as any other failure of this
+# snippet, with nothing changed.
+READ_ACTIVE_FINGERPRINT_SNIPPET = (
+    "import sys; "
+    "import store; "
+    "name = sys.argv[1]; "
+    "c = store.connect(); "
+    "r = c.execute(\"SELECT fingerprint_sha256 FROM machine_certificates WHERE machine = ? "
+    "AND status = 'active'\", (name,)).fetchone(); "
+    "print(r[0] if r else \"\")"
+)
+
+
+def read_active_fingerprint(library_dir: str, env: dict, machine: str) -> str | None:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    Reads, read-only, whichever fingerprint currently holds the active row
+    for `machine` — or `None` when there is none. Called before `issue`,
+    which revokes that row inside the same transaction without reporting
+    it on its own stdout, so this is the only way to learn what it
+    replaced."""
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    full_env = {**os.environ, **env}
+    result = subprocess.run(
+        [venv_python, "-c", READ_ACTIVE_FINGERPRINT_SNIPPET, machine],
+        cwd=library_dir, env=full_env, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       f"reading the active fingerprint for {machine} failed").strip())
+    fingerprint = result.stdout.strip()
+    return fingerprint or None
+
+
+def enroll_machine(library_dir: str, env: dict, machine: str, fingerprint: str,
+                   not_after: str, custody: str) -> None:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `enroll_machine.py issue` revokes any existing active row for `machine`
+    inside the same transaction, without reporting that on its own stdout —
+    its whole success output is one line naming the machine, fingerprint,
+    custody and not_after it just issued. `read_active_fingerprint` is what
+    tells the caller whether this replaced an active row, and what it
+    replaced."""
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    full_env = {**os.environ, **env}
+    result = subprocess.run(
+        [venv_python, "enroll_machine.py", "issue", machine, fingerprint, not_after,
+         "--custody", custody, "--note", "machine certificate enrollment"],
+        cwd=library_dir, env=full_env, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       f"enroll_machine.py exited {result.returncode}").strip())
+
+
+# --- --finish: starting bosun-server, pointing the Individuator at it ------
+
+
+def agents_builder_root(home: str, *, run=None) -> str:
+    """The Builder root `agents` runs with, read by asking `agents` itself —
+    `bin/stand-up-backend`'s own `agents_builder_root`, duplicated here for
+    the same reason: a run as root never executes a program another account
+    could have placed, so `agents` answers and root is handed the answer."""
+    run = run or subprocess.run
+    link = f"{home}/.local/bin/builder-root"
+    done = run(["/usr/bin/sudo", "-u", primary_agents_account(), "-H", link],
+              capture_output=True, text=True, check=False)
+    root = (done.stdout or "").strip()
+    if done.returncode != 0 or not root.startswith("/") or "\n" in root:
+        raise Refused(f"could not read the Builder root from `{link}` as "
+                      f"`{primary_agents_account()}`. Nothing further ran.")
+    return root
+
+
+def start_bosun_server(*, run=None) -> None:
+    run = run or subprocess.run
+    agents_name = primary_agents_account()
+    home = str(account_ids(agents_name)[2])
+    root = agents_builder_root(home, run=run)
+    argv = [sys.executable, str(REPO / "bin" / "install-jobs"),
+            "--home", home, "--root", root,
+            "--jobs", str(REPO / "jobs"),
+            "--log-dir", str(PRIVILEGED_PREFIX / "var" / "log"),
+            "--record", str(PRIVILEGED_PREFIX / "var" / "install-jobs" / "units.json"),
+            "--start", BOSUN_LABEL]
+    _run(argv, run=run, on_fail=f"install-jobs --start {BOSUN_LABEL} failed")
+
+
+def agent_platform_commit() -> str:
+    """The agent-platform commit root's own install record names — read
+    fresh rather than cached, the same record `individuator_tool_path`
+    reads for the tree it names. Reads the module-level
+    `AGENT_PLATFORM_INSTALLED_RECORD` rather than taking it as a default
+    argument value, for the same reason `library_job_environment` reads
+    `LIBRARY_PLIST_PATH` this way."""
+    installed_record = AGENT_PLATFORM_INSTALLED_RECORD
+    try:
+        text = installed_record.read_text(encoding="utf-8")
+    except OSError:
+        raise Refused(f"{installed_record} does not exist; agent-platform is not installed "
+                      f"yet. Nothing was changed.")
+    sha = None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "agent-platform":
+            sha = fields[1]
+    if sha is None:
+        raise Refused(f"{installed_record} names no agent-platform commit. Nothing was changed.")
+    return sha
+
+
+def individuator_tool_path(sha: str) -> Path:
+    """`bin/install-individuator` in root's own placed agent-platform tree —
+    `bin/migrate-bosun-files`'s own `individuator_tool_path`, duplicated
+    here for the same reason it is duplicated there."""
+    tool = AGENT_PLATFORM_SRC / f"agent-platform@{sha}" / "bin" / "install-individuator"
+    if not tool.is_file():
+        raise Refused(f"{tool} does not exist. Nothing was changed.")
+    return tool
+
+
+def run_install_individuator(machine_name: str, bosun_name: str, root_cert_path: Path, *,
+                             run=None) -> None:
+    """Re-runs `install-individuator` to add the Bosun channel, naming the
+    same tree and commit the install itself built from — without `--repo`
+    and `--ref`, it does not know which agent-platform tree to build from,
+    and `--allow-non-main` is needed for the same reason the install itself
+    needed it, since the installed commit need not be `main`'s own tip."""
+    sha = agent_platform_commit()
+    tool = individuator_tool_path(sha)
+    bare_repo = AGENT_PLATFORM_SRC / "agent-platform.git"
+    argv = [str(tool), f"--repo={bare_repo}", f"--ref={sha}", "--allow-non-main",
+            f"--machine-name={machine_name}", "--bosun-server-account=_bosun",
+            f"--bosun-host={bosun_name}", f"--bosun-address={BOSUN_ADDRESS}",
+            f"--root-ca={root_cert_path}"]
+    _run(argv, run=run, on_fail="install-individuator failed")
+
+
+# Computes `--withholds` from the Library's own `identity.ROLE_CAPS["agent"]`
+# at mint time, the same way `MACHINE_VERIFY_MINT_SNIPPET` does, except that
+# `registry.read` — unlike `machine.verify` — IS a role capability, so this
+# excludes exactly that one from the withhold list rather than withholding
+# the whole role, the same way `jobs/library.toml`'s own
+# `agent-platform-registry-reader` mint computes its withholds.
+LIBRARY_REGISTRY_READ_MINT_SNIPPET = (
+    "import os, subprocess, sys; "
+    "os.environ.setdefault(\"LIBRARY_DB\", \"/nonexistent/mint-credential-placeholder.db\"); "
+    "import identity; "
+    "name, tokens_file, out = sys.argv[1:4]; "
+    "withholds = \",\".join(sorted(c for c in identity.ROLE_CAPS[\"agent\"] if c != \"registry.read\")); "
+    "sys.exit(subprocess.run([sys.executable, \"mint_credential.py\", \"--file\", \"agents\", "
+    "\"--name\", name, \"--kind\", \"agent\", \"--grants\", \"registry.read\", "
+    "\"--withholds\", withholds, \"--tokens-file\", tokens_file, \"--out\", out]).returncode)"
+)
+
+
+def mint_library_registry_read_token(home: Path, machine_name: str, library_dir: str, env: dict) -> bytes:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. Mints the root-held credential the daemon's forwarding endpoint
+    presents to the Library's own `GET /registry` route: `registry.read`
+    granted, every other agent capability withheld. Named for this
+    machine, so a later `--revoke` is unambiguous, and staged under this
+    account's own `.orient-control` the same way `mint_machine_verify_token`
+    stages its own token, so a rerun reuses rather than mints again."""
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    tokens_file = env.get("LIBRARY_API_TOKENS") or str(home / ".local" / "state" / "library" / "api-tokens.json")
+    staging = home / ".orient-control" / f"{machine_name}-registry-read-token"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(staging.parent, 0o700)
+    if staging.is_file():
+        return staging.read_bytes()
+    full_env = {**os.environ, **env}
+    name = f"{machine_name}-registry-reader"
+    result = subprocess.run(
+        [venv_python, "-c", LIBRARY_REGISTRY_READ_MINT_SNIPPET, name, tokens_file, str(staging)],
+        cwd=library_dir, env=full_env, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       f"mint_credential.py exited {result.returncode}").strip())
+    return staging.read_bytes()
+
+
+def bind_library_registry_read_token(home: Path, library_dir: str, env: dict, machine_name: str,
+                                     token_bytes: bytes) -> bool:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. `bind_credential.py` ties a bearer credential to the one machine
+    certificate it may be presented alongside — the same call
+    `payload/docs/accounts-on-the-server.md` already documents by hand for a
+    run register's own client credential. The token crosses this call on
+    stdin, never as an argument, so it never appears in this process's own
+    argv or in any process listing.
+
+    Returns whether this call actually ran `bind_credential.py`: `False` on
+    a rerun that finds the marker an earlier, successful bind already left
+    under this account's own `.orient-control` — `bind_credential.py` is
+    never asked to bind the same credential a second time, since nothing
+    here can tell whether the real tool treats a second bind of the same
+    credential to the same machine as a no-op or a refusal."""
+    marker = home / ".orient-control" / f"{machine_name}-registry-read-bound"
+    if marker.is_file():
+        return False
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    full_env = {**os.environ, **env}
+    result = subprocess.run(
+        [venv_python, "bind_credential.py", machine_name],
+        cwd=library_dir, env=full_env, input=token_bytes, capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or b"bind_credential.py failed"
+        raise Refused(detail.decode("utf-8", "replace").strip())
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(marker.parent, 0o700)
+    marker.write_text("bound\n")
+    return True
+
+
+# Computes `--withholds` from the Library's own `identity.ROLE_CAPS["agent"]`
+# at mint time, the same way `LIBRARY_REGISTRY_READ_MINT_SNIPPET` does. Two
+# of the four granted capabilities, `token.redeem` and `reference.read`, are
+# themselves agent-role capabilities, so those two alone are excluded from
+# the withhold list, the same way `registry.read` alone is excluded from
+# the registry-read mint's own withholds above; `call_slip.mint` and
+# `token.revoke`, like `machine.verify`, are not agent-role capabilities at
+# all, so nothing further needs excluding for them.
+LIBRARY_REDEEMER_MINT_SNIPPET = (
+    "import os, subprocess, sys; "
+    "os.environ.setdefault(\"LIBRARY_DB\", \"/nonexistent/mint-credential-placeholder.db\"); "
+    "import identity; "
+    "name, tokens_file, out = sys.argv[1:4]; "
+    "withholds = \",\".join(sorted(c for c in identity.ROLE_CAPS[\"agent\"] "
+    "if c not in (\"token.redeem\", \"reference.read\"))); "
+    "sys.exit(subprocess.run([sys.executable, \"mint_credential.py\", \"--file\", \"agents\", "
+    "\"--name\", name, \"--kind\", \"agent\", "
+    "\"--grants\", \"call_slip.mint,token.redeem,token.revoke,reference.read\", "
+    "\"--withholds\", withholds, \"--tokens-file\", tokens_file, \"--out\", out]).returncode)"
+)
+
+
+def mint_library_redeemer_token(home: Path, machine_name: str, library_dir: str, env: dict) -> bytes:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. Mints the root-held credential the daemon's card transport
+    presents to the Library's own `POST /tokens/redeem` and
+    `POST /tokens/revoke` routes: `call_slip.mint`, `token.redeem`,
+    `token.revoke` and `reference.read` granted, every other agent
+    capability withheld. Named for this machine, so a later `--revoke` is
+    unambiguous, and staged under this account's own `.orient-control` the
+    same way `mint_library_registry_read_token` stages its own token, so a
+    rerun reuses rather than mints again."""
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    tokens_file = env.get("LIBRARY_API_TOKENS") or str(home / ".local" / "state" / "library" / "api-tokens.json")
+    staging = home / ".orient-control" / f"{machine_name}-redeemer-token"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(staging.parent, 0o700)
+    if staging.is_file():
+        return staging.read_bytes()
+    full_env = {**os.environ, **env}
+    name = f"{machine_name}-redeemer"
+    result = subprocess.run(
+        [venv_python, "-c", LIBRARY_REDEEMER_MINT_SNIPPET, name, tokens_file, str(staging)],
+        cwd=library_dir, env=full_env, capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       f"mint_credential.py exited {result.returncode}").strip())
+    return staging.read_bytes()
+
+
+def bind_library_redeemer_token(home: Path, library_dir: str, env: dict, machine_name: str,
+                                token_bytes: bytes) -> bool:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. Mirrors `bind_library_registry_read_token`: the token crosses
+    this call on stdin, never as an argument, and a marker under this
+    account's own `.orient-control` keeps a rerun from binding the same
+    credential a second time.
+
+    Returns whether this call actually ran `bind_credential.py`: `False` on
+    a rerun that finds the marker an earlier, successful bind already
+    left."""
+    marker = home / ".orient-control" / f"{machine_name}-redeemer-bound"
+    if marker.is_file():
+        return False
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    full_env = {**os.environ, **env}
+    result = subprocess.run(
+        [venv_python, "bind_credential.py", machine_name],
+        cwd=library_dir, env=full_env, input=token_bytes, capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or b"bind_credential.py failed"
+        raise Refused(detail.decode("utf-8", "replace").strip())
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(marker.parent, 0o700)
+    marker.write_text("bound\n")
+    return True
+
+
+def run_install_individuator_library(machine_name: str, library_host: str,
+                                     registry_token_path: Path, redeemer_token_path: Path, *,
+                                     run=None) -> None:
+    """A second `install-individuator` run, after `run_install_individuator`
+    has already set the Bosun channel above — the daemon refuses a
+    configured `library_address` with no Bosun channel set.
+    `--library-address`, `--library-host`, `--library-registry-token-file`
+    and `--library-redeemer-token-file` are each independent of every other
+    flag `install-individuator` takes, so this writes only those four
+    fields, preserving the channel the first call wrote. `--library-host`
+    is required: without it the daemon expects the Library under the Bosun
+    channel's own name, not the Library's own certificate name.
+    `install-individuator` itself reads `registry_token_path` back once
+    installed and, finding it matches, deletes that source file —
+    `redeemer_token_path` is left as it is, since
+    `--library-redeemer-token-file` never deletes its own source (the real
+    tool's own documented behaviour); the caller shreds that staging copy
+    itself, once this call returns, the same way nothing in this file
+    deletes the App keys `install-individuator` shreds elsewhere
+    (`bin/github-gate`'s own comments)."""
+    sha = agent_platform_commit()
+    tool = individuator_tool_path(sha)
+    bare_repo = AGENT_PLATFORM_SRC / "agent-platform.git"
+    argv = [str(tool), f"--repo={bare_repo}", f"--ref={sha}", "--allow-non-main",
+            f"--machine-name={machine_name}", f"--library-address={LIBRARY_TLS_ADDRESS}",
+            f"--library-host={library_host}",
+            f"--library-registry-token-file={registry_token_path}",
+            f"--library-redeemer-token-file={redeemer_token_path}"]
+    _run(argv, run=run, on_fail="install-individuator (library registry) failed")
+
+
+def adopt_certificate(leaf_path: Path, *, run=None) -> None:
+    _run([INDIVIDUATOR_BIN, "adopt-cert", "--cert", str(leaf_path), "--root", ROOT_CA_PEM],
+         run=run, on_fail="individuator adopt-cert failed")
+
+
+def register_probe() -> dict:
+    """Runs inside a child already dropped to the `agents` account's own
+    uid/gid: one `register` call on the root Individuator's own socket, the
+    same request an ordinary dispatch makes, to confirm the whole chain —
+    the Bosun's certificate, the Individuator's own, and the Library
+    enrollment behind both — actually lets a registration through."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    try:
+        s.connect(REGISTER_SOCKET)
+        s.sendall(json.dumps({"op": "register", "caller_kind": "operator",
+                              "ceiling": "[]", "protocol_version": "1"}).encode() + b"\n")
+        raw = b""
+        while not raw.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        s.close()
+    if not raw:
+        raise Refused("register.sock closed without answering")
+    try:
+        reply = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise Refused(f"register.sock answered with something that is not JSON: {raw!r}")
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        reason = reply.get("error") or reply.get("reason") if isinstance(reply, dict) else None
+        raise Refused(str(reason) if reason else "register.sock did not answer with ok: true")
+    return printable_reply(reply)
+
+
+# The only fields this ever prints from a register.sock reply: `ok` itself,
+# `session_id`, and an error/reason field — never `handle` or anything else
+# the reply might carry, which this process has no need to see again.
+PRINTABLE_REPLY_FIELDS = ("ok", "session_id", "error", "reason")
+
+
+def printable_reply(reply: dict) -> dict:
+    return {k: v for k, v in reply.items() if k in PRINTABLE_REPLY_FIELDS}
+
+
+# --- --finish: the whole sequence -------------------------------------------
+
+
+def finish(from_dir: Path, *, drop=None, run=None, report=print) -> int:
+    require_root()
+    recorded_name = recorded_machine_name()
+    bosun_name, machine_name = find_machine_names(from_dir)
+    if machine_name != recorded_name:
+        raise Refused(f"{from_dir} names the machine {machine_name!r}, but --prepare recorded "
+                      f"{recorded_name!r} for these keys. Nothing was changed.")
+
+    # Read each certificate from the operator's own `--from` folder exactly
+    # once, here, inside a child dropped to the operator's own uid/gid —
+    # the account `--prepare` wrote the folder for — and use nothing else
+    # for the rest of this ceremony — a second read of the operator's own
+    # files would let an account that can write there swap the bytes a
+    # later step acts on for the bytes this already checked, and reading
+    # them as root directly would let a name the operator's account
+    # planted (a symlink, say) be opened by root.
+    operator_uid, operator_gid, _operator_home = account_ids(operator_account_name())
+    root_b64, bosun_b64, indiv_b64 = run_as_account(
+        operator_uid, operator_gid,
+        lambda: [
+            _b64(_single_pem_certificate(from_dir / "root.crt", "root.crt")),
+            _b64(_single_pem_certificate(from_dir / f"{bosun_name}.crt", f"{bosun_name}.crt")),
+            _b64(_single_pem_certificate(from_dir / f"{machine_name}.crt", f"{machine_name}.crt")),
+        ],
+        drop=drop,
+    )
+    root_bytes = _unb64(root_b64)
+    bosun_bytes = _unb64(bosun_b64)
+    indiv_bytes = _unb64(indiv_b64)
+
+    stage_dir = Path(tempfile.mkdtemp(prefix="enroll-machine-certificates."))
+    os.chmod(stage_dir, 0o700)
+    # Named here, before the try body, so the outer `finally` below can
+    # shred both by path even when an exception struck before either was
+    # ever written — `_shred_file` is a no-op for a path that was never
+    # created.
+    registry_token_path = stage_dir / "library-registry-token"
+    redeemer_token_path = stage_dir / "library-redeemer-token"
+    try:
+        root_path = stage_dir / "root.crt"
+        bosun_leaf = stage_dir / f"{bosun_name}.crt"
+        indiv_leaf = stage_dir / f"{machine_name}.crt"
+        root_path.write_bytes(root_bytes)
+        bosun_leaf.write_bytes(bosun_bytes)
+        indiv_leaf.write_bytes(indiv_bytes)
+
+        # RULE 3, BEFORE ANY WRITE: refuses when either certificate about to
+        # be registered names the Library's own reserved machine name in its
+        # own subjectAltName — that name is the Library's alone (platform's
+        # revocation-registry decision). Checks each certificate's own SAN,
+        # never the machine name's own text, so a machine whose own name
+        # happens to end in "-library" is not refused for that reason alone.
+        reserved_name = library_machine_name(recorded_name)
+        for leaf_path, leaf_label in ((bosun_leaf, f"{bosun_name}.crt"),
+                                      (indiv_leaf, f"{machine_name}.crt")):
+            if _cert_san_machine_name(leaf_path) == reserved_name:
+                raise Refused(f"{leaf_label}'s own subjectAltName names {reserved_name!r}, "
+                              f"which is reserved for the Library's own certificate. Nothing "
+                              f"was changed.")
+
+        library_uid, library_gid, library_home = account_ids(LIBRARY_ACCOUNT)
+        library_env, library_dir = library_job_environment()
+        check_trust_anchor(library_uid, library_gid, library_home, library_env, root_bytes,
+                           drop=drop, report=report)
+
+        bosun_uid, bosun_gid, bosun_home = account_ids(BOSUN_ACCOUNT)
+        bosun_key_digest = run_as_account(
+            bosun_uid, bosun_gid,
+            lambda: _bosun_key_spki_sha256(bosun_home),
+            drop=drop,
+        )
+
+        bosun_custody = check_bosun_leaf(bosun_leaf, root_path, bosun_key_digest, bosun_name, run=run)
+        indiv_custody = check_individuator_leaf(indiv_leaf, root_path, machine_name, run=run)
+        report(f"{PROG}: both certificates check out against their own keys, root.crt, and their "
+              f"own subjectAltName")
+
+        env_path = run_as_account(
+            bosun_uid, bosun_gid,
+            lambda: place_bosun_certificate(bosun_home, bosun_bytes, root_bytes),
+            drop=drop,
+        )
+        report(f"{PROG}: installed {BOSUN_ACCOUNT}'s own certificate and wrote {env_path}")
+
+        token_b64 = run_as_account(
+            library_uid, library_gid,
+            lambda: _b64(mint_machine_verify_token(library_home, bosun_name, library_dir, library_env)),
+            drop=drop,
+        )
+        token_placed = run_as_account(
+            bosun_uid, bosun_gid,
+            lambda: place_machine_verify_token(bosun_home, _unb64(token_b64)),
+            drop=drop,
+        )
+        if token_placed:
+            report(f"{PROG}: minted the machine-verify credential and delivered it to {BOSUN_ACCOUNT}")
+        else:
+            report(f"{PROG}: the machine-verify credential was already delivered to "
+                  f"{BOSUN_ACCOUNT}; nothing more to do there")
+
+        bosun_fp, bosun_not_after = _cert_fingerprint_and_not_after(bosun_leaf)
+        indiv_fp, indiv_not_after = _cert_fingerprint_and_not_after(indiv_leaf)
+        bosun_previous = run_as_account(
+            library_uid, library_gid,
+            lambda: read_active_fingerprint(library_dir, library_env, bosun_name),
+            drop=drop,
+        )
+        if bosun_previous == bosun_fp:
+            report(f"{PROG}: {bosun_name} is already registered with this certificate; "
+                  f"nothing more to do there")
+        else:
+            run_as_account(
+                library_uid, library_gid,
+                lambda: enroll_machine(library_dir, library_env, bosun_name, bosun_fp, bosun_not_after,
+                                       bosun_custody),
+                drop=drop,
+            )
+            report(f"{PROG}: enrolled {bosun_name} with the Library")
+        indiv_previous = run_as_account(
+            library_uid, library_gid,
+            lambda: read_active_fingerprint(library_dir, library_env, machine_name),
+            drop=drop,
+        )
+        if indiv_previous == indiv_fp:
+            report(f"{PROG}: {machine_name} is already registered with this certificate; "
+                  f"nothing more to do there")
+        else:
+            run_as_account(
+                library_uid, library_gid,
+                lambda: enroll_machine(library_dir, library_env, machine_name, indiv_fp, indiv_not_after,
+                                       indiv_custody),
+                drop=drop,
+            )
+            report(f"{PROG}: enrolled {machine_name} with the Library")
+        if bosun_previous and bosun_previous != bosun_fp:
+            report(f"{PROG}: enrolling {bosun_name} replaced its existing certificate (fingerprint "
+                  f"{bosun_previous}), which the Library has now revoked")
+        if indiv_previous and indiv_previous != indiv_fp:
+            report(f"{PROG}: enrolling {machine_name} replaced its existing certificate (fingerprint "
+                  f"{indiv_previous}), which the Library has now revoked")
+
+        start_bosun_server(run=run)
+        report(f"{PROG}: started {BOSUN_LABEL}")
+
+        run_install_individuator(machine_name, bosun_name, root_path, run=run)
+        report(f"{PROG}: pointed the root Individuator at {bosun_name} ({BOSUN_ADDRESS})")
+
+        # THE REGISTRY CREDENTIAL, ONLY NOW THAT THE BOSUN CHANNEL ABOVE IS
+        # CONFIGURED: the daemon refuses a configured library_address with no
+        # bosun_host set, so this never runs first. `library_name` is this
+        # install's own reserved name, never read back from anything in
+        # `--from` — the guard above already refuses before this point if
+        # `machine_name` collided with it.
+        library_name = f"{machine_name}-library"
+        registry_token_b64 = run_as_account(
+            library_uid, library_gid,
+            lambda: _b64(mint_library_registry_read_token(library_home, machine_name, library_dir,
+                                                           library_env)),
+            drop=drop,
+        )
+        bound = run_as_account(
+            library_uid, library_gid,
+            lambda: bind_library_registry_read_token(library_home, library_dir, library_env,
+                                                      machine_name, _unb64(registry_token_b64)),
+            drop=drop,
+        )
+        if bound:
+            report(f"{PROG}: minted and bound the root Individuator's own registry-read credential")
+        else:
+            report(f"{PROG}: the root Individuator's own registry-read credential was already "
+                  f"bound; nothing more to do there")
+
+        fd = os.open(str(registry_token_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(_unb64(registry_token_b64))
+
+        # THE REDEEMER CREDENTIAL: the daemon's own card transport
+        # (`CertificateGatedCardTransport`) refuses every carded run with a
+        # transport error until its key folder holds this credential, on
+        # every two- and three-account install, the same way it needed the
+        # registry-read credential above before `GET /registry` worked.
+        redeemer_token_b64 = run_as_account(
+            library_uid, library_gid,
+            lambda: _b64(mint_library_redeemer_token(library_home, machine_name, library_dir,
+                                                      library_env)),
+            drop=drop,
+        )
+        redeemer_bound = run_as_account(
+            library_uid, library_gid,
+            lambda: bind_library_redeemer_token(library_home, library_dir, library_env,
+                                                machine_name, _unb64(redeemer_token_b64)),
+            drop=drop,
+        )
+        if redeemer_bound:
+            report(f"{PROG}: minted and bound the root Individuator's own library-redeemer credential")
+        else:
+            report(f"{PROG}: the root Individuator's own library-redeemer credential was already "
+                  f"bound; nothing more to do there")
+
+        fd = os.open(str(redeemer_token_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(_unb64(redeemer_token_b64))
+
+        try:
+            run_install_individuator_library(machine_name, library_name, registry_token_path,
+                                             redeemer_token_path, run=run)
+        finally:
+            # `install-individuator` deletes `--library-registry-token-file`'s
+            # own source only once installed (`run_install_individuator_library`'s
+            # own docstring), and never deletes `--library-redeemer-token-file`'s
+            # own source at all, so a failed call can leave either staging copy
+            # behind as a readable plaintext credential. `_shred_file` is a
+            # no-op once a file is already gone, so shredding both here, on
+            # every path out of the call above, covers the success path (where
+            # the registry copy is already gone) and the failure path (where
+            # neither is) alike.
+            _shred_file(registry_token_path)
+            _shred_file(redeemer_token_path)
+        report(f"{PROG}: pointed the root Individuator at the Library's registry "
+              f"({LIBRARY_TLS_ADDRESS}, host {library_name}) and installed its "
+              f"library-redeemer credential")
+
+        adopt_certificate(indiv_leaf, run=run)
+        report(f"{PROG}: the root Individuator adopted its own certificate")
+
+        agents_name = primary_agents_account()
+        agents_uid, agents_gid, _agents_home = account_ids(agents_name)
+        try:
+            reply = run_as_account(agents_uid, agents_gid, register_probe, drop=drop)
+        except Refused as exc:
+            report(f"{PROG}: registration refused: {exc}")
+            return 1
+        report(f"{PROG}: registration ok: {reply}")
+        return 0
+    finally:
+        # Shreds both staged credential copies regardless of which step
+        # above raised: the inner `try`/`finally` around
+        # `run_install_individuator_library` already shreds them once that
+        # call returns, so this is a no-op on that path (`_shred_file` is a
+        # no-op once a file is gone) and the only thing that runs when an
+        # exception struck earlier — minting or binding either token, for
+        # instance — and left one or both sitting unshredded in `stage_dir`
+        # for the `rmtree` below to unlink in plaintext.
+        _shred_file(registry_token_path)
+        _shred_file(redeemer_token_path)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+# --- --prepare-library / --finish-library: the Library's own served TLS -----
+#
+# A pass of its own, separate from --prepare/--finish above, because its
+# write is one-shot — it refuses outright rather than resuming once any of
+# the Library's own LIBRARY_TLS_CERT/_KEY/_CA exists — while the Bosun's and
+# the Individuator's own ceremony is meant to resume after a partial
+# failure. Keeping the two apart means neither's tests, nor its own
+# `--from` folder, have to account for the other's files.
+
+
+def library_machine_name(host_name: str) -> str:
+    """This install's own reserved machine name for the Library's served
+    certificate — never read back from a file name in a `--from` folder,
+    always computed from the same recorded host name `--prepare` wrote."""
+    return f"{host_name}-library"
+
+
+def library_csr_staging_dir(home: Path) -> Path:
+    """`_library`'s own staging folder for its key and certificate signing
+    request — never the Library's own served `tls` folder
+    (`LIBRARY_TLS_CERT`/`_KEY`/`_CA`), which only `write_library_tls_files`
+    writes, and only once, since a key generated here has to survive a
+    `--prepare-library` rerun the same way `_bosun`'s own key does, while
+    the served folder itself may never be written to twice."""
+    return home / ".config" / "library" / "tls"
+
+
+def library_staged_key_path(home: Path, library_name: str) -> Path:
+    """Where the Library's own `generate_csr.py` writes `_library`'s key:
+    `<machine>.key` in its `--out-dir`, the staging folder above."""
+    return library_csr_staging_dir(home) / f"{library_name}.key"
+
+
+def ensure_library_key_and_csr(home: Path, library_dir: str, env: dict, machine_name: str) -> tuple[bool, bytes]:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. Makes `_library`'s own P-256 key once, under its own staging
+    folder, with the Library's own `generate_csr.py --server` — so the key
+    never leaves this account — and reuses it on every later call, the
+    same way `ensure_bosun_key_and_csr` reuses `_bosun`'s own key. Rebuilds
+    the certificate signing request every call."""
+    tls_dir = library_csr_staging_dir(home)
+    if tls_dir.is_symlink() or (tls_dir.exists() and not tls_dir.is_dir()):
+        raise Refused(f"{tls_dir} exists and is not a directory. Nothing was changed.")
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(tls_dir, 0o700)
+    library_name = library_machine_name(machine_name)
+    key_path = library_staged_key_path(home, library_name)
+    csr_path = tls_dir / f"{library_name}.csr"
+    if key_path.is_symlink():
+        raise Refused(f"{key_path} is a symlink, not the key itself. Nothing was changed.")
+    key_existed = key_path.is_file()
+    venv_python = str(Path(library_dir) / ".venv" / "bin" / "python")
+    full_env = {**os.environ, **env}
+    # generate_csr.py takes the machine name as its one positional argument and writes
+    # <machine>.key and <machine>.csr into --out-dir. Without --reuse-key it deletes and
+    # regenerates the key, so a rerun passes --reuse-key to keep the key already made.
+    argv = [venv_python, "generate_csr.py", library_name, "--server", "--out-dir", str(tls_dir)]
+    if key_existed:
+        argv.append("--reuse-key")
+    result = subprocess.run(argv, cwd=library_dir, env=full_env, capture_output=True, text=True,
+                            check=False)
+    if result.returncode != 0:
+        raise Refused((result.stderr or result.stdout or
+                       "generate_csr.py --server failed").strip())
+    if not csr_path.is_file():
+        raise Refused(f"generate_csr.py --server exited 0 but wrote no certificate signing "
+                      f"request at {csr_path}. Nothing was changed.")
+    return key_existed, csr_path.read_bytes()
+
+
+def _library_key_spki_sha256(home: Path, library_name: str) -> str:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    `home` is `_library`'s own home, resolved by the parent before the
+    fork. Mirrors `_bosun_key_spki_sha256`, reading `_library`'s own
+    staged key instead; only the hex digest crosses back to the parent,
+    the key's own bytes never do."""
+    key_path = library_staged_key_path(home, library_name)
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise Refused(f"{key_path} does not exist; run --prepare-library first. "
+                      f"Nothing was changed.")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused(f"{key_path} is a symlink, not the key itself. Nothing was changed.")
+        raise Refused(f"{key_path} could not be opened: {exc.strerror or exc}. Nothing was changed.")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"{key_path} is not a regular file. Nothing was changed.")
+        key_bytes = os.read(fd, 1 << 20)
+    finally:
+        os.close(fd)
+    der = subprocess.run([OPENSSL, "pkey", "-pubout", "-outform", "DER"],
+                         input=key_bytes, capture_output=True, check=False)
+    if der.returncode != 0:
+        raise Refused(f"openssl could not read _library's own key: "
+                      f"{der.stderr.decode('utf-8', 'replace').strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    return hashlib.sha256(der.stdout).hexdigest()
+
+
+def place_library_request_for_operator(home: Path, library_name: str, csr_bytes: bytes,
+                                       enrollment_dir: Path | None = None) -> str:
+    """Runs inside a child already dropped to the operator's own uid/gid.
+    Copies only the Library's own certificate signing request — never a
+    key — into the operator's own enrollment folder for this ceremony,
+    created if missing. Kept separate from `place_requests_for_operator`'s
+    own folder so a `--from` folder for `--finish` never also holds a
+    certificate named for the Library's reserved name."""
+    dest_dir = enrollment_dir or (home / "builder-enrollment-library")
+    if dest_dir.is_symlink() or (dest_dir.exists() and not dest_dir.is_dir()):
+        raise Refused(f"{dest_dir} exists and is not a directory. Nothing was changed.")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+    dest = dest_dir / f"{library_name}.csr"
+    if dest.is_symlink():
+        raise Refused(f"{dest} is a symlink. Nothing was changed.")
+    fd = os.open(str(dest), os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(csr_bytes)
+    return str(dest_dir)
+
+
+def prepare_library(*, enrollment_dir: Path | None = None, drop=None, report=print) -> int:
+    require_root()
+    machine_name = recorded_machine_name()
+    library_name = library_machine_name(machine_name)
+    library_uid, library_gid, library_home = account_ids(LIBRARY_ACCOUNT)
+    library_env, library_dir = library_job_environment()
+
+    # RULE 2's OWN RESERVED-NAME CHECK, BEFORE SIGNING: refuses, generating
+    # nothing, when the Library's registry already holds an active row
+    # under this install's own reserved name — that name is the Library's
+    # alone.
+    already_active = run_as_account(
+        library_uid, library_gid,
+        lambda: read_active_fingerprint(library_dir, library_env, library_name),
+        drop=drop,
+    )
+    if already_active:
+        raise Refused(f"{library_name} already has an active machine certificate registered "
+                      f"with the Library; that name is reserved for the Library's own "
+                      f"certificate alone. Nothing was changed.")
+
+    key_existed, csr_b64 = run_as_account(
+        library_uid, library_gid,
+        lambda: (lambda r: (r[0], _b64(r[1])))(
+            ensure_library_key_and_csr(library_home, library_dir, library_env, machine_name)),
+        drop=drop,
+    )
+    csr_bytes = _unb64(csr_b64)
+    report(f"{PROG}: {'reusing the existing' if key_existed else 'generated a new'} "
+          f"{LIBRARY_ACCOUNT} key under its own staging folder")
+
+    key_digest = run_as_account(
+        library_uid, library_gid,
+        lambda: _library_key_spki_sha256(library_home, library_name),
+        drop=drop,
+    )
+    report(f"{PROG}: {LIBRARY_ACCOUNT}'s own key fingerprint is {key_digest} — compare this "
+          f"against the fingerprint `root-ca sign` prints before giving it the Touch ID "
+          f"gesture below")
+
+    operator_name = operator_account_name()
+    operator_uid, operator_gid, operator_home = account_ids(operator_name)
+    dest_dir = run_as_account(
+        operator_uid, operator_gid,
+        lambda: place_library_request_for_operator(operator_home, library_name, csr_bytes,
+                                                    enrollment_dir),
+        drop=drop,
+    )
+    report(f"{PROG}: wrote {library_name}.csr to {dest_dir}")
+    report(f"{PROG}: copy that file to the signing Mac, then run there (naming your own root "
+          f"certificate in place of root-ca.crt):")
+    report(f"    root-ca sign --machine {library_name} --kind server --csr {library_name}.csr "
+          f"--custody file --root-cert root-ca.crt --out {library_name}.crt")
+    report(f"{PROG}: copy {library_name}.crt and a copy of your root certificate named root.crt "
+          f"back into {dest_dir}, then run:")
+    report(f"    sudo {sys.executable} {Path(__file__).resolve()} --finish-library "
+          f"--from {dest_dir}")
+    return 0
+
+
+def find_library_machine_name(from_dir: Path, expected_name: str) -> None:
+    """Refuses unless `from_dir` holds exactly one certificate besides
+    `root.crt`, named `<expected_name>.crt` — `expected_name` is always
+    this install's own reserved name, computed from the recorded machine
+    name, never read back from a file name in `from_dir` itself."""
+    names = sorted(p.name[:-4] for p in from_dir.glob("*.crt") if p.name != "root.crt")
+    if names != [expected_name]:
+        raise Refused(f"{from_dir} must hold exactly one certificate named "
+                      f"{expected_name}.crt besides root.crt, and holds {names!r}. "
+                      f"Nothing was changed.")
+
+
+def resolve_library_tls_paths(library_home: Path, library_env: dict) -> tuple[Path, Path, Path]:
+    """`(cert_path, key_path, ca_path)` — the Library's own launchd job's
+    `LIBRARY_TLS_CERT`/`LIBRARY_TLS_KEY`/`LIBRARY_TLS_CA`, or, for whichever
+    the plist leaves unset, the same default file under `_library`'s own
+    home `resolve_trust_anchor` already falls back to for the certificate
+    and the CA."""
+    cert = library_env.get("LIBRARY_TLS_CERT")
+    key = library_env.get("LIBRARY_TLS_KEY")
+    ca = library_env.get("LIBRARY_TLS_CA")
+    cert_path = Path(cert) if cert else library_home.joinpath(*DEFAULT_LIBRARY_TLS_CERT)
+    key_path = Path(key) if key else library_home.joinpath(*DEFAULT_LIBRARY_TLS_KEY)
+    ca_path = Path(ca) if ca else library_home.joinpath(*DEFAULT_LIBRARY_TLS_ANCHOR)
+    return cert_path, key_path, ca_path
+
+
+def write_library_tls_files(library_home: Path, library_env: dict, key_bytes: bytes,
+                            cert_bytes: bytes, ca_bytes: bytes) -> tuple[str, str, str]:
+    """Runs inside a child already dropped to `_library`'s own uid/gid.
+    Refuses, changing nothing, when any of the Library's own
+    LIBRARY_TLS_CERT/_KEY/_CA already exists (platform's revocation-registry
+    decision, rule 1: a staging step never replaces or adds to existing TLS
+    material). Otherwise writes all three fresh: a directory mode 0700, each
+    file by file descriptor with `O_EXCL` so a file that appeared between
+    the check above and this write is refused rather than overwritten,
+    mode 0600."""
+    cert_path, key_path, ca_path = resolve_library_tls_paths(library_home, library_env)
+    for path, label in ((cert_path, "LIBRARY_TLS_CERT"), (key_path, "LIBRARY_TLS_KEY"),
+                        (ca_path, "LIBRARY_TLS_CA")):
+        if path.is_symlink() or path.exists():
+            raise Refused(f"{label} ({path}) already exists. A staging step never replaces or "
+                          f"adds to existing TLS material; nothing was changed.")
+    tls_dir = cert_path.parent
+    if tls_dir.is_symlink() or (tls_dir.exists() and not tls_dir.is_dir()):
+        raise Refused(f"{tls_dir} exists and is not a directory. Nothing was changed.")
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(tls_dir, 0o700)
+    for path, data in ((cert_path, cert_bytes), (key_path, key_bytes), (ca_path, ca_bytes)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o600)
+    return str(cert_path), str(key_path), str(ca_path)
+
+
+def restart_library(*, run=None) -> None:
+    _run([LAUNCHCTL, "kickstart", "-k", LIBRARY_LAUNCHD_TARGET], run=run,
+         on_fail=f"{LAUNCHCTL} kickstart -k {LIBRARY_LAUNCHD_TARGET} failed")
+
+
+def _default_library_tls_peer_der(host: str, port: int) -> bytes:
+    """The real TLS dial `confirm_library_tls` makes by default: connect to
+    `(host, port)`, complete a TLS handshake with no certificate
+    verification of its own (this call's only job is to read back which
+    certificate the listener presents, which `confirm_library_tls` then
+    compares against the bytes just written), and return the peer
+    certificate in DER form."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=10) as sock:
+        with context.wrap_socket(sock, server_hostname=host) as tls_sock:
+            return tls_sock.getpeercert(binary_form=True)
+
+
+LIBRARY_TLS_CONFIRM_SECONDS = 30.0
+LIBRARY_TLS_CONFIRM_INTERVAL = 1.0
+
+
+def confirm_library_tls(cert_bytes: bytes, *, connect=None, sleep=None, clock=None) -> None:
+    """After the restart, dial `LIBRARY_TLS_ADDRESS` and check that it
+    actually presents the certificate just written (platform's
+    revocation-registry decision, rule 4's own confirmation step).
+    `launchctl kickstart -k` returns once the job is respawned, before the
+    Library is listening, so this dials again every
+    `LIBRARY_TLS_CONFIRM_INTERVAL` seconds until it sees the certificate or
+    `LIBRARY_TLS_CONFIRM_SECONDS` pass. `connect`, `sleep` and `clock`,
+    overridden in tests, stand in for the real TLS handshake
+    `_default_library_tls_peer_der` makes, `time.sleep` and
+    `time.monotonic`."""
+    connect = connect or _default_library_tls_peer_der
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    host, _, port = LIBRARY_TLS_ADDRESS.partition(":")
+    expected = _cert_der(cert_bytes, "the certificate just written")
+    deadline = clock() + LIBRARY_TLS_CONFIRM_SECONDS
+    while True:
+        try:
+            peer_der = connect(host, int(port))
+        except Exception as exc:
+            problem = f"did not present a certificate after the restart: {exc}"
+        else:
+            if peer_der == expected:
+                return
+            problem = "is serving a different certificate than the one just written"
+        if clock() >= deadline:
+            raise Refused(f"{LIBRARY_TLS_ADDRESS} {problem}, after "
+                          f"{int(LIBRARY_TLS_CONFIRM_SECONDS)} seconds of trying. "
+                          f"Nothing further ran.")
+        sleep(LIBRARY_TLS_CONFIRM_INTERVAL)
+
+
+def finish_library(from_dir: Path, *, drop=None, run=None, tls_connect=None,
+                   report=print) -> int:
+    require_root()
+    machine_name = recorded_machine_name()
+    library_name = library_machine_name(machine_name)
+    find_library_machine_name(from_dir, library_name)
+
+    library_uid, library_gid, library_home = account_ids(LIBRARY_ACCOUNT)
+    library_env, library_dir = library_job_environment()
+
+    # RULE 2, BEFORE ANY WRITE: if this install's own Bosun or Individuator
+    # machine already has an active row with the Library, `--finish` has
+    # already registered it — staging the Library's own certificate now
+    # would run the two ceremonies out of order (platform's
+    # revocation-registry decision, rule 1), and too late to matter.
+    bosun_name = f"{machine_name}-bosun"
+    bosun_active, indiv_active = run_as_account(
+        library_uid, library_gid,
+        lambda: [read_active_fingerprint(library_dir, library_env, bosun_name),
+                read_active_fingerprint(library_dir, library_env, machine_name)],
+        drop=drop,
+    )
+    if bosun_active or indiv_active:
+        already = bosun_name if bosun_active else machine_name
+        raise Refused(f"{already} already has an active machine certificate registered with "
+                      f"the Library, so --finish has already registered this install; staging "
+                      f"the Library's own certificate now would be too late. Nothing was "
+                      f"changed.")
+
+    # Read both files from the operator's own `--from` folder exactly once,
+    # for the same reason `finish` does above.
+    operator_uid, operator_gid, _operator_home = account_ids(operator_account_name())
+    root_b64, leaf_b64 = run_as_account(
+        operator_uid, operator_gid,
+        lambda: [
+            _b64(_single_pem_certificate(from_dir / "root.crt", "root.crt")),
+            _b64(_single_pem_certificate(from_dir / f"{library_name}.crt", f"{library_name}.crt")),
+        ],
+        drop=drop,
+    )
+    root_bytes = _unb64(root_b64)
+    leaf_bytes = _unb64(leaf_b64)
+
+    stage_dir = Path(tempfile.mkdtemp(prefix="enroll-machine-certificates-library."))
+    os.chmod(stage_dir, 0o700)
+    try:
+        root_path = stage_dir / "root.crt"
+        leaf_path = stage_dir / f"{library_name}.crt"
+        root_path.write_bytes(root_bytes)
+        leaf_path.write_bytes(leaf_bytes)
+
+        # Unlike `finish`'s own `check_trust_anchor`, this never compares
+        # `root_bytes` against an already-configured `LIBRARY_TLS_CA`: rule
+        # 1 above already refuses whenever any of the three files exists,
+        # so a successful run here can only ever be the Library's first
+        # time serving TLS, with no existing anchor to compare against —
+        # `root_bytes` IS what this call is about to make the anchor.
+        # `check_bosun_leaf`'s own `_chains_directly` and key-digest checks
+        # are rule 3's own chain-and-key check, before any write.
+        key_digest = run_as_account(
+            library_uid, library_gid,
+            lambda: _library_key_spki_sha256(library_home, library_name),
+            drop=drop,
+        )
+        custody = check_bosun_leaf(leaf_path, root_path, key_digest, library_name, run=run)
+        report(f"{PROG}: {library_name}'s own certificate checks out against its own key, "
+              f"root.crt, and its own subjectAltName")
+
+        key_b64 = run_as_account(
+            library_uid, library_gid,
+            lambda: _b64(library_staged_key_path(library_home, library_name).read_bytes()),
+            drop=drop,
+        )
+        cert_path, key_path, ca_path = run_as_account(
+            library_uid, library_gid,
+            lambda: write_library_tls_files(library_home, library_env, _unb64(key_b64),
+                                            leaf_bytes, root_bytes),
+            drop=drop,
+        )
+        report(f"{PROG}: wrote {cert_path}, {key_path} and {ca_path}")
+
+        restart_library(run=run)
+        report(f"{PROG}: restarted {LIBRARY_LAUNCHD_TARGET}")
+
+        confirm_library_tls(leaf_bytes, connect=tls_connect)
+        report(f"{PROG}: {LIBRARY_TLS_ADDRESS} presents the certificate just written")
+
+        fingerprint, not_after = _cert_fingerprint_and_not_after(leaf_path)
+        run_as_account(
+            library_uid, library_gid,
+            lambda: enroll_machine(library_dir, library_env, library_name, fingerprint,
+                                   not_after, custody),
+            drop=drop,
+        )
+        report(f"{PROG}: enrolled {library_name} with the Library, custody {custody}")
+        return 0
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+# --- main ---------------------------------------------------------------------
+
+
+def usage(stream=sys.stderr) -> None:
+    print(f"usage: {PROG} --prepare --machine-name <name>", file=stream)
+    print(f"       {PROG} --finish --from <folder>", file=stream)
+    print(f"       {PROG} --prepare-library", file=stream)
+    print(f"       {PROG} --finish-library --from <folder>", file=stream)
+
+
+def main(argv: list[str], *, drop=None, run=None, tls_connect=None) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, add_help=True)
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--finish", action="store_true")
+    parser.add_argument("--prepare-library", action="store_true")
+    parser.add_argument("--finish-library", action="store_true")
+    parser.add_argument("--machine-name")
+    parser.add_argument("--from", dest="from_dir", type=Path)
+    args = parser.parse_args(argv)
+
+    modes = (args.prepare, args.finish, args.prepare_library, args.finish_library)
+    if sum(1 for m in modes if m) != 1:  # none, or more than one
+        usage()
+        return 2
+    if args.prepare and not args.machine_name:
+        print(f"{PROG}: --prepare requires --machine-name", file=sys.stderr)
+        usage()
+        return 2
+    if args.finish and not args.from_dir:
+        print(f"{PROG}: --finish requires --from", file=sys.stderr)
+        usage()
+        return 2
+    if args.finish_library and not args.from_dir:
+        print(f"{PROG}: --finish-library requires --from", file=sys.stderr)
+        usage()
+        return 2
+
+    try:
+        if args.prepare:
+            return prepare(args.machine_name, run=run, drop=drop)
+        if args.prepare_library:
+            return prepare_library(drop=drop)
+        if args.finish_library:
+            return finish_library(args.from_dir, drop=drop, run=run, tls_connect=tls_connect)
+        return finish(args.from_dir, run=run, drop=drop)
+    except Refused as exc:
+        print(f"{PROG}: refused: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,40 @@
+name = "host-health-evaluate"
+description = "Reads every host's newest host_health snapshot from the Library, opens or resolves one alert card per out-of-limit reading on HOST_HEALTH_SLATE, and pushes a phone notification for every card this run newly opened."
+label = "com.convivy.host-health-evaluate"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/host-health-evaluate",
+]
+# macOS ONLY, the same reason jobs/host-health-collect.toml's own comment
+# gives.
+platforms = ["macos"]
+scope = "system"
+# PINNED TO THE FIRST ENTITY ALONE, the same way and for the same reason
+# jobs/host-health-collect.toml's own `account` comment gives: one
+# evaluator per machine, never one per entity. `payload/lib/builder_backup/
+# watch.py`'s own module docstring ("WHICH BOARD, AND WHY ONE") already
+# opens every entity's alert cards on this one account's own Slate board,
+# so this keeps that choice rather than introducing a second one.
+account = "agents"
+enabled-by-default = true
+working-directory = "{deploy}/agent-platform-shared"
+# THERE IS NO `agent-platform-shared` ON THE SINGLE-ACCOUNT SHAPE, the same
+# reason jobs/host-health-collect.toml's own pair gives.
+single-account-command = [
+  "{deploy}/agent-platform/.venv/bin/python3",
+  "{deploy}/agent-platform/bin/host-health-evaluate",
+]
+single-account-working-directory = "{deploy}/agent-platform"
+
+[log]
+stdout = "{state}/host-health-evaluate.log"
+stderr = "{state}/host-health-evaluate.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+# NEVER `at-load`, for the reason jobs/host-health-collect.toml gives: this
+# job reads the Library.
+every-seconds = 600

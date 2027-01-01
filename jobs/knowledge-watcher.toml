@@ -2,14 +2,37 @@ name = "knowledge-watcher"
 description = "Reindexes the Reference Room when a document changes on disk, so a search returns what the repository currently says rather than what it said at the last full scan."
 label = "com.convivy.knowledge-watcher"
 command = [
-  "{deploy}/agent-platform/.venv/bin/python3",
-  "{deploy}/agent-platform/bin/knowledge-watcher",
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/knowledge-watcher",
 ]
 platforms = ["macos", "linux"]
 scope = "system"
-account = "agents"
+# The Bosun's own shared-service account (platform decision 0113): every
+# entity shares one knowledge index, so this runs under the account that
+# owns the shared deploy area rather than any one entity's agents account.
+# `_bosun` on macOS, the platform's own convention for a daemon account
+# (see jobs/library.toml's own account-macos comment); `bosun` on Linux.
+account = "bosun"
+account-macos = "_bosun"
+# The checkout this account owns lives under its own Builder root, the same
+# root `migrate-bosun-files` records for it and `agentctl kb sync` clones into.
+own-root = "{home}/builder"
+# The shared index database and schema this account's document service also
+# reads, created writable by this account before the watcher first starts.
+directories = ["{home}/.knowledge-index"]
 enabled-by-default = true
-working-directory = "{deploy}/agent-platform"
+working-directory = "{deploy}/agent-platform-shared"
+# UNDER `--single-account`, THERE IS NO `_bosun` AND NO AGENT-PLATFORM-SHARED
+# DEPLOY AREA (bin/stand-up-backend places agent-platform-shared only on the
+# two- and three-account shapes). `--single-account` converts this job to run
+# as the operator, who gets a plain agent-platform checkout instead, so this
+# names that checkout's own command and working directory for the conversion
+# to use in place of the pair above.
+single-account-command = [
+  "{deploy}/agent-platform/.venv/bin/python3",
+  "{deploy}/agent-platform/bin/knowledge-watcher",
+]
+single-account-working-directory = "{deploy}/agent-platform"
 
 [log]
 stdout = "{state}/knowledge-watcher.log"
@@ -18,6 +41,21 @@ stderr = "{state}/knowledge-watcher.log"
 [environment]
 HOME = "{home}"
 PATH = "{bin}:/usr/bin:/bin"
+
+# THE CHECKOUT, OPERATOR CONFIG AND INDEX THIS SERVICE READS ON THE TWO- AND
+# THREE-ACCOUNT SHAPES, ALL UNDER ITS OWN HOME. `migrate-bosun-files` records
+# this account's Builder root and copies its own operator config, so the
+# watcher reads its own checkout at `{root}/knowledge` and its own copy of
+# the config, and shares `{home}/.knowledge-index/index.db` with the document
+# service. The schema is the one deployed beside the watcher's library under
+# the same deploy area. Every entry applies only while `account` is in force,
+# so a `--single-account` conversion drops them and the watcher falls back to
+# its own defaults under the operator's account.
+[account-environment]
+KNOWLEDGE_ROOT = "{root}/knowledge"
+CONVIVY_OPERATOR_CONFIG = "{home}/.config/convivy/operator.json"
+KB_INDEX_DB = "{home}/.knowledge-index/index.db"
+KB_INDEX_SCHEMA = "{deploy}/agent-platform-shared/lib/knowledge/schema.sql"
 
 [schedule]
 at-load = true

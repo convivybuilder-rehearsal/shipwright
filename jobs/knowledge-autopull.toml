@@ -1,12 +1,26 @@
 name = "knowledge-autopull"
 description = "Pulls the knowledge repository every ten minutes so a merged document reaches this machine without anyone running git. It refuses to fast-forward a checkout that has been moved off its main branch."
 label = "com.convivy.knowledge-autopull"
-command = ["{deploy}/agent-platform/bin/knowledge-autopull"]
+command = ["{deploy}/agent-platform-shared/bin/knowledge-autopull"]
 platforms = ["macos", "linux"]
 scope = "system"
-account = "agents"
+# The Bosun's own shared-service account (platform decision 0113): the
+# sender that pulls this checkout serves every entity, so this runs under
+# the account that owns the shared deploy area rather than any one entity's
+# agents account. `_bosun` on macOS, `bosun` on Linux — see
+# jobs/knowledge-watcher.toml's own account-macos comment.
+account = "bosun"
+account-macos = "_bosun"
 enabled-by-default = true
-working-directory = "{deploy}/agent-platform"
+working-directory = "{deploy}/agent-platform-shared"
+# UNDER `--single-account`, THERE IS NO `_bosun` AND NO AGENT-PLATFORM-SHARED
+# DEPLOY AREA (bin/stand-up-backend places agent-platform-shared only on the
+# two- and three-account shapes). `--single-account` converts this job to run
+# as the operator, who gets a plain agent-platform checkout instead, so this
+# names that checkout's own command and working directory for the conversion
+# to use in place of the pair above.
+single-account-command = ["{deploy}/agent-platform/bin/knowledge-autopull"]
+single-account-working-directory = "{deploy}/agent-platform"
 
 [log]
 stdout = "{state}/knowledge-autopull.log"
@@ -15,6 +29,18 @@ stderr = "{state}/knowledge-autopull.err.log"
 [environment]
 HOME = "{home}"
 PATH = "{bin}:/usr/bin:/bin"
+
+# THE ONE INDEX DATABASE AND SCHEMA THE WATCHER AND DOCUMENT SERVICE READ,
+# so a sync from this sender updates the same database they open.
+[account-environment]
+KB_INDEX_DB = "{home}/.knowledge-index/index.db"
+KB_INDEX_SCHEMA = "{deploy}/agent-platform-shared/lib/knowledge/schema.sql"
+# This sender is the account holding `reference-sync-token` (the Bosun on a
+# GitHub origin, or the agents account after a local-origin reroute), so ask
+# a newer agent-platform's `kb sync` to exit non-zero when the send is
+# missing or fails. Older ones ignore it; `--single-account` drops this with
+# the rest of the account-environment, where nothing holds the credential.
+LIBRARY_REFERENCE_SYNC_REQUIRED = "1"
 
 [schedule]
 at-load = true

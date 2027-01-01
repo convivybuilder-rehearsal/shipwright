@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""place-gateway-tls — create the model gateway's own certificate authority
+and issue the gateway a certificate for 127.0.0.1 (platform decision 0113,
+item 8 and its Handoff's gateway line).
+
+    sudo bin/place-gateway-tls               place or reissue what is needed
+    sudo bin/place-gateway-tls --dry-run     say what would happen, change nothing
+    sudo bin/place-gateway-tls --check       report only; exit 1 on any failing row
+    sudo bin/place-gateway-tls --status      the same report, changing nothing
+
+**THE PROBLEM THIS CLOSES.** The gateway serves TLS on `127.0.0.1:4000` so
+that an account that binds the port while the gateway is down cannot
+complete a handshake and so cannot be handed a virtual key or a prompt
+(platform decision 0113, item 8). That needs a certificate authority nothing
+but the gateway trusts, a certificate for `127.0.0.1` from it, and a place
+every account can read that authority's own certificate from.
+
+**WHAT IT DOES, IN FOUR PARTS.**
+
+1. **The authority.** The first run creates a certificate authority for the
+   gateway alone: a key and a self-signed certificate under `CA_DIR`
+   (`/opt/builder/etc/gateway-ca`), a root-only directory (mode 0700). The
+   key (`ca.key`) is mode 0600, root alone. **Never recreated or rotated by
+   this tool once it exists** — there is no rotation ceremony for it (the
+   Handoff's own words are "without a ceremony", said of the leaf alone), so
+   its own lifetime is long (`CA_VALID_DAYS`, ten years): it secures a
+   loopback listener nothing outside this machine ever sees, so there is no
+   external trust store to coordinate a shorter-lived root against.
+
+2. **The gateway's own certificate.** Signed by that authority, naming
+   `127.0.0.1` as an IP subject alternative name, valid `GATEWAY_VALID_DAYS`
+   (one year) — long enough that a single missed update cycle still leaves
+   wide margin before real expiry, short enough that the key rotates at
+   least once a year. Placed under `_bosun`'s own home
+   (`llm-gateway-tls.key` and `llm-gateway-tls.crt`, in the `convivy` directory
+   under its `.config`),
+   key mode 0600, owned by `_bosun` — written the symlink-safe way
+   `bin/install-privileged` and `bin/deliver-library-credentials` place
+   material into an account-owned directory: never opened by path as root,
+   only inside a child already dropped to `_bosun`'s own uid and gid, with
+   every write going through a freshly created name (`O_CREAT|O_EXCL|
+   O_NOFOLLOW`) renamed onto the final one.
+
+3. **The authority's own certificate, published.** A world-readable copy
+   (mode 0644) goes to `PUBLISHED_CA_CERT_PATH`
+   (`gateway-ca.crt` in `/usr/local/etc/convivy`), beside the files `bin/place-
+   orient` and `bin/builder-install` already put there, outside every
+   account's home so no account needs another's permission to read it. Its
+   path is named in the install record (`/opt/builder/install.json`,
+   `GATEWAY_CA_CERT_KEY`), so agent-platform's clients read it from there
+   instead of hard-coding it. `bin/install-privileged` tolerates and carries
+   this key forward byte-for-byte, the same way it already does for
+   `entities` and `machine` — see its own `CARRIED_KEYS`.
+
+4. **Reissue, on every run, with no prompt.** The gateway's own certificate
+   is reissued, replacing both its key and its certificate, whenever it is
+   missing, no longer matches the key beside it (the two are written by
+   separate renames, so a crash between them can leave a key and a
+   certificate that do not pair — caught by comparing their public keys
+   with openssl, never a hand-rolled parse of either format), or
+   `openssl x509 -checkend` says it will expire within
+   `REISSUE_WINDOW_DAYS` (30) days — checked with the same `-checkend`
+   openssl itself defines for exactly this question, never a hand-rolled
+   date comparison. `payload/bin/builder-update` runs this tool, unattended,
+   as part of placing every release on the two- and three-account shapes, so
+   a certificate nearing expiry is renewed the next time an administrator
+   updates, with nothing for them to answer. The authority itself is never
+   reissued here — see part 1.
+
+**ONLY ON THE SHAPES THAT GIVE THE BOSUN ITS OWN ACCOUNT.** The single-
+account shape runs the gateway as the operator, where there is no `_bosun`
+home to place a certificate under and no other account for the authority's
+certificate to be read across (`PUBLISHED_CA_CERT_PATH` is still written,
+since publishing it costs nothing and lets a client resolve one path on
+every shape, but there is no `_bosun` certificate to issue). An install that
+has not yet provisioned `_bosun`'s own account gets the same answer, for the
+same reason: nothing here has anywhere to place the gateway's own half.
+
+**IDEMPOTENT.** A real run with nothing to do changes nothing and reports
+so. `--check`/`--status` read without writing; `--dry-run` says what a real
+run would do.
+
+**WHAT IT NEVER DOES.** It never reads or writes `_bosun`'s own home
+directly as root, only through a child already dropped to that account's
+own uid and gid. It never rotates the authority itself.
+
+Exit codes: 0 nothing left to do (or, under `--check`/`--status`, nothing
+pending), 1 (`--check`/`--status` only) something is pending, 2 refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PROG = "place-gateway-tls"
+
+# Duplicated from `bin/provision-accounts`' own `BOSUN_ACCOUNT_NAMES` rather
+# than imported, the same way every sibling in this codebase duplicates it.
+BOSUN_ACCOUNT_NAMES = {"macos": "_bosun", "linux": "bosun"}
+
+# The system openssl: on macOS this is LibreSSL, which `bin/enroll-signer`'s
+# own module docstring already notes lacks some of OpenSSL's own flags
+# (`-ext NAME,...`, the verify-only no-CAfile family). Every call below uses
+# only flags LibreSSL and OpenSSL both accept, the same discipline that file
+# already applies — `req -x509`/`x509 -req` with an `-extfile` config,
+# `-checkend`, `-noout -enddate`.
+OPENSSL = "/usr/bin/openssl"
+
+PRIVILEGED_PREFIX = Path("/opt/builder")
+
+# The authority's own root-only directory and the three names inside it.
+# `ca.srl` is openssl's own running serial counter for everything this
+# authority signs; it carries no secret, but lives beside the key anyway
+# since nothing outside this tool ever reads it.
+CA_DIR = PRIVILEGED_PREFIX / "etc" / "gateway-ca"
+CA_DIR_MODE = 0o700
+CA_KEY_NAME = "ca.key"
+CA_CERT_NAME = "ca.crt"
+CA_SERIAL_NAME = "ca.srl"
+CA_SUBJECT = "/CN=Convivy Builder Gateway CA"
+# Ten years: see part 1 of the module docstring for why this is never
+# rotated by this tool and so gets a long lifetime instead of a short one.
+CA_VALID_DAYS = 3650
+
+# The gateway's own leaf certificate, under `_bosun`'s home.
+GATEWAY_DIR_REL = Path(".config", "convivy")
+GATEWAY_KEY_NAME = "llm-gateway-tls.key"
+GATEWAY_CERT_NAME = "llm-gateway-tls.crt"
+GATEWAY_SUBJECT = "/CN=127.0.0.1"
+# One year: see part 2 of the module docstring.
+GATEWAY_VALID_DAYS = 365
+# Thirty days: see part 4. Checked with `openssl x509 -checkend`, in seconds.
+REISSUE_WINDOW_DAYS = 30
+
+# The authority's certificate, published where every account can read it —
+# outside every account's home, beside `orient-tailnet.json`
+# (`bin/place-orient`'s own `PUBLISHED_PATH`) and the co-launch directory
+# `bin/builder-install` already uses under the same prefix.
+PUBLISHED_CA_CERT_PATH = Path("/usr/local/etc/convivy") / "gateway-ca.crt"
+PUBLISHED_CA_CERT_MODE = 0o644
+
+# The install record, and the key this names the authority's certificate
+# path under. `bin/install-privileged` must tolerate and carry this key
+# forward (see its own `CARRIED_KEYS`) since this tool, not that one, is
+# what writes it.
+INSTALL_RECORD_PATH = PRIVILEGED_PREFIX / "install.json"
+GATEWAY_CA_CERT_KEY = "gateway_ca_cert"
+
+ROOT_UID = 0
+ROOT_GID = 0
+ROOT_TOP = Path("/")
+
+
+class Refused(Exception):
+    """Something the operator has to decide about. Never a stack trace."""
+
+
+# --- accounts, duplicated from bin/place-orient ------------------------------
+
+
+def platform_name() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def bosun_account_name(platform: str | None = None) -> str:
+    return BOSUN_ACCOUNT_NAMES[platform or platform_name()]
+
+
+def account_home(name: str) -> str | None:
+    try:
+        return pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return None
+
+
+def account_ids(name: str) -> tuple[int, int] | None:
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    return entry.pw_uid, entry.pw_gid
+
+
+def owned_by(path: str, uid: int) -> bool:
+    """Whether `path` exists, is a real directory and is owned by `uid`.
+
+    Never follows a symlink: a symlink at an account's home would otherwise
+    read or write through it to wherever it points.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True  # nothing there yet is not foreign; it just does not exist
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    return info.st_uid == uid
+
+
+# --- ancestry, duplicated from bin/place-orient ------------------------------
+
+
+def _owned_by_uid(path: Path, owner: int, *, tolerate_missing: bool = False) -> str | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None if tolerate_missing else f"{path} is missing"
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+        return f"{path} is not owned by uid {owner} alone, or another account can write it"
+    return None
+
+
+def ancestry_problem(path: Path, owner: int, top: Path, *, tolerate_missing: bool = False) -> str | None:
+    """Why `path` is not trusted as `owner`'s alone, or None when it is.
+
+    Every component from `path` up to and including `top` must belong to
+    `owner` with no group or other write bit and must not be a symlink.
+    Duplicated from `bin/place-orient`'s own version of this function.
+    """
+    for part in [path, *path.parents]:
+        if part == top or top in part.parents:
+            problem = _owned_by_uid(part, owner, tolerate_missing=tolerate_missing)
+            if problem:
+                return problem
+    return None
+
+
+# --- forking and dropping privileges, duplicated from bin/place-orient ------
+
+
+def _drop_privileges(uid: int, gid: int) -> None:
+    """Become `(uid, gid)` in THIS process, with no supplementary groups
+    carried over. Called only in a child that is about to do nothing else
+    but write the gateway's own key and certificate into `_bosun`'s home."""
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def run_as_account(uid: int, gid: int, action, *, drop=None):
+    """Run `action()` — a zero-argument callable returning a JSON-able
+    value — in a child that has dropped to `(uid, gid)` first, and return
+    what it returns, or raise `Refused` with what it raised. Duplicated from
+    `bin/place-orient`'s own version of this function."""
+    if drop is None:
+        drop = _drop_privileges
+    read_fd, write_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            drop(uid, gid)
+            result = action()
+            payload = json.dumps({"ok": True, "result": result}).encode("utf-8")
+        except BaseException as exc:
+            payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                out.write(len(payload).to_bytes(8, "big"))
+                out.write(payload)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as inp:
+        header = inp.read(8)
+        size = int.from_bytes(header, "big") if header else 0
+        data = inp.read(size) if size else b""
+    os.waitpid(pid, 0)
+    decoded = json.loads(data.decode("utf-8")) if data else {"ok": False, "error": "the child reported nothing"}
+    if not decoded.get("ok"):
+        raise Refused(decoded.get("error") or "the child failed silently")
+    return decoded.get("result")
+
+
+# --- openssl, the only cryptography this uses --------------------------------
+
+
+# A minimal, fixed environment for every openssl call this makes: never the
+# caller's own environment, which on the `builder-update` path (unlike
+# `stand-up-backend`'s own `CLEAN_ENV`-wrapped `sudo`) is not otherwise
+# scrubbed before reaching this root process. Neither `OPENSSL_CONF` nor
+# `RANDFILE` is named here, which leaves both unset for the child rather
+# than carrying over whatever the caller's own environment happened to
+# set — openssl's own built-in default config path with neither set is
+# what every call below is tested against. An inherited `OPENSSL_CONF`
+# pointed at a config an attacker controls is the `[engine_section]`/
+# `dynamic_path` route to loading an arbitrary shared library as root;
+# setting either to `/dev/null` outright was tried and refused here —
+# LibreSSL's `req` cannot find `distinguished_name` in an empty config
+# even with `-subj` — so "absent" is the fix, not "pinned".
+OPENSSL_ENV = {
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+}
+
+
+def _openssl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([OPENSSL, *args], capture_output=True, text=True,
+                          env=OPENSSL_ENV, check=False)
+
+
+def _require_openssl(*args: str, what: str) -> subprocess.CompletedProcess:
+    done = _openssl(*args)
+    if done.returncode != 0:
+        raise Refused(f"openssl could not {what}: {done.stderr.strip() or 'refused'}. "
+                      f"Nothing was changed.")
+    return done
+
+
+def create_ca(key_path: Path, cert_path: Path) -> None:
+    """A new self-signed certificate authority, written straight to
+    `key_path` and `cert_path` with openssl's own `-keyout`/`-out`: both
+    land inside `CA_DIR`, already confirmed root-only mode 0700 by the
+    caller, so there is no account boundary for a symlink planted at either
+    name to cross. Never called once a key already exists there — see
+    `ensure_authority`."""
+    _require_openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+        "-keyout", str(key_path), "-out", str(cert_path),
+        "-days", str(CA_VALID_DAYS), "-subj", CA_SUBJECT,
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        # A leaked authority key still could not mint a certificate any
+        # host but 127.0.0.1 would be accepted for. LibreSSL on macOS and
+        # OpenSSL on Debian 12 both parse this extension string the same
+        # way (checked against this tool's own system openssl).
+        "-addext", "nameConstraints=critical,permitted;IP:127.0.0.1/255.255.255.255",
+        what="create the gateway's own certificate authority",
+    )
+    os.chmod(key_path, 0o600)
+    os.chown(key_path, ROOT_UID, ROOT_GID)
+    os.chmod(cert_path, 0o644)
+    os.chown(cert_path, ROOT_UID, ROOT_GID)
+
+
+def leaf_extension_config() -> str:
+    """The extension file `x509 -req -extfile` applies to the gateway's own
+    leaf certificate: an IP subject alternative name for `127.0.0.1` (the
+    one property a client checks the handshake against), `CA:FALSE`, and the
+    key usages a TLS server certificate needs. `-extfile` rather than
+    `-addext` on the certificate-signing step: a CSR's own `-addext`
+    extensions are not carried into a signature `x509 -req` produces from
+    it without `-copyall`, an OpenSSL-only flag the system LibreSSL on macOS
+    does not have (`bin/enroll-signer`'s own module docstring already notes
+    this family of gap); `-extfile` applies the extensions directly to the
+    signed certificate on both.
+    """
+    return (
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=IP:127.0.0.1\n"
+    )
+
+
+def issue_gateway_cert(ca_key: Path, ca_cert: Path, ca_serial: Path, workdir: Path) -> tuple[bytes, bytes]:
+    """A fresh key and certificate for the gateway, signed by the authority
+    at `ca_key`/`ca_cert`. Built entirely under `workdir` (a root-owned
+    temporary directory this process made), then read back and returned as
+    bytes — never written under `_bosun`'s own home directly; the caller
+    places those bytes there, dropped to that account's own uid and gid.
+    """
+    key = workdir / "gateway.key"
+    csr = workdir / "gateway.csr"
+    crt = workdir / "gateway.crt"
+    cnf = workdir / "gateway-ext.cnf"
+    cnf.write_text(leaf_extension_config())
+    _require_openssl(
+        "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+        "-keyout", str(key), "-out", str(csr), "-subj", GATEWAY_SUBJECT,
+        what="create the gateway's own certificate request",
+    )
+    _require_openssl(
+        "x509", "-req", "-in", str(csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
+        "-CAcreateserial", "-CAserial", str(ca_serial), "-days", str(GATEWAY_VALID_DAYS),
+        "-sha256", "-extfile", str(cnf), "-out", str(crt),
+        what="sign the gateway's own certificate",
+    )
+    # Checked immediately, before this is ever placed anywhere: a signed
+    # certificate that does not verify against the authority that just
+    # signed it means the signing step itself is broken, which is worth
+    # refusing on the spot rather than placing a certificate no client
+    # will trust either.
+    if not cert_verifies_against(ca_cert, crt):
+        raise Refused(f"the certificate {crt} just signed does not verify against {ca_cert}. "
+                      f"Nothing was placed.")
+    return key.read_bytes(), crt.read_bytes()
+
+
+def cert_expires_within(cert_path: Path, days: int) -> bool:
+    """Whether `cert_path` will expire, or has already expired, within
+    `days` days from now — `openssl x509 -checkend`'s own question, built
+    for exactly this: it answers 0 when the certificate is still good past
+    the window and 1 when it is not, with no date arithmetic of this tool's
+    own to get wrong."""
+    done = _openssl("x509", "-in", str(cert_path), "-noout", "-checkend", str(days * 86400))
+    return done.returncode != 0
+
+
+def cert_verifies_against(ca_cert_path: Path, cert_path: Path) -> bool:
+    """Whether `cert_path` verifies against `ca_cert_path` as its trust
+    anchor — the same `openssl verify -CAfile` check `bin/enroll-signer`'s
+    own `_chains_directly` already uses, and the same reason: no flag here
+    exists only on OpenSSL, so the call works the same on LibreSSL."""
+    done = _openssl("verify", "-CAfile", str(ca_cert_path), str(cert_path))
+    return done.returncode == 0 and done.stdout.strip().endswith(": OK")
+
+
+# --- atomic, symlink-safe writes ---------------------------------------------
+
+
+def _write_atomic(path: Path, data: bytes, mode: int, uid: int, gid: int) -> None:
+    """Write `data` to `path`, owned `uid:gid` at `mode`, through a freshly
+    created temporary name in the same directory and a rename — the same
+    discipline `bin/install-privileged`'s own `write_atomic` and
+    `bin/deliver-library-credentials`'s own `_deliver_batch` already use: a
+    rename replaces whatever currently occupies the final name, symlink or
+    FIFO included, rather than writing through it, so the final name needs
+    no symlink check of its own."""
+    tmp = path.with_name(f".{path.name}.place-gateway-tls.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chown(str(tmp), uid, gid)
+        os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _read_guarded(path: Path) -> bytes | None:
+    """`path`'s bytes, without following a symlink at its own name. `None`
+    for missing, absent, or anything other than a plain regular file."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except (FileNotFoundError, OSError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
+# --- the authority, root-only ------------------------------------------------
+
+
+def ca_dir_problem() -> str | None:
+    """Why `CA_DIR` is not usable as the authority's root-only directory,
+    or `None` when it already is exactly that, or is simply absent — which
+    every mode but a real run treats as "not yet created", never a
+    problem. Read-only: safe under `--dry-run`/`--check`/`--status`."""
+    try:
+        st = os.lstat(CA_DIR)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return f"{CA_DIR} is not a plain directory"
+    if st.st_uid != ROOT_UID or stat.S_IMODE(st.st_mode) != CA_DIR_MODE:
+        return (f"{CA_DIR} is owned by uid {st.st_uid} mode {oct(stat.S_IMODE(st.st_mode))}, "
+                f"not root-owned {oct(CA_DIR_MODE)}")
+    return None
+
+
+def ensure_ca_dir() -> None:
+    """`CA_DIR` as a plain, root-owned, mode-0700 directory — created if
+    missing, refused if something else is there. Mutates: never called
+    under `--dry-run`/`--check`/`--status`, which use `ca_dir_problem`
+    instead."""
+    problem = ca_dir_problem()
+    if problem:
+        raise Refused(f"{problem}. Nothing was changed.")
+    if not os.path.lexists(CA_DIR):
+        CA_DIR.parent.mkdir(parents=True, exist_ok=True)
+        os.mkdir(CA_DIR, CA_DIR_MODE)
+        os.chown(CA_DIR, ROOT_UID, ROOT_GID)
+        os.chmod(CA_DIR, CA_DIR_MODE)
+
+
+def authority_state() -> str:
+    """"ok" (a key and a certificate are both already there), "missing"
+    (neither is), or "partial" (one is there and the other is not — refused
+    rather than silently regenerated, since that could mean a key this
+    tool's own earlier run made is about to be orphaned by a fresh
+    certificate it does not match)."""
+    key_there = (CA_DIR / CA_KEY_NAME).is_file() and not (CA_DIR / CA_KEY_NAME).is_symlink()
+    cert_there = (CA_DIR / CA_CERT_NAME).is_file() and not (CA_DIR / CA_CERT_NAME).is_symlink()
+    if key_there and cert_there:
+        return "ok"
+    if not key_there and not cert_there:
+        return "missing"
+    return "partial"
+
+
+def ensure_authority() -> bool:
+    """Create the authority if it is missing entirely. Returns whether it
+    was created. Refuses, naming the fix, on a partial authority — see
+    `authority_state`."""
+    ensure_ca_dir()
+    state = authority_state()
+    if state == "partial":
+        raise Refused(
+            f"{CA_DIR} holds one of {CA_KEY_NAME}/{CA_CERT_NAME} but not the other. This "
+            f"never regenerates an authority over a key that may already have signed "
+            f"certificates; move the directory aside by hand and run this again. "
+            f"Nothing was changed.")
+    if state == "ok":
+        return False
+    create_ca(CA_DIR / CA_KEY_NAME, CA_DIR / CA_CERT_NAME)
+    return True
+
+
+# --- the gateway's own certificate, under _bosun's home ----------------------
+
+
+def gateway_paths(bosun_home: str) -> tuple[Path, Path]:
+    gateway_dir = Path(bosun_home) / GATEWAY_DIR_REL
+    return gateway_dir / GATEWAY_KEY_NAME, gateway_dir / GATEWAY_CERT_NAME
+
+
+def _ensure_dir(path: Path) -> None:
+    """Create every missing component of `path`, refusing at the first
+    symlink or non-directory found along the way. Runs only inside a child
+    already dropped to `_bosun`'s own uid and gid."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise Refused(f"refusing to use {path}: it is not a plain directory. Nothing was placed.")
+    if path.exists():
+        return
+    _ensure_dir(path.parent)
+    try:
+        path.mkdir(0o700)
+    except FileExistsError:
+        pass
+
+
+def gateway_pair_matches(key_path: Path, cert_path: Path) -> bool:
+    """Whether `key_path`'s own public key is the one `cert_path` carries —
+    compared with openssl's own `pkey -pubout`/`x509 -pubkey`, never a
+    hand-rolled parse of either format. `False` on any openssl failure,
+    since a pair this cannot read is not a pair this can trust either.
+
+    Catches the pair `_place_gateway_cert` can leave behind when the
+    process is interrupted between its two renames: the key is written
+    and renamed into place first, then the certificate, so a crash in
+    between leaves the new key beside the old certificate. Nothing about
+    that mismatch shows up as a missing file or a looming expiry, which is
+    the only two things `gateway_needs_issue` checked for before this."""
+    key_pub = _openssl("pkey", "-in", str(key_path), "-pubout")
+    cert_pub = _openssl("x509", "-in", str(cert_path), "-pubkey", "-noout")
+    if key_pub.returncode != 0 or cert_pub.returncode != 0:
+        return False
+    return key_pub.stdout == cert_pub.stdout
+
+
+def gateway_needs_issue(bosun_home: str) -> bool:
+    """Whether the gateway's own certificate is missing, will expire
+    within `REISSUE_WINDOW_DAYS`, or no longer matches the key beside it
+    (see `gateway_pair_matches`). Called only inside a child already
+    dropped to `_bosun`'s own uid and gid, which is what may read its own
+    home."""
+    key, cert = gateway_paths(bosun_home)
+    if not cert.is_file() or cert.is_symlink():
+        return True
+    if not key.is_file() or key.is_symlink():
+        return True
+    if cert_expires_within(cert, REISSUE_WINDOW_DAYS):
+        return True
+    return not gateway_pair_matches(key, cert)
+
+
+def _place_gateway_cert(bosun_home: str, key_data: bytes, cert_data: bytes) -> None:
+    """Write the gateway's own key and certificate into `_bosun`'s home.
+    Called only inside a child already dropped to that account's own uid
+    and gid — the symlink-safe write `_write_atomic` performs becomes that
+    account's own write, never root's."""
+    key_path, cert_path = gateway_paths(bosun_home)
+    _ensure_dir(key_path.parent)
+    uid, gid = os.getuid(), os.getgid()
+    _write_atomic(key_path, key_data, 0o600, uid, gid)
+    _write_atomic(cert_path, cert_data, 0o644, uid, gid)
+
+
+def place_or_reissue_gateway_cert(bosun_uid: int, bosun_gid: int, bosun_home: str,
+                                  ca_key: Path, ca_cert: Path, ca_serial: Path,
+                                  *, run_as=run_as_account) -> bool:
+    """Issue the gateway's own certificate when `gateway_needs_issue` says
+    it should be (missing, or within `REISSUE_WINDOW_DAYS` of expiry), and
+    place it, dropped to `_bosun`'s own uid and gid. Returns whether it
+    wrote anything. The key and certificate are generated as root, in a
+    private temporary directory this process made — never under `_bosun`'s
+    own home — and handed to the dropped child as plain bytes; only the
+    child ever opens a path under that account's home."""
+    needs = run_as(bosun_uid, bosun_gid, lambda: gateway_needs_issue(bosun_home))
+    if not needs:
+        return False
+    with tempfile.TemporaryDirectory(dir=str(CA_DIR)) as tmp:
+        key_data, cert_data = issue_gateway_cert(ca_key, ca_cert, ca_serial, Path(tmp))
+    run_as(bosun_uid, bosun_gid, lambda: _place_gateway_cert(bosun_home, key_data, cert_data))
+    return True
+
+
+# --- the authority's certificate, published everywhere ----------------------
+
+
+def publish_ca_cert(cert_path: Path, *, dry_run: bool) -> bool:
+    """Copy `cert_path`'s bytes to `PUBLISHED_CA_CERT_PATH`, mode 0644,
+    root-owned, outside every account's home. Returns whether it wrote (or,
+    under `dry_run`, would write). Refuses, before touching anything, when
+    the destination directory or any ancestor up to `ROOT_TOP` is a symlink
+    or writable by another account — the same `ancestry_problem()` check
+    `bin/place-orient`'s own `write_published_file` applies, tolerating a
+    missing component since nothing has been placed there yet."""
+    data = cert_path.read_bytes()
+    current = _read_guarded(PUBLISHED_CA_CERT_PATH)
+    if current == data:
+        return False
+    if dry_run:
+        return True
+    directory = PUBLISHED_CA_CERT_PATH.parent
+    problem = ancestry_problem(directory, ROOT_UID, ROOT_TOP, tolerate_missing=True)
+    if problem:
+        raise Refused(f"refusing to publish into {directory}: {problem}. Nothing was published.")
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chown(directory, ROOT_UID, ROOT_GID)
+    os.chmod(directory, 0o755)
+    _write_atomic(PUBLISHED_CA_CERT_PATH, data, PUBLISHED_CA_CERT_MODE, ROOT_UID, ROOT_GID)
+    return True
+
+
+# --- the install record ------------------------------------------------------
+
+
+def check_settings_file(path: Path) -> None:
+    """Refuse a settings file that is not a regular file root owns, with no
+    group or other write bit — the same check `bin/install-privileged`'s
+    own `check_settings_file` applies before reading `install.json`."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & 0o022:
+        raise Refused(f"{path} must be a root-owned file that no other account can write. "
+                      f"Nothing was changed.")
+
+
+def load_install_record(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    check_settings_file(path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise Refused(f"{path} is not JSON ({exc}). Nothing was changed.")
+
+
+def record_needs_update(path: Path) -> bool:
+    return load_install_record(path).get(GATEWAY_CA_CERT_KEY) != str(PUBLISHED_CA_CERT_PATH)
+
+
+def update_install_record(path: Path, *, dry_run: bool) -> bool:
+    """Write `GATEWAY_CA_CERT_KEY` into the install record, preserving every
+    other key byte-for-byte. Returns whether it wrote (or, under `dry_run`,
+    would write). A missing record is left missing: this tool places no
+    install.json of its own, since `bin/install-privileged` owns creating
+    it and this only ever merges into one that already exists."""
+    if not path.exists():
+        return False
+    data = load_install_record(path)
+    if data.get(GATEWAY_CA_CERT_KEY) == str(PUBLISHED_CA_CERT_PATH):
+        return False
+    if dry_run:
+        return True
+    data[GATEWAY_CA_CERT_KEY] = str(PUBLISHED_CA_CERT_PATH)
+    encoded = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _write_atomic(path, encoded, 0o644, ROOT_UID, ROOT_GID)
+    return True
+
+
+# --- orchestration -----------------------------------------------------------
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Create the gateway's own certificate authority and issue it a "
+                    "127.0.0.1 certificate.",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    group.add_argument("--check", action="store_true", help="report only; 1 if anything is still pending")
+    group.add_argument("--status", action="store_true", help="the same report, changing nothing")
+    args = parser.parse_args(argv)
+    mode = "dry-run" if args.dry_run else "check" if args.check else "status" if args.status else None
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to create the authority under a "
+              f"root-only directory and to write into _bosun's own home. Nothing was "
+              f"changed.", file=sys.stderr)
+        return 2
+
+    platform = platform_name()
+    bosun_name = bosun_account_name(platform)
+    bosun_home = account_home(bosun_name)
+
+    try:
+        if mode == "dry-run":
+            problem = ca_dir_problem()
+            if problem:
+                print(f"{PROG}: refusing — {problem}. Nothing was changed.", file=sys.stderr)
+                return 2
+            state = authority_state()
+            if state == "partial":
+                print(f"{PROG}: refusing — {CA_DIR} holds one of {CA_KEY_NAME}/{CA_CERT_NAME} "
+                      f"but not the other", file=sys.stderr)
+                return 2
+            print(f"{PROG}: {'would create' if state == 'missing' else 'already have'} "
+                  f"the gateway's own certificate authority at {CA_DIR}")
+            if bosun_home is None:
+                print(f"{PROG}: no {bosun_name} account on this machine — the gateway's own "
+                      f"certificate would not be placed")
+            else:
+                ids = account_ids(bosun_name)
+                assert ids is not None
+                bosun_uid, bosun_gid = ids
+                if not owned_by(bosun_home, bosun_uid):
+                    print(f"{PROG}: refusing — {bosun_home} (home of {bosun_name}) is not owned "
+                          f"by its own account", file=sys.stderr)
+                    return 2
+                cert_path = CA_DIR / CA_CERT_NAME
+                if state == "missing":
+                    print(f"{PROG}: would issue the gateway's own certificate")
+                else:
+                    needs = run_as_account(bosun_uid, bosun_gid, lambda: gateway_needs_issue(bosun_home))
+                    print(f"{PROG}: {'would reissue' if needs else 'already have'} the "
+                          f"gateway's own certificate")
+                if cert_path.is_file():
+                    would_publish = publish_ca_cert(cert_path, dry_run=True)
+                    print(f"{PROG}: {'would publish' if would_publish else 'already published'} "
+                          f"{PUBLISHED_CA_CERT_PATH}")
+            would_update = record_needs_update(INSTALL_RECORD_PATH) if INSTALL_RECORD_PATH.exists() else False
+            if INSTALL_RECORD_PATH.exists():
+                print(f"{PROG}: {'would update' if would_update else 'already names'} "
+                      f"{GATEWAY_CA_CERT_KEY} in {INSTALL_RECORD_PATH}")
+            return 0
+
+        if mode in ("check", "status"):
+            pending = []
+            problem = ca_dir_problem()
+            if problem:
+                print(f"{PROG}: refusing — {problem}. Nothing was changed.", file=sys.stderr)
+                return 2
+            state = authority_state()
+            if state == "partial":
+                print(f"{PROG}: refusing — {CA_DIR} holds one of {CA_KEY_NAME}/{CA_CERT_NAME} "
+                      f"but not the other", file=sys.stderr)
+                return 2
+            if state == "missing":
+                pending.append("the gateway's own certificate authority is not placed")
+            print(f"{PROG}: {'ok  ' if state == 'ok' else 'FAIL'} authority at {CA_DIR}")
+            if bosun_home is not None and state == "ok":
+                ids = account_ids(bosun_name)
+                assert ids is not None
+                bosun_uid, bosun_gid = ids
+                if owned_by(bosun_home, bosun_uid):
+                    needs = run_as_account(bosun_uid, bosun_gid, lambda: gateway_needs_issue(bosun_home))
+                    if needs:
+                        pending.append("the gateway's own certificate is missing or near expiry")
+                    print(f"{PROG}: {'ok  ' if not needs else 'FAIL'} gateway certificate "
+                          f"under {bosun_home}")
+            cert_path = CA_DIR / CA_CERT_NAME
+            if cert_path.is_file():
+                stale = publish_ca_cert(cert_path, dry_run=True)
+                if stale:
+                    pending.append(f"{PUBLISHED_CA_CERT_PATH} does not match the authority's certificate")
+                print(f"{PROG}: {'ok  ' if not stale else 'FAIL'} {PUBLISHED_CA_CERT_PATH}")
+            if INSTALL_RECORD_PATH.exists():
+                record_stale = record_needs_update(INSTALL_RECORD_PATH)
+                if record_stale:
+                    pending.append(f"{INSTALL_RECORD_PATH} does not name {GATEWAY_CA_CERT_KEY}")
+                print(f"{PROG}: {'ok  ' if not record_stale else 'FAIL'} "
+                      f"{GATEWAY_CA_CERT_KEY} in {INSTALL_RECORD_PATH}")
+            if mode == "status":
+                return 0
+            return 1 if pending else 0
+
+        # A real run.
+        created = ensure_authority()
+        if created:
+            print(f"{PROG}: created the gateway's own certificate authority at {CA_DIR}")
+        else:
+            print(f"{PROG}: the gateway's own certificate authority is already placed")
+
+        if bosun_home is None:
+            print(f"{PROG}: no {bosun_name} account on this machine — nothing to place for "
+                  f"the gateway's own certificate. Either this is the single-account shape, "
+                  f"where the gateway runs as the operator, or {bosun_name}'s own account "
+                  f"has not been provisioned yet.")
+        else:
+            ids = account_ids(bosun_name)
+            assert ids is not None
+            bosun_uid, bosun_gid = ids
+            if not owned_by(bosun_home, bosun_uid):
+                owner = os.lstat(bosun_home).st_uid
+                print(f"{PROG}: refusing — {bosun_home} (home of {bosun_name}) is owned by "
+                      f"uid {owner}, not its own account. Something else made it; this will "
+                      f"not write into it. Nothing was changed.", file=sys.stderr)
+                return 2
+            wrote = place_or_reissue_gateway_cert(
+                bosun_uid, bosun_gid, bosun_home,
+                CA_DIR / CA_KEY_NAME, CA_DIR / CA_CERT_NAME, CA_DIR / CA_SERIAL_NAME)
+            if wrote:
+                print(f"{PROG}: issued the gateway's own certificate under {bosun_home}")
+            else:
+                print(f"{PROG}: the gateway's own certificate is already current")
+
+        cert_path = CA_DIR / CA_CERT_NAME
+        if publish_ca_cert(cert_path, dry_run=False):
+            print(f"{PROG}: published {PUBLISHED_CA_CERT_PATH}")
+        else:
+            print(f"{PROG}: {PUBLISHED_CA_CERT_PATH} already matches the authority's certificate")
+
+        if update_install_record(INSTALL_RECORD_PATH, dry_run=False):
+            print(f"{PROG}: named {GATEWAY_CA_CERT_KEY} in {INSTALL_RECORD_PATH}")
+        elif INSTALL_RECORD_PATH.exists():
+            print(f"{PROG}: {INSTALL_RECORD_PATH} already names {GATEWAY_CA_CERT_KEY}")
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

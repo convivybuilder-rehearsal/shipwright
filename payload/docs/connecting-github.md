@@ -7,6 +7,14 @@ comment then shows the App's name rather than yours. You keep your own GitHub ac
 or another computer, and merge by hand from there after reading the change and the reviewers'
 findings. Like the rest of this site, this page describes Builder as it is designed to work.
 
+**1. Create the App**, below, is the same on every install shape: it makes the GitHub App your
+agents work through. Everything after it on this page, connecting the
+install (`connect-github`) and importing its merge rule, is for the single-account install alone,
+the one most people should run, and it works on GitHub's free plan. The two-account and
+three-account installs instead set their merge rule with `github-gate`, and need the adopter
+organisation on GitHub Team or higher; [One account vs. multiple accounts on the
+server](accounts-on-the-server.md) covers them.
+
 ## Why the agents need their own identity
 
 On the single-account install, every agent session can read everything your account holds. If your
@@ -46,9 +54,8 @@ been shown to refuse every way the App could reach `main`; the steps below set u
 
 You need the install from [Installing Builder](installing.md), a GitHub account of your own,
 the repositories your crews work in, and the GitHub CLI, the `gh` command agents open pull requests
-with. Install it with `brew install gh` on a Mac or `sudo apt-get install gh` on Debian or Ubuntu,
-and don't sign in to it: step 2 gives it the App's identity. Run every command below in a terminal on the machine
-Builder runs on, as your own account.
+with. Install it with `brew install gh`, and don't sign in to it: step 2 gives it the App's identity.
+Run every command below in a terminal on the machine Builder runs on, as your own account.
 
 ## 1. Create the App
 
@@ -61,6 +68,12 @@ the install skipped this step (`--no-github-app`), when you want the
 App under a GitHub organisation rather than your own account, or to create it later. It never
 replaces an existing key.
 
+An install made with `--no-github-app` already registered your crews with no CI workflows:
+`agentctl crew register` prints one line about it on stderr rather than refusing. Creating the App
+now does not fill them in by itself. Set them in the install's registry file and load it with
+`load_project_registry.py --replace`, comparing that file with the Library's live table first, since
+a stale file overwrites live rows.
+
 ```bash
 python3 ~/src/shipwright/bin/create-github-app
 ```
@@ -69,11 +82,20 @@ It prints the address of a page on this machine. Open it in a browser signed in 
 account and click **Create GitHub App**. The page fixes the App's permissions before GitHub shows
 them, so you only confirm: it can read and write repository contents and pull requests, read checks
 and Actions, and never change a repository's settings or rules. Add `--org <name>` to create it
-under a GitHub organisation rather than your own account.
+under a GitHub organisation rather than your own account. GitHub App names are unique across all of
+GitHub, so the command proposes a name of its own rather than a fixed one; if GitHub still says the
+name is taken, edit it on the form before pressing **Create**, or run the command again with
+`--name <name>`.
 
 GitHub then sends the browser back to this machine with a one-time code, and the command stores the
-App's id and private key in the `github-app` folder of Builder's configuration directory, the key
-readable by you alone. It never replaces a key that is already there.
+App's id, the login of the account that owns it, and its private key in the `github-app` folder of
+Builder's configuration directory, the key readable by you alone. It never replaces a key that is
+already there.
+
+On the two-account install, the account that owns the App also owns your crews' repositories, and
+the install registers the App with the root Individuator under that account, read from the
+`app-owner` file. If you created the App some other way, so that file is missing, pass
+`builder-install --github-owner <name>` naming the account.
 
 This App cannot change your workflow files: GitHub refuses any push from it that touches
 `.github/workflows`, so you edit those yourself. That does not put your checks out of the agents'
@@ -154,6 +176,15 @@ file. In the repository on GitHub, open **Settings**, then **Rules**, **Rulesets
 and **Import a ruleset**, and choose the file. Under a GitHub organisation, add `--org <name>` and
 import it once in the organisation's settings to cover every repository.
 
+On GitHub's free plan, GitHub accepts this rule only on public repositories, and an organisation
+rule not at all, so the import is refused for a private repository. Skip this step for one, and
+know what that leaves: without this rule GitHub requires no pull request and no checks on that
+repository, so nothing on GitHub stops the agents' App pushing straight to `main` or merging. The
+instruction every agent carries is then the only thing that keeps them from either, which is less
+than Instruction only, where GitHub still requires the pull request and the checks. GitHub holds
+the rule on a private repository from its Pro plan, for a personal account, or its Team plan, for
+an organisation.
+
 While you're in the repository's **Settings**, under **General**, **Pull Requests**, also turn on
 **Automatically delete head branches**. Without it, a pull request stacked on another lands on
 main by itself only when GitHub deletes the base branch as part of merging it.
@@ -180,3 +211,40 @@ python3 ~/src/shipwright/bin/connect-github --check
 It changes nothing, and it names any credential of yours that has appeared since you connected, the
 same hygiene report as step 2: worth removing, since it is something an agent could act on GitHub
 with instead of the App, held off only by the agents' instructions.
+
+## Orient's own App, for publishing the blog
+
+If your team site, Orient, publishes a blog, it needs its own GitHub App too: a separate identity,
+scoped to the one repository the blog lives in, that it asks Builder's token service for a
+short-lived token from each time it pushes a published post. Your own GitHub login and admin
+rights never reach Orient or an agent this way, the same reason the rest of this page exists.
+
+```bash
+python3 ~/src/shipwright/bin/create-github-app --journal --repository <owner>/<name>
+```
+
+It works like step 1 above. Open the address it prints, click **Create GitHub App**, and it stores
+the App's id, owning account and key the same way, never replacing a key that is already there.
+This App gets only contents write and metadata read, no webhook, and **install it on
+`<owner>/<name>` alone** at the address the command prints; unlike the agents' own App, it has no
+business reaching any other repository.
+
+Pass `--orient-account <account>` when Orient runs as an account other than the one you ran this
+command as; left out, it names your own.
+
+**Hand the App to the token service.** Unlike the rest of this page, nothing here registers the
+App with Builder's token service by itself: the service replaces its whole list of GitHub Apps
+each time it runs, so the command prints two commands for you to run as root instead, rather than
+risk dropping every other App already registered there. Paste the first, and it writes a file
+holding the service's current list of Apps with this one folded in, leaving every other App in it
+alone, and prints that file's path followed by the name of every App now in it. Paste the second,
+substituting that path, and it hands that file and this App's key to the token service.
+
+**If the blog repository's branch rules block a direct push to its branch**, add the App to that
+ruleset's bypass list, in **Always allow** mode: Orient moves the branch ref directly when it
+publishes a post, rather than opening a pull request, so the rule that holds everywhere else on
+this page does not apply to it.
+
+Once the root command above has copied the key, **delete the copy `create-github-app` printed**,
+at the path it names when it finishes. Nothing after that reads it; the App's id, owning account
+and slug stay where they are.

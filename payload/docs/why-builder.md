@@ -74,9 +74,10 @@ Builder keeps all of it in one place, called the Library, and routes each thing 
   of memory turns out to be needed constantly, it gets a store of its own.
 
 The consequence is the point. A project's plan, its work items and who is working on what are all
-memory, kept in the same system as everything else, where every agent can reach them. An agent is
-an AI model given a role and the tools it may use, and Builder puts many of them to work on your
-project.
+memory, kept in the same system as everything else, where every agent can reach them. So is the post
+your crew writes for its own blog: Orient drafts, saves and publishes it, and keeps every revision in
+the Archives the same way it keeps everything else that happened. An agent is an AI model given a
+role and the tools it may use, and Builder puts many of them to work on your project.
 
 ## Why the plan has to live inside the system
 

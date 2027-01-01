@@ -5,6 +5,9 @@ manifest the operator confirms in the browser.
     bin/create-github-app [--org <name>] [--port <n>]   open the page this prints, confirm on GitHub
     bin/create-github-app --code <code>                 finish with the code from the address bar
     bin/create-github-app --read-only ...               the optional second App, read-only
+    bin/create-github-app --library ...                 the Library's own App
+    bin/create-github-app --journal --repository <owner/name> [--orient-account <account>]
+                                                         the App Orient publishes the blog through
     bin/create-github-app --if-missing                  do nothing when a key already exists
     bin/create-github-app --code-from-tty               also accept the whole redirect address
                                                          pasted at the terminal
@@ -14,6 +17,35 @@ The App gets contents write, pull requests write, checks read, actions read
 and metadata read, and never administration, so it cannot change the ruleset
 that gates main. `--read-only` makes the second App, with contents and
 metadata read alone, for repositories agents read and never write.
+`--library` makes the Library's own App, with contents write, pull requests
+write and metadata read, for the Library's own merges to the knowledge
+repository; it also records that App's bot identity (its `<slug>[bot]` login
+and GitHub's integer id for it) in `bot-identity.json` beside its key.
+
+**--journal MAKES THE APP ORIENT PUBLISHES THE BLOG THROUGH.** Contents write
+and metadata read alone, no webhook, and scoped by the required
+`--repository owner/name` to the one blog repository named there: Orient asks
+Builder's token service (the root Individuator daemon) for a short-lived
+installation token for this App each time it pushes a published post, and
+the operator's own GitHub login and admin rights never reach Orient or an
+agent. `--orient-account` names the account Orient runs as, granted the
+entry's own `journal-push` verb there; it defaults to the current account.
+Unlike `--read-only` and `--library`, nothing here registers the App with
+the token service by itself: the root Individuator replaces its whole list
+of GitHub Apps each time it runs, so this prints two commands for the
+operator to run as root instead — the first folds this App's entry into a
+copy of the Individuator's current list, leaving every other App in it
+alone; the second hands that file to `install-individuator` along with this
+App's key — and it ends by naming the stored key for deletion once that root
+install has copied it; the id, the owner and the slug stay. It also prints a
+conditional reminder: if the blog repository's branch rules block a direct
+push, add the App to that ruleset's bypass list in Always allow mode, since
+Orient moves the branch ref directly rather than opening a pull request. The
+first command's own pasted script reads the Individuator's config path from
+`BUILDER_INDIVIDUATOR_CONFIG_PATH` when set, `/etc/individuator/config.json`
+otherwise — the same override `bin/builder-install`'s own tests use — and
+writes its result through `tempfile.mkstemp()`, which honours `TMPDIR`; both
+exist only for a test harness to redirect, never for ordinary use.
 
 **HOW THE CODE COMES BACK.** This serves a page on 127.0.0.1 that posts the
 manifest to GitHub. After the operator clicks Create, GitHub redirects the
@@ -35,7 +67,11 @@ a fresh install still waits for the browser click as usual. The
 installations address comes from the App's slug, stored beside its key when
 it was created, so this never contacts GitHub to produce it; an App created
 before this stored a slug falls back to naming where to find it on
-github.com by hand.
+github.com by hand. For `--library`, when the key is there but an earlier
+run's bot identity fetch failed and left no `bot-identity.json`, `--if-missing`
+instead fetches it now, from the slug `store()` already recorded, and writes
+it before exiting 0; this is the only case where `--if-missing` contacts
+GitHub or writes anything.
 
 **--code-from-tty OFFERS A SECOND WAY FOR THE CODE TO ARRIVE.** While the
 listener waits for GitHub's redirect, this also reads lines from `/dev/tty`,
@@ -51,11 +87,12 @@ redirect alone. Over SSH, with no port forwarded, the browser's redirect
 cannot reach the listener, but the address bar still ends up holding that
 address: copy the whole thing and paste it here.
 
-**IT NEVER REPLACES A KEY.** The id and key are written to the `github-app`
-directory under Builder's configuration directory, `~/.config/convivy`
-(`github-app-read-only` for `--read-only`), the key at mode 600, and an
-existing key there stops the run. The App's client and webhook secrets are
-not stored: nothing on the install uses them.
+**IT NEVER REPLACES A KEY.** The id, the owning account's login and the key
+are written to the `github-app` directory under Builder's configuration
+directory, `~/.config/convivy` (`github-app-read-only` for `--read-only`,
+`github-app-library` for `--library`), the key at mode 600, and an existing
+key there stops the run. The App's client and webhook secrets are not
+stored: nothing on the install uses them.
 
 Install the App on your repositories afterwards, at the address this prints.
 """
@@ -68,43 +105,91 @@ import http.server
 import json
 import os
 import pathlib
+import pwd
+import re
 import secrets
 import select
+import shlex
 import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import account_entities as ae  # noqa: E402
+
 PROG = "create-github-app"
 API = "https://api.github.com"
 WEB = "https://github.com"
 WAIT_SECONDS = 600
+# Matches only a name this run (or an earlier one) proposed by default, never
+# one the operator typed with --name, so a stored name in any other shape
+# falls back to a fresh random suffix instead of being parsed.
+DEFAULT_NAME_RE = re.compile(r"^Builder agents ([0-9a-f]{6})$")
 
 PERMISSIONS = {
     "write": {"contents": "write", "pull_requests": "write", "checks": "read",
               "actions": "read", "metadata": "read"},
     "read-only": {"contents": "read", "metadata": "read"},
+    "library": {"contents": "write", "pull_requests": "write", "metadata": "read"},
+    "journal": {"contents": "write", "metadata": "read"},
 }
 # A permission that would let the App change what gates main.
 FORBIDDEN = ("administration",)
+
+CONFIG_DIR_SUFFIX = {"write": "", "read-only": "-read-only", "library": "-library",
+                     "journal": "-journal"}
+
+# GitHub's characters for an owner or a repository name, as far as this tool checks before
+# splicing a value into a command the operator pastes as root: letters, digits, "-", "_" and ".",
+# never leading "-", never "..".
+_REPOSITORY_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
 
 
 class Refused(Exception):
     """Something the operator has to decide about. Never a stack trace."""
 
 
-def config_dir(read_only: bool) -> pathlib.Path:
+def config_dir(kind: str) -> pathlib.Path:
     # Overridable so the tests run against a temporary directory.
     base = os.environ.get("BUILDER_CONFIG_DIR")
     root = pathlib.Path(base) if base else pathlib.Path.home() / ".config" / "convivy"
-    return root / ("github-app-read-only" if read_only else "github-app")
+    return root / f"github-app{CONFIG_DIR_SUFFIX[kind]}"
 
 
 def tty_path() -> str:
     # Overridable so the tests drive --code-from-tty with a pipe or pty of
     # their own, never the real /dev/tty.
     return os.environ.get("BUILDER_GITHUB_APP_TTY", "/dev/tty")
+
+
+def default_name(kind: str, cfg_root: pathlib.Path | None = None) -> str:
+    """The name to propose when --name is not given: "Builder agents
+    <suffix>" for the write App, with a fresh six-hex-character suffix so no
+    two installs propose the same name. The read-only App and the Library's
+    own App instead reuse the write App's own suffix ("Builder agents
+    <suffix> (read-only)", "Builder library <suffix>"), read from `cfg_root`
+    (`config_dir("write")` by default), so an install's three Apps read as a
+    family; a stored name in any other shape, or none at all, falls back to
+    a fresh random suffix. The journal App belongs to no such family — it
+    names one repository rather than an install — and always gets its own
+    fresh suffix ("Builder journal <suffix>"), like the write App."""
+    if kind == "write":
+        return f"Builder agents {secrets.token_hex(3)}"
+    if kind == "journal":
+        return f"Builder journal {secrets.token_hex(3)}"
+    write_cfg = cfg_root if cfg_root is not None else config_dir("write")
+    try:
+        stored = (write_cfg / "app-name").read_text().strip()
+    except OSError:
+        stored = ""
+    match = DEFAULT_NAME_RE.match(stored)
+    suffix = match.group(1) if match else secrets.token_hex(3)
+    if kind == "read-only":
+        return f"Builder agents {suffix} (read-only)"
+    return f"Builder library {suffix}"
 
 
 def manifest(kind: str, redirect: str, name: str) -> dict:
@@ -270,6 +355,8 @@ def wait_for_code(kind: str, org: str | None, port: int, name: str,
     try:
         print(f"Open http://127.0.0.1:{bound}/ in a browser on this machine, then create "
               f"the App on GitHub. Waiting up to {int(wait // 60)} minutes.", flush=True)
+        print("If GitHub says the name is taken, edit it on the form before pressing Create, "
+              "or rerun with --name.", flush=True)
         if tty_fd is not None:
             print("Over SSH, the redirect will fail in your browser: copy the whole address it "
                   "was left at (http://127.0.0.1:<port>/callback?code=...&state=...) and paste "
@@ -317,6 +404,34 @@ def convert(code: str, opener=urllib.request.urlopen) -> dict:
     return app
 
 
+def fetch_bot_identity(slug: str, opener=urllib.request.urlopen) -> dict:
+    """The Library App's own bot identity: `bot_login` is `<slug>[bot]`
+    verbatim, and `bot_user_id` is the integer `id` GitHub's public
+    `GET /users/<slug>[bot]` returns for it. Contacts GitHub with no
+    credential — the endpoint is public — and refuses rather than caching
+    a response that names no usable integer `id`."""
+    login = f"{slug}[bot]"
+    req = urllib.request.Request(f"{API}/users/{urllib.parse.quote(login)}",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28",
+                                          "User-Agent": PROG})
+    try:
+        with opener(req, timeout=30) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except urllib.error.URLError as e:
+        raise Refused(f"GitHub could not be reached for {login}'s identity ({e.reason}).")
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        data = {}
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("id"), int):
+        said = data.get("message") if isinstance(data, dict) else None
+        raise Refused(f"GitHub would not return {login}'s identity ({status}): {said or 'no message'}.")
+    return {"bot_login": login, "bot_user_id": data["id"]}
+
+
 def permission_problem(app: dict, kind: str) -> str | None:
     granted = app.get("permissions") or {}
     bad = [p for p in FORBIDDEN if p in granted]
@@ -341,14 +456,33 @@ def store(app: dict, cfg: pathlib.Path) -> None:
     with os.fdopen(fd, "w") as f:
         f.write(app["pem"])
     (cfg / "app-id").write_text(f"{app['id']}\n")
+    owner = app.get("owner")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    if login:
+        (cfg / "app-owner").write_text(f"{login}\n")
     slug = app.get("slug")
     if slug:
         (cfg / "app-slug").write_text(f"{slug}\n")
+    name = app.get("name")
+    if name:
+        # Read back by default_name(), so a read-only App created later on
+        # this machine can reuse this App's suffix.
+        (cfg / "app-name").write_text(f"{name}\n")
     for stale in ("installation-id", "token.json"):
         try:
             (cfg / stale).unlink()
         except FileNotFoundError:
             pass
+
+
+def write_bot_identity(cfg: pathlib.Path, identity: dict) -> None:
+    """Writes bot-identity.json through a temporary file in the same
+    directory, then renames it into place, so a crash never leaves a
+    partial file."""
+    target = cfg / "bot-identity.json"
+    tmp = cfg / f".bot-identity.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(identity) + "\n")
+    os.replace(tmp, target)
 
 
 def manage_installations_line(cfg: pathlib.Path) -> str:
@@ -366,6 +500,153 @@ def manage_installations_line(cfg: pathlib.Path) -> str:
             "then GitHub Apps.")
 
 
+def validate_repository(value: str) -> str:
+    """`value` as `owner/name`, checked against GitHub's characters for an
+    owner and a repository name before it ever reaches a command the
+    operator pastes as root: letters, digits, "-", "_" and ".", neither
+    part starting with "-" nor holding ".."."""
+    parts = value.split("/")
+    if len(parts) != 2 or not all(parts):
+        raise Refused(f"--repository takes owner/name, not {value!r}.")
+    for part in parts:
+        if not _REPOSITORY_PART_RE.match(part) or part.startswith("-") or ".." in part:
+            raise Refused(f"--repository takes owner/name, each made only of letters, digits, "
+                          f"-, _ and ., neither starting with - nor holding .. ; not {value!r}.")
+    return value
+
+
+def validate_orient_account(value: str) -> str:
+    """`value` as a macOS short account name, checked against the account-name
+    rule every other installer uses (`account_entities.ACCOUNT_NAME`), for the
+    same reason as `validate_repository`: a name that rule refuses can never be
+    a real account, so a journal-push grant for it would reach nobody."""
+    if not ae.ACCOUNT_NAME.fullmatch(value):
+        raise Refused(f"--orient-account takes a macOS account name, not {value!r}.")
+    return value
+
+
+def default_orient_account() -> str:
+    """The account Orient runs as when --orient-account is not given: this
+    process's own account, by uid rather than the USER/LOGNAME environment,
+    which sudo or su can leave naming someone else."""
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def stored_app_id_and_owner(cfg: pathlib.Path) -> tuple[str, str]:
+    """The id and owning account `store()` already left on disk, for a
+    --journal --if-missing run, which converts no fresh code and so has no
+    App dict of its own to read them from."""
+    try:
+        app_id = (cfg / "app-id").read_text().strip()
+    except FileNotFoundError:
+        raise Refused(f"{cfg / 'app-id'} is missing.")
+    try:
+        owner = (cfg / "app-owner").read_text().strip()
+    except FileNotFoundError:
+        raise Refused(f"{cfg / 'app-owner'} is missing, so the account this App belongs to is "
+                      f"unknown. Move {cfg / 'app.pem'} aside and run this again to create a "
+                      f"fresh App.")
+    return app_id, owner
+
+
+def journal_config_script(app_id: str, owner: str, owner_repo: str, orient_account: str) -> str:
+    """The Python a --journal run prints for the operator to paste as root.
+
+    It replaces the root Individuator's own `github_apps` list with a copy
+    that keeps every entry except one already named "journal", appends this
+    App's own entry (`app_id` as a string, never a number, matching how
+    every other entry in that list already stores it), and writes the
+    result to a fresh, root-only file via `tempfile.mkstemp()` — mode 0600 by
+    that call's own guarantee, regardless of the caller's umask. It prints
+    that file's path, then every App's name now in it.
+
+    Reads the Individuator's config path from the `BUILDER_INDIVIDUATOR_CONFIG_PATH`
+    environment variable when set, `/etc/individuator/config.json` otherwise
+    — the same override `bin/builder-install`'s own tests use — and writes
+    its output under `tempfile.mkstemp()`'s own directory, which honours
+    `TMPDIR`. Both exist only so a test can redirect this script away from
+    the real root-owned paths; neither is read anywhere else."""
+    new_entry = {
+        "name": "journal",
+        "app_id": str(app_id),
+        "owners": [owner],
+        "repositories": [owner_repo],
+        "verb_accounts": {"journal-push": [orient_account]},
+    }
+    # The entry reaches the pasted script only as a JSON literal, decoded
+    # there with json.loads — never spliced into the script's own source.
+    entry_literal = repr(json.dumps(new_entry))
+    return (
+        "import json\n"
+        "import os\n"
+        "import tempfile\n"
+        "\n"
+        "config_path = os.environ.get(\"BUILDER_INDIVIDUATOR_CONFIG_PATH\", "
+        "\"/etc/individuator/config.json\")\n"
+        f"new_entry = json.loads({entry_literal})\n"
+        "\n"
+        "with open(config_path) as f:\n"
+        "    config = json.load(f)\n"
+        "apps = [a for a in (config.get(\"github_apps\") or [])\n"
+        "        if not (isinstance(a, dict) and a.get(\"name\") == \"journal\")]\n"
+        "apps.append(new_entry)\n"
+        "\n"
+        "fd, out_path = tempfile.mkstemp(prefix=\"individuator-github-apps-\", suffix=\".json\")\n"
+        "with os.fdopen(fd, \"w\") as f:\n"
+        "    json.dump(apps, f)\n"
+        "\n"
+        "print(out_path)\n"
+        "for app in apps:\n"
+        "    if isinstance(app, dict) and app.get(\"name\"):\n"
+        "        print(app[\"name\"])\n"
+    )
+
+
+def print_journal_followup(app_id: str, owner: str, owner_repo: str, orient_account: str,
+                           cfg: pathlib.Path, html_url: str | None) -> None:
+    """Everything a --journal run prints beyond the ordinary created/already-
+    exists line: where to install the App, the two root commands that hand
+    its registration to the token service, the branch-rule note, and the
+    reminder to delete the stored key once that root install has copied it."""
+    if html_url:
+        where = f"{html_url}/installations/new"
+    else:
+        try:
+            slug = (cfg / "app-slug").read_text().strip()
+        except FileNotFoundError:
+            slug = ""
+        where = (f"https://github.com/apps/{slug}/installations/new" if slug
+                 else "github.com: Settings, then Developer settings, then GitHub Apps")
+    key_path = cfg / "app.pem"
+    print(f"Install it on {owner_repo} alone, at {where}.")
+    print()
+    print("The root Individuator replaces its whole list of GitHub Apps each time it runs, so "
+          "find the agent-platform commit it was installed from first:")
+    print()
+    print("    grep '^agent-platform ' /opt/builder/src/installed")
+    print()
+    print("Then, as root, run this first command. It keeps every App already registered, "
+          "replaces any earlier \"journal\" entry with this one, and prints the path of a fresh "
+          "root-only file holding the result, followed by every App's name now in it:")
+    print()
+    script = journal_config_script(app_id, owner, owner_repo, orient_account)
+    print(f"    sudo /usr/bin/python3 -I -c {shlex.quote(script)}")
+    print()
+    print("Then run the second, substituting that commit for <commit> and the path the first "
+          "command printed for <config file>:")
+    print()
+    print(f"    sudo /opt/builder/src/agent-platform@<commit>/bin/install-individuator "
+          f"--github-app-key=journal:{shlex.quote(str(key_path))} "
+          f"--github-apps-config=<config file>")
+    print()
+    print("If the blog repository's branch rules block a direct push to its branch, add this "
+          "App to that ruleset's bypass list, in Always allow mode: Orient moves the branch ref "
+          "directly, never through a pull request.")
+    print()
+    print(f"Once that root install has copied the key, delete {key_path}; nothing after that "
+          f"reads the copy in {cfg}, and the id, owner and slug files there stay.")
+
+
 def main(argv: list[str], opener=urllib.request.urlopen) -> int:
     parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
     parser.add_argument("--org", help="create the App under this organisation "
@@ -373,24 +654,71 @@ def main(argv: list[str], opener=urllib.request.urlopen) -> int:
     parser.add_argument("--port", type=int, default=0,
                         help="the local port to listen on (default: any free one)")
     parser.add_argument("--code", help="finish with the code GitHub redirected to")
-    parser.add_argument("--read-only", action="store_true",
-                        help="create the second App, which reads and never writes")
+    kind_group = parser.add_mutually_exclusive_group()
+    kind_group.add_argument("--read-only", action="store_true",
+                            help="create the second App, which reads and never writes")
+    kind_group.add_argument("--library", action="store_true",
+                            help="create the Library's own App, which reads and writes a "
+                                 "repository's content and pull requests, and nothing else")
+    kind_group.add_argument("--journal", action="store_true",
+                            help="create the App Orient publishes the blog through, scoped to "
+                                 "one repository (needs --repository)")
     parser.add_argument("--name", help="the App's name on GitHub (must be unique there)")
+    parser.add_argument("--repository", metavar="OWNER/NAME",
+                        help="only with --journal: the one blog repository to install it on")
+    parser.add_argument("--orient-account", metavar="ACCOUNT",
+                        help="only with --journal: the account Orient runs as (default: this "
+                             "account)")
     parser.add_argument("--if-missing", action="store_true",
                         help="when a key already exists, print where and exit 0, touching nothing")
     parser.add_argument("--code-from-tty", action="store_true",
                         help="while waiting for the redirect, also accept the whole redirect "
                              "address pasted at the terminal")
     args = parser.parse_args(argv)
-    kind = "read-only" if args.read_only else "write"
-    cfg = config_dir(args.read_only)
+    if args.journal:
+        kind = "journal"
+    elif args.library:
+        kind = "library"
+    elif args.read_only:
+        kind = "read-only"
+    else:
+        kind = "write"
+    cfg = config_dir(kind)
     key = cfg / "app.pem"
-    name = args.name or ("Builder agents (read-only)" if args.read_only else "Builder agents")
-    if args.if_missing and os.path.lexists(key):
-        print(f"{PROG}: the App already exists; its id and key are in {cfg}.")
-        print(manage_installations_line(cfg))
-        return 0
+    name = args.name or default_name(kind)
     try:
+        if kind == "journal":
+            if not args.repository:
+                raise Refused("--journal needs --repository owner/name, the one blog repository.")
+            owner_repo = validate_repository(args.repository)
+            orient_account = validate_orient_account(args.orient_account or default_orient_account())
+        else:
+            if args.repository:
+                raise Refused("--repository is only accepted with --journal.")
+            if args.orient_account:
+                raise Refused("--orient-account is only accepted with --journal.")
+        if args.if_missing and os.path.lexists(key):
+            if kind == "library" and not os.path.lexists(cfg / "bot-identity.json"):
+                try:
+                    slug = (cfg / "app-slug").read_text().strip()
+                except FileNotFoundError:
+                    slug = ""
+                if not slug:
+                    raise Refused(f"{cfg / 'app-slug'} is missing, so the Library App's bot "
+                                  f"identity cannot be fetched from its login. Move {key} "
+                                  f"aside and run this again to create a fresh App.")
+                identity = fetch_bot_identity(slug, opener)
+                write_bot_identity(cfg, identity)
+                print(f"Wrote {cfg / 'bot-identity.json'} for {identity['bot_login']}.")
+                return 0
+            print(f"{PROG}: the App already exists; its id and key are in {cfg}.")
+            if kind == "journal":
+                stored_id, stored_owner = stored_app_id_and_owner(cfg)
+                print_journal_followup(stored_id, stored_owner, owner_repo, orient_account,
+                                       cfg, html_url=None)
+            else:
+                print(manage_installations_line(cfg))
+            return 0
         if os.path.lexists(key):
             raise Refused(f"{key} already exists, and this never replaces a key.")
         code = args.code or wait_for_code(kind, args.org, args.port, name,
@@ -401,12 +729,27 @@ def main(argv: list[str], opener=urllib.request.urlopen) -> int:
             raise Refused(f"{problem}. Nothing was stored. Delete the App at "
                           f"{app.get('html_url', 'its settings page')} and run this again.")
         store(app, cfg)
+        if kind == "library":
+            try:
+                identity = fetch_bot_identity(app.get("slug") or "", opener)
+            except Refused as exc:
+                raise Refused(f"{exc} The App and its key are stored in {cfg}; run this "
+                              f"again with --library --if-missing to fetch the identity and "
+                              f"finish.")
+            write_bot_identity(cfg, identity)
     except Refused as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
     print(f"Created {app.get('slug') or app['id']}; its id and key are in {cfg}.")
-    print(f"Install it on the repositories Builder works in: "
-          f"{app.get('html_url', WEB)}/installations/new")
+    if kind == "journal":
+        # The repository's own owner is a safe fallback for an unlikely missing owner login:
+        # this App only ever installs on the account that owns --repository (public: false).
+        owner_login = (app.get("owner") or {}).get("login") or owner_repo.split("/")[0]
+        print_journal_followup(str(app["id"]), owner_login, owner_repo, orient_account, cfg,
+                               html_url=app.get("html_url"))
+    else:
+        print(f"Install it on the repositories Builder works in: "
+              f"{app.get('html_url', WEB)}/installations/new")
     return 0
 
 

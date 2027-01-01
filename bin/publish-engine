@@ -118,7 +118,25 @@ EXCLUDE: dict[str, tuple[str, ...]] = {name: () for name in SCANNED}
 # the private-crew rule keeps all of that off an adopter's machine. Its owner
 # ruled it out of the export. The release carries `config/projects.seed.json`,
 # and `install-backend` writes the registry from that.
-EXCLUDE["agent-platform"] = ("config/projects.json",)
+EXCLUDE["agent-platform"] = ("config/projects.json",) + (
+    # THE CODEX REVIEW LANE STAYS IN CONVIVY'S OWN INSTALL AND OUT OF THE
+    # PUBLIC RELEASE. Codex runs its own shell, which the client Individuator
+    # cannot route, so the operator ruled the lane out of the public release.
+    # `agentctl` imports these three modules inside a guard and refuses a Codex
+    # dispatch, before any side effect, when they are absent. The four test
+    # files below exist to test them. The fifth tests launch registration but
+    # takes its fixtures from the Codex probe's test file, so it cannot load
+    # without it. The Codex tools under `tools/` stay, because the outbound
+    # guard imports one of them and a shipped bash test reads the other.
+    "lib/agent-platform/codex_bridge.py",
+    "lib/agent-platform/codex_harvest.py",
+    "lib/agent-platform/codex_probe.py",
+    "tests/test_codex_bridge.py",
+    "tests/test_codex_harvest.py",
+    "tests/test_codex_probe.py",
+    "tests/test_codex_review_dispatch.py",
+    "tests/test_one_shot_launch_registration.py",
+)
 # convivy-deck's `inbox/` holds memos between Convivy's crews, which are
 # correspondence rather than product. Its `.github/workflows/ci.yml` runs on a
 # self-hosted runner that exists only on Convivy's machine, so it cannot run in
@@ -190,11 +208,18 @@ HAND_WRITTEN["write-better"] = ("style-guide.md",)
 # THE CONTENT SCAN'S PATTERNS ARE THE PURITY CHECKER'S, SELECTED BY LABEL, so
 # a pattern fixed there is fixed here. A label missing from the checker is a
 # refusal rather than a smaller scan: a relabel there must not silently drop a
-# category here. The checker's internal-id, company-domain, repository-reference
-# and crew-name categories are left out, because they describe the payload's
-# vocabulary rather than a person, a machine or a credential. Its person's-name
-# pattern and its launchd label are in, since a person and a machine are what
-# this scan exists to keep out (security review, round 1).
+# category here. The checker's internal-id, repository-reference and crew-name
+# categories are left out, because they describe the payload's vocabulary
+# rather than a person, a machine or a credential. Its person's-name pattern and
+# its launchd label are in, since a person and a machine are what this scan
+# exists to keep out (security review, round 1).
+#
+# THE COMPANY-DOMAIN CATEGORIES WERE LEFT OUT TOO, AND 0.8.0 SHIPPED THROUGH
+# THE GAP. Builder 0.8.0's agent-platform export printed Convivy's team-site
+# address at every session start and its Orient export rendered it on every
+# page, both on an adopter's own install, and this scan could not see either.
+# A Convivy domain names a service an adopter cannot reach, so `CONVIVY` is
+# applied to every engine export as the checker applies it to the payload.
 PERSON = ("a person's name",)
 HOME = (
     "a macOS home directory path",
@@ -226,6 +251,10 @@ MACHINE = (
     "a Windows UNC network path",
     "a launchd label outside the product's namespace",
 )
+CONVIVY = (
+    "a Convivy service domain",
+    "a Convivy workspace on a third-party service",
+)
 
 EMAIL = "an email address"
 # `git@host:` is git's SSH remote shorthand, not an address.
@@ -252,54 +281,14 @@ ALLOW["convivy-orient"] = (
      "the same fake git remote line, which the scan reads as an address at github.com"),
 )
 
-# agent-platform's owner asked for these, each a synthetic value: a placeholder in
-# a comment or doc, or a fixture a sanitiser or scrubber test feeds in on purpose.
-# Each was read at 6bcc29b without printing its value.
+# agent-platform's owner asked for these, each a synthetic value of one of two
+# kinds. Text the address pattern reads as an address but that names no
+# person: GitHub's SSH user in remote-URL comments and mocked git remotes, a
+# password placeholder in an HTTPS origin comment, and the filename SwiftPM
+# gives a version-specific manifest. And an invented install prefix or
+# directory name that a path-handling test's fixture builds under. Each was
+# read without printing its value.
 ALLOW["agent-platform"] = (
-    ("bin/agentctl", "a connection string with an embedded password", "27b1f1415482004fafa005369ef6f6834a0e8f69dbc8d529e663898f8bc34d7e",
-     "a user:password placeholder in a comment describing an HTTPS origin"),
-    ("gateway/llm-gateway-run.sh", "a connection string with an embedded password", "adab7b8b6bb6bb743a4bf04e8a233388b586f189127db2ff7d3f33ef98a3546f",
-     "a comment giving the URL syntax, with user and password as bracketed optional parts"),
-    ("tests/bash/test_gateway_provision_db.sh", "a connection string with an embedded password", "43befccdf58981ed3bca99a782a3a8f52167d33d6746a0dafa7e5eef50bc4f82",
-     "a connection string with a shell variable in the password slot, fed to the provisioning test"),
-    ("tests/test_run_verdict.py", "a connection string with an embedded password", "fdda8961c7346f6e935394f6a3c69be76d6d8ff3f18251e3cb5c4f6b65f296e3",
-     "a placeholder user:password URL in the verdict test's list of loopback URLs"),
-    ("tests/bash/test_gateway_prisma_gate.sh", "a connection string with an embedded password", "433d97dc976cc6705afb66301a7384fdd5229a18bc68c89916b8e60f68eb2458",
-     "a fake database URL the prisma gate test feeds in"),
-    ("tests/test_agentctl.py", "an API key", "a99aaf04f878e95dc79caa81f8f76983918168eb3fcce48dcae7d85e819b5c73",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "an API key", "664765959ddb6fb1567ef3c8505a98658ce03064b6852d282c3d35dc2e7798fc",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "a GitHub token", "d246339c6c7d1c3382863e12af8fc7df737bf934b7ff0607d4a9499dfa5b40aa",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "an API key", "3e50ac2c55a47e547b254b45cbc56e963705974132b7fe1d078ef8d8de339ed1",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "an AWS access key id", "1a5d44a2dca19669d72edf4c4f1c27c4c1ca4b4408fbb17f6ce4ad452d78ddb3",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "an AWS temporary access key id", "cb20d34a7adda2f5d2043836051e242fd4c2b233e02c80c91fe9d5af9b100574",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "a Slack token", "171d6bb4c43f38115a75f299253d86f234edb5e897447c8b6fb72af6490e790d",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_agentctl.py", "a Slack token", "17191e20aa9617726c1298389ef8cb569e1d683ca0bda3ff3689f2bee4659be7",
-     "a fake credential the redaction tests feed in to prove it is scrubbed"),
-    ("tests/test_gateway_mint_keys.py", "an API key", "023f085cf602b9edaf53182c165ae74b49fb5114a9252fd25a1e609a3bde113c",
-     "a fake gateway key the key-minting test feeds in"),
-    ("tests/test_kb_merge.py", "a GitHub token", "6fe45ec03207163cfe093bf195e0a5b16a11b5ccabe20c716dd1af714b8049e2",
-     "a fake token the merge test proves never reaches its output"),
-    ("tests/test_sanitise.py", "an API key", "c9279cc311cd7fb13932cdff45582cf8f56045790537be99f236edd35f24690d",
-     "a fake credential the sanitiser tests feed in to prove it is scrubbed"),
-    ("tests/test_sanitise.py", "an API key", "a2e2e92855e2a9dd237481cbf4818c4cd6c2c233f877a813959870a8a026fb2a",
-     "a fake credential the sanitiser tests feed in to prove it is scrubbed"),
-    ("tests/test_sanitise.py", "a GitHub token", "f2e2c6d99c8ca52749a22759252a506b7432ca0a62c9b84f3a74f6829d32b4bd",
-     "a fake credential the sanitiser tests feed in to prove it is scrubbed"),
-    ("tests/test_sanitise.py", "a GitHub fine-grained token", "0c4a66b195045b28350c46bb2ffbf6b365b4953b18b80edf625e8014bc9402ed",
-     "a fake credential the sanitiser tests feed in to prove it is scrubbed"),
-    ("tests/test_sanitise.py", "an API key", "a1bfff60d2666c8296c95b9e9796cd64e1bc22a4afd9387ed619d7ad341297e0",
-     "a fake credential the sanitiser tests feed in to prove it is scrubbed"),
-    ("tests/test_sanitise_error.py", "a GitHub token", "f2e2c6d99c8ca52749a22759252a506b7432ca0a62c9b84f3a74f6829d32b4bd",
-     "a fake token the error sanitiser test proves is scrubbed"),
-    ("tests/test_vivy_main_suite.py", "a GitHub token", "f2e2c6d99c8ca52749a22759252a506b7432ca0a62c9b84f3a74f6829d32b4bd",
-     "a fake token the suite's scrubbing test feeds in"),
     # GitHub's SSH user, which the address pattern reads as an address at
     # github.com. It names no person; an entry is per file, so one per file.
     ("bin/create-lab-app", EMAIL, "3de132cd98be7bf26b6f08e81c31c799a891bc32046b61f0b6fe3671ca2e44b5",
@@ -451,7 +440,7 @@ def content_patterns() -> list[tuple[re.Pattern[str], str]]:
     by_label: dict[str, list[re.Pattern[str]]] = {}
     for entry in checker.FORBIDDEN:
         by_label.setdefault(entry[1], []).append(entry[0])
-    wanted = PERSON + HOME + CREDENTIAL + MACHINE
+    wanted = PERSON + HOME + CREDENTIAL + MACHINE + CONVIVY
     missing = [label for label in wanted if label not in by_label]
     if missing:
         raise Refused(

@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Move an entity, or one crew, to another Claude subscription.
+
+    sudo /opt/builder/libexec/builder-claude-sub add <sub>
+        read the subscription's token from a prompt that does not echo it, or
+        from stdin when that is not a terminal; refuses an empty value
+    sudo /opt/builder/libexec/builder-claude-sub assign <entity> <sub>
+    sudo /opt/builder/libexec/builder-claude-sub assign-crew <crew> <sub> [--entity <entity>]
+    sudo /opt/builder/libexec/builder-claude-sub unassign-crew <crew>
+    sudo /opt/builder/libexec/builder-claude-sub status
+
+This is the only tool that writes the per-entity and per-crew Claude-token
+slots under `/opt/builder/etc/claude-subs`; `bin/install-privileged` renders
+the same copies, through the shared `claude_subs` module, on every install
+and update. Every render here also re-renders the steward's own slot
+(`claude_subs.render_all`'s own `steward` argument) when install.json names
+one, so a subscription this tool adds, moves or reassigns reaches the
+steward too. See that module's own docstring for the layout.
+
+**No command prints or logs a token, whole or in part.** `add` is the only
+one that ever reads one, and it reads it from its prompt or stdin, never from
+argv or a file this records.
+
+**`status`'s live-session read is another account's text, trusted for
+nothing but a slug and an integer.** `tmux list-sessions`, and `agentctl crew
+resolve`, each run as the entity's own account, can print anything that
+account's own session chose to name itself; this never uses either answer
+for a path or a write, and discards anything that is not a valid crew slug
+or a plain integer.
+
+Refuses: not root; an unknown entity; an unknown subscription; a
+subscription whose slot is empty; the single-account install, which has no
+separate operator and no Claude-subscription slots of its own.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import getpass
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import platform as platform_mod
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+PROG = "builder-claude-sub"
+PREFIX = "/opt/builder"
+HERE_FILE = pathlib.Path(__file__).resolve()
+HERE = HERE_FILE.parent
+SIBLINGS = ("account_entities.py", "claude_subs.py")
+
+# A seam for a test, which cannot become root: set False, it skips the
+# euid check alone. Every write still goes through this process's own
+# uid/gid, exactly as `install-privileged`'s own `require_root` fixture key
+# lets its tests run unprivileged.
+REQUIRE_ROOT = True
+
+# How long a read of another account's tmux server, or of agentctl's own
+# resolution of a session, gets before this gives up on it: long enough for
+# an ordinary machine, short enough that a wedged account cannot hang
+# `status` for every other entity.
+SESSION_READ_TIMEOUT = 15
+
+TMUX_PATHS = {"Darwin": "/opt/homebrew/bin/tmux", "Linux": "/usr/bin/tmux"}
+SUDO = "/usr/bin/sudo"
+
+# Every `sudo -u <account>` read below passes `-H` and runs with the working
+# directory set to `/`: on macOS, plain `sudo -u <account>` keeps the
+# calling operator's own $HOME, so agentctl, run that way, would read the
+# operator's own configuration rather than the target account's.
+
+
+def writable_by_others(uid: int) -> str | None:
+    """The first of this command, its directory and the two files it loads that
+    an account other than `uid` owns or can write, or None. A link counts."""
+    for path in (HERE, HERE_FILE, *(HERE / name for name in SIBLINGS)):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            return str(path)
+    return None
+
+
+def _load_sibling(module_name: str, filename: str):
+    """A module beside this command, loaded the way `install-privileged`
+    loads `github-gate` and `account_entities.py` — resolved, so a link
+    elsewhere on PATH still finds the directory this file is actually in.
+    Both siblings are placed beside this command in `libexec/`."""
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# Root loads the two files below as code, so it loads them only from a directory
+# no other account can change, as `install-privileged`'s `running_copy` does. Any
+# other account reaches `require_root`'s refusal and changes nothing.
+if os.geteuid() == 0 and (_unsafe := writable_by_others(0)):
+    print(f"{PROG}: refusing to run from {HERE}: {_unsafe} is not owned by root alone, or another "
+          f"account can write it. Run {PREFIX}/libexec/{PROG}. Nothing was changed.", file=sys.stderr)
+    sys.exit(2)
+
+ae = _load_sibling("account_entities", "account_entities.py")
+cs = _load_sibling("claude_subs", "claude_subs.py")
+
+# A seam for a test that cannot create a real account: looked up fresh on
+# every call, not cached, the same way `install-privileged`'s own
+# `orient_identity` reads the directory service fresh rather than once.
+GETPWNAM = pwd.getpwnam
+
+
+class Refused(Exception):
+    """Something the operator has to decide about. Never a stack trace."""
+
+
+def require_root() -> None:
+    if REQUIRE_ROOT and os.geteuid() != 0:
+        raise Refused("this changes root-owned Claude-subscription slots, and only root may "
+                      "run it. Run it with sudo. Nothing was changed.")
+
+
+def install_json_path() -> str:
+    return os.path.join(PREFIX, "install.json")
+
+
+def load_install() -> dict:
+    path = install_json_path()
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise Refused(f"{path} cannot be read ({exc}). Nothing was changed.") from None
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise Refused(f"{path} is not JSON ({exc}). Nothing was changed.") from None
+    if not isinstance(data, dict):
+        raise Refused(f"{path} does not hold a JSON object. Nothing was changed.")
+    return data
+
+
+def shape_and_entities() -> tuple[str, list[str]]:
+    """This install's shape and its entities, or a `Refused` naming the
+    single-account install, which has no `install.json` of this shape's own
+    at all and so no separate operator to run this as."""
+    stored = load_install()
+    shape = stored.get("shape")
+    if shape not in ("two", "three"):
+        raise Refused(
+            "this is the single-account install, which has no separate operator and no "
+            "Claude-subscription slots of its own. Nothing was changed.")
+    try:
+        entities = ae.read_entities(install_json_path())
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc)) from None
+    if shape == "two":
+        entities = ae.two_account_entities(entities)
+    return shape, entities
+
+
+def roles_for(shape: str) -> tuple[str, ...]:
+    return ("agents", "reviewers") if shape == "three" else ("agents",)
+
+
+def account_gid_for(name: str) -> int:
+    try:
+        return GETPWNAM(name).pw_gid
+    except KeyError:
+        raise Refused(f"the directory service has no account {name!r}. Nothing was changed.") from None
+
+
+def steward_record() -> dict | None:
+    """install.json's `steward` key, read the same way `shape_and_entities`
+    reads `entities`: `None` when the install names no steward account."""
+    try:
+        return ae.read_steward(install_json_path())
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc)) from None
+
+
+def steward_render_arg(shape: str, entities: list[str]) -> tuple[str, int] | None:
+    """`claude_subs.render_all`'s own `steward` argument: `(share_from,
+    gid)`; `None` when this install names no steward account at all.
+
+    The gid is the steward account's own primary gid on the three-account
+    shape, where the steward is a dedicated service account with its own
+    same-named group. On the two-account shape, where the steward is that
+    shape's own operator with no dedicated group of their own, the gid is
+    instead the single entity's `agents` account's own gid, so the slot is
+    never owned by `staff`, the group every local human account shares —
+    matching `install-privileged`'s `ensure_claude_subs`, which renders the
+    same slot on install."""
+    steward = steward_record()
+    if steward is None:
+        return None
+    if shape == "two":
+        return steward["share_from"], account_gid_for(ae.account_pairs(entities)[0][0])
+    return steward["share_from"], account_gid_for(steward["account"])
+
+
+def account_pairs(entities: list[str]) -> dict[str, tuple[str, str]]:
+    return dict(zip(entities, ae.account_pairs(entities)))
+
+
+def account_gid_lookup(entities: list[str]):
+    pairs = account_pairs(entities)
+
+    def account_gid(role: str, entity: str) -> int:
+        agents_name, reviewers_name = pairs[entity]
+        return account_gid_for(agents_name if role == "agents" else reviewers_name)
+
+    return account_gid
+
+
+def render(entities: list[str], shape: str) -> None:
+    cs.ROOT_UID = os.geteuid()
+    cs.ROOT_GID = os.getegid()
+    cs.ensure_etc_passthrough(PREFIX)
+    cs.render_all(PREFIX, entities, roles_for(shape), account_gid_lookup(entities),
+                  steward=steward_render_arg(shape, entities))
+
+
+def require_known_entity(entity: str, entities: list[str]) -> None:
+    if entity not in entities:
+        raise Refused(f"{entity!r} is not one of this install's entities ({', '.join(entities)}). "
+                      f"Nothing was changed.")
+
+
+def require_filled_sub(sub: str) -> None:
+    state = cs.sub_state(PREFIX, sub)
+    if state == "missing":
+        raise Refused(f"{sub!r} is not a known subscription. Add it first with: "
+                      f"sudo {PROG} add {sub}. Nothing was changed.")
+    if state == "empty":
+        raise Refused(f"{sub!r}'s slot is empty; place its token with: "
+                      f"sudo {PROG} add {sub}. Nothing was changed.")
+
+
+# --- the subcommands --------------------------------------------------------
+
+# A session or run keeps the token it started with.
+TAKES_EFFECT = (f"This takes effect when the next session, run or review starts. "
+                f"`{PROG} status` lists sessions to restart.")
+
+
+def read_token(sub: str) -> bytes:
+    """The token, from a prompt that does not echo when stdin is a terminal,
+    otherwise all of stdin."""
+    if sys.stdin.isatty():
+        return getpass.getpass(f"Token for {sub}: ").strip().encode("utf-8")
+    return sys.stdin.buffer.read().strip()
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    require_root()
+    if not cs.valid_sub(args.sub):
+        raise Refused(f"{args.sub!r} is not a valid subscription name ({cs.SUB_NAME.pattern}). "
+                      f"Nothing was changed.")
+    shape, entities = shape_and_entities()
+    token = read_token(args.sub)
+    if not token:
+        raise Refused("no token was given. Nothing was changed.")
+    cs.ROOT_UID, cs.ROOT_GID = os.geteuid(), os.getegid()
+    cs.ensure_etc_passthrough(PREFIX)
+    cs.make_dir_mode(cs.subs_dir(PREFIX), 0o711)
+    cs.write_atomic(cs.sub_token_path(PREFIX, args.sub), token, 0o600)
+    render(entities, shape)
+    print(f"{PROG}: placed the token for {args.sub!r}, and re-rendered every copy that uses it")
+    print(TAKES_EFFECT)
+
+
+def cmd_assign(args: argparse.Namespace) -> None:
+    require_root()
+    shape, entities = shape_and_entities()
+    require_known_entity(args.entity, entities)
+    require_filled_sub(args.sub)
+    assignments = cs.read_assignments(PREFIX)
+    assignments["entities"][args.entity] = args.sub
+    cs.write_assignments(PREFIX, assignments["entities"], assignments["crews"])
+    render(entities, shape)
+    print(f"{PROG}: {args.entity} -> {args.sub}")
+    print(TAKES_EFFECT)
+
+
+def cmd_assign_crew(args: argparse.Namespace) -> None:
+    require_root()
+    if not cs.valid_crew(args.crew):
+        raise Refused(f"{args.crew!r} is not a valid crew slug ({cs.CREW_SLUG.pattern}). "
+                      f"Nothing was changed.")
+    shape, entities = shape_and_entities()
+    state = cs.read_state(PREFIX)
+    if args.entity is not None:
+        entity = args.entity
+    elif len(entities) == 1:
+        entity = entities[0]
+    else:
+        entity = state["crews"].get(args.crew)
+        if entity is None:
+            raise Refused(
+                f"this install has more than one entity, so assigning {args.crew!r} for the "
+                f"first time needs --entity <entity>. Nothing was changed.")
+    require_known_entity(entity, entities)
+    require_filled_sub(args.sub)
+    assignments = cs.read_assignments(PREFIX)
+    assignments["crews"][args.crew] = args.sub
+    cs.write_assignments(PREFIX, assignments["entities"], assignments["crews"])
+    state["crews"][args.crew] = entity
+    cs.write_state(PREFIX, state)
+    render(entities, shape)
+    print(f"{PROG}: {args.crew} ({entity}) -> {args.sub}")
+    print(TAKES_EFFECT)
+
+
+def cmd_unassign_crew(args: argparse.Namespace) -> None:
+    require_root()
+    shape, entities = shape_and_entities()
+    assignments = cs.read_assignments(PREFIX)
+    state = cs.read_state(PREFIX)
+    if args.crew not in assignments["crews"] and args.crew not in state["crews"]:
+        raise Refused(f"{args.crew!r} is not an assigned crew. Nothing was changed.")
+    assignments["crews"].pop(args.crew, None)
+    cs.write_assignments(PREFIX, assignments["entities"], assignments["crews"])
+    state["crews"].pop(args.crew, None)
+    # Recorded, never dropped: a running session of this crew now reads its
+    # entity's own subscription again, and `status` needs this unassignment's
+    # own time to tell that session is stale (`later_change`).
+    state["changed"]["crews"][args.crew] = cs.now_iso()
+    cs.write_state(PREFIX, state)
+    render(entities, shape)
+    print(f"{PROG}: {args.crew} unassigned")
+    print(TAKES_EFFECT)
+
+
+# --- status: slots, assignments, and live sessions that need a restart -----
+
+SESSION_LINE = re.compile(r"^([A-Za-z0-9_-]+) (\d+)$")
+
+
+def tmux_path() -> str | None:
+    path = TMUX_PATHS.get(platform_mod.system())
+    return path if path and os.path.exists(path) else None
+
+
+def tmux_sessions(account: str) -> list[tuple[str, int]]:
+    """`(session name, created-at unix timestamp)` for every live tmux
+    session of `account`'s own, read by running tmux AS that account.
+    Nothing (never a refusal) when tmux is not present, or has no server for
+    that account."""
+    tmux = tmux_path()
+    if tmux is None:
+        return []
+    try:
+        done = subprocess.run(
+            [SUDO, "-H", "-u", account, tmux, "list-sessions", "-F", "#{session_name} #{session_created}"],
+            capture_output=True, text=True, timeout=SESSION_READ_TIMEOUT, check=False, cwd="/")
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if done.returncode != 0:
+        return []
+    sessions = []
+    for line in done.stdout.splitlines():
+        m = SESSION_LINE.fullmatch(line.strip())
+        if m:
+            sessions.append((m.group(1), int(m.group(2))))
+    return sessions
+
+
+def agentctl_path(account: str) -> str | None:
+    try:
+        home = GETPWNAM(account).pw_dir
+    except KeyError:
+        return None
+    path = os.path.join(home, ".local", "bin", "agentctl")
+    return path if os.path.exists(path) else None
+
+
+def crew_for_session(account: str, session: str) -> str | None:
+    """The crew slug `agentctl crew resolve` names for `session`, run as
+    `account`, or None when it cannot be read or does not print a valid
+    slug. `session` already matched `SESSION_LINE` above, so it cannot
+    itself be used to inject an argument."""
+    agentctl = agentctl_path(account)
+    if agentctl is None:
+        return None
+    try:
+        done = subprocess.run(
+            [SUDO, "-H", "-u", account, agentctl, "crew", "resolve", "--tmux-session", session],
+            capture_output=True, text=True, timeout=SESSION_READ_TIMEOUT, check=False, cwd="/")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    crew = done.stdout.strip()
+    return crew if cs.valid_crew(crew) else None
+
+
+def changed_at(iso: str) -> float | None:
+    try:
+        return datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ") \
+            .replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def later_change(crew_changed: float | None, crew_raw: str, crew_which: str,
+                 entity_changed: float | None, entity_raw: str, entity_which: str,
+                 ) -> tuple[float | None, str, str]:
+    """The later of a crew's own change time and its entity's, each optional
+    (`None` when there is no recorded change at all): `unassign-crew` leaves
+    the crew's own change time at the unassignment, so a session that moved
+    back to the entity's subscription is stale against either one changing
+    again, whichever is later."""
+    if crew_changed is None:
+        return entity_changed, entity_raw, entity_which
+    if entity_changed is None or crew_changed >= entity_changed:
+        return crew_changed, crew_raw, crew_which
+    return entity_changed, entity_raw, entity_which
+
+
+def stale_sessions(entities: list[str], roles: tuple[str, ...], assignments: dict,
+                   state: dict, steward: dict | None = None) -> list[str]:
+    """One line per live session that started before the assignment it is
+    using last changed. A crew `agentctl` can still name as moved is
+    compared with its own change time alone; any other session (no crew
+    named, or a crew `unassign-crew` moved back to its entity) is compared
+    with the later of its own recorded change time, if it has one, and its
+    account's entity's. The operator restarts each one named here.
+
+    `steward` is `steward_record()`'s own result: the steward account's
+    tmux sessions are compared with `steward["share_from"]`'s own change
+    time alone, since the steward's copy follows that entity's subscription
+    and the steward has no crews of its own. `None` (an install naming no
+    steward) adds nothing."""
+    pairs = account_pairs(entities)
+    lines = []
+    for entity in entities:
+        entity_raw = state["changed"]["entities"].get(entity, "")
+        entity_changed = changed_at(entity_raw)
+        for role in roles:
+            account = pairs[entity][0 if role == "agents" else 1]
+            for session, created in tmux_sessions(account):
+                crew = crew_for_session(account, session)
+                crew_raw = state["changed"]["crews"].get(crew, "") if crew else ""
+                crew_changed = changed_at(crew_raw) if crew_raw else None
+                if crew and crew in assignments["crews"]:
+                    changed, which, raw = crew_changed, f"crew {crew}", crew_raw
+                else:
+                    changed, raw, which = later_change(
+                        crew_changed, crew_raw, f"crew {crew}" if crew else "",
+                        entity_changed, entity_raw, f"entity {entity}")
+                if changed is not None and created < changed:
+                    lines.append(f"{account}:{session} ({which}, changed {raw})")
+        if steward is not None and entity == steward["share_from"]:
+            for session, created in tmux_sessions(steward["account"]):
+                if entity_changed is not None and created < entity_changed:
+                    lines.append(f"{steward['account']}:{session} "
+                                 f"(entity {entity}, changed {entity_raw})")
+    return lines
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    require_root()
+    shape, entities = shape_and_entities()
+    roles = roles_for(shape)
+    assignments = cs.read_assignments(PREFIX)
+    state = cs.read_state(PREFIX)
+
+    print(f"{PROG}: entities")
+    for entity in entities:
+        sub = assignments["entities"].get(entity, entity)
+        changed = state["changed"]["entities"].get(entity)
+        suffix = f", changed {changed}" if changed else ""
+        print(f"  {entity}: {sub} ({cs.sub_state(PREFIX, sub)}){suffix}")
+
+    steward = steward_record()
+    if steward is not None:
+        sub = assignments["entities"].get(steward["share_from"], steward["share_from"])
+        print(f"{PROG}: steward")
+        print(f"  {steward['account']}: {sub} ({cs.sub_state(PREFIX, sub)}), "
+              f"follows {steward['share_from']}")
+
+    moved = sorted(assignments["crews"])
+    print(f"{PROG}: crews")
+    if not moved:
+        print("  (none moved)")
+    for crew in moved:
+        sub = assignments["crews"][crew]
+        entity = state["crews"].get(crew, "?")
+        changed = state["changed"]["crews"].get(crew)
+        suffix = f", changed {changed}" if changed else ""
+        print(f"  {crew} ({entity}): {sub} ({cs.sub_state(PREFIX, sub)}){suffix}")
+
+    stale = stale_sessions(entities, roles, assignments, state, steward)
+    if stale:
+        print(f"{PROG}: live session(s) started before their assignment last changed; restart them:")
+        for line in stale:
+            print(f"  {line}")
+    else:
+        print(f"{PROG}: no live session needs a restart")
+
+
+# --- argument parsing --------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Move an entity, or one crew, to another Claude subscription.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    add = sub.add_parser("add", help="place a subscription's token, read from a prompt or stdin")
+    add.add_argument("sub", metavar="SUB")
+    add.set_defaults(func=cmd_add)
+
+    assign = sub.add_parser("assign", help="move an entity to a subscription")
+    assign.add_argument("entity", metavar="ENTITY")
+    assign.add_argument("sub", metavar="SUB")
+    assign.set_defaults(func=cmd_assign)
+
+    assign_crew = sub.add_parser("assign-crew", help="move one crew to a subscription")
+    assign_crew.add_argument("crew", metavar="CREW")
+    assign_crew.add_argument("sub", metavar="SUB")
+    assign_crew.add_argument("--entity", default=None)
+    assign_crew.set_defaults(func=cmd_assign_crew)
+
+    unassign_crew = sub.add_parser("unassign-crew", help="move a crew back to its entity's own subscription")
+    unassign_crew.add_argument("crew", metavar="CREW")
+    unassign_crew.set_defaults(func=cmd_unassign_crew)
+
+    status = sub.add_parser("status", help="each entity's and crew's subscription, and any live "
+                                            "session that needs a restart")
+    status.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        args.func(args)
+    except Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

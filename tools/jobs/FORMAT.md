@@ -64,13 +64,19 @@ delay-seconds = 10
 | `[log]` | `stdout` and `stderr` paths; both optional. On a three-account install a system-scope job that runs as an account ignores them and logs to `/opt/builder/var/log/<label>.out` and `<label>.err` |
 | `[environment]` | string to string |
 | `[schedule]` | `at-load`, `every-seconds`, and `[[schedule.calendar]]` entries |
-| `[restart]` | `policy` of `always`, `on-failure` or `never`, and `delay-seconds` |
+| `[restart]` | `policy` of `always`, `on-failure` or `never`, `delay-seconds`, and `prevent-exit-status` |
 | `directories` | optional list of directories the installer creates, at mode 700, before the job first starts |
 | `prepare` | optional list of commands, each argv as a list or a table `{ run = [...], creates = "path" }`, that the installer runs in order on every real install |
 | `stop-timeout-seconds` | optional; how long the supervisor waits after asking the job to stop before it kills it |
 | `programs` | optional list of command names the installer finds on its own PATH; see "Placeholders" |
 | `[macos]` | optional, for a job whose `platforms` is exactly `["macos"]`: `abandon-process-group` |
 | `account` | optional, for a system-scope job: the account it runs as instead of root; see "account" |
+| `own-root` | optional, needs `account`; replaces `{root}` for this job alone; see "own-root" |
+| `[account-environment]` | optional, needs `account`; string to string, added to `[environment]` only while the account is in force; see "account-environment" |
+| `account-prepare` | optional, needs `account` and `working-directory`; steps added to `prepare` only while the account is in force; see "account-prepare" |
+| `account-only` | optional, needs `account`; left out entirely, rather than converted, under `--single-account`; see "account-only" |
+| `single-account-command` | optional, needs `account`; replaces `command` once `--single-account` converts this job; see "single-account-command" |
+| `single-account-working-directory` | optional, needs `account`; replaces `working-directory` once `--single-account` converts this job; see "single-account-command" |
 
 ### directories and prepare
 
@@ -106,6 +112,31 @@ that. A job that names an account has its directories handed to the account and 
 account, so a database or credential a step creates belongs to the account and not to root. `prepare`
 needs a `working-directory`. A step with no working directory would run wherever the installer was
 invoked from.
+
+### restart.prevent-exit-status
+
+```toml
+[restart]
+policy = "always"
+prevent-exit-status = [78]
+```
+
+`prevent-exit-status` names exit codes that must not trigger a restart, for the case `policy` alone
+cannot express: an exit that is not a crash but a configuration refusal only an operator can fix, which
+`policy = "always"` would otherwise restart forever. Each entry is a whole number from 1 to 255, with no
+duplicates; the parser refuses anything else. It renders on systemd as `RestartPreventExitStatus=`, the
+codes space-separated, and only when the list is non-empty, so a declaration that never sets it renders
+exactly as it did before this field existed. It has no meaning when `policy` is `never`, and is refused
+there, the same restriction `delay-seconds` carries.
+
+The Library sets it to `[78]` (`EX_CONFIG`), the code `serve.sh` exits on a store it refuses to serve
+because the permissions on it are wrong — a 2026-11-29 Debian install hit this with the Library's store
+made group-readable, and the unit restarted every 30 seconds forever until stopped by hand.
+
+launchd has no per-exit-code equivalent: `policy` renders as `KeepAlive` and `delay-seconds` as
+`ThrottleInterval`, and that is the whole of what it reads. A job exiting with a code in
+`prevent-exit-status` is restarted on macOS the same as any other exit, throttled by `delay-seconds`
+if the declaration sets one. Nothing here invents a launchd mechanism to close that gap.
 
 ### stop-timeout-seconds
 
@@ -155,9 +186,165 @@ A system-scope job without one renders as before and runs as root. A system-scop
 `directories` and `prepare` steps as that account, under root's install. `jobs-lint import` reads `UserName`
 from a property list as `account` on a system-scope job.
 
+#### account = "operator"
+
+`"operator"` is the one reserved `account` value: it means the operator's own OS account, which differs
+from machine to machine and is never looked up under that name. `bin/install-jobs` resolves it from the
+account `/opt/builder/install.json` records under `operator_offsite_backup`, written by
+`bin/stand-up-backend --operator-offsite-backup <account>`. An install with no such record renders no job
+declaring it at all, on every shape, so `jobs/operator-offsite-backup.toml` is off until the operator asks
+for it. The resolved job renders like any other system-scope job naming an account: a property list in
+`/Library/LaunchDaemons` with that account as `UserName`, a systemd unit with that `User=`, and its logs
+under the root-owned log directory. It is `account-only`, since the single-account shape's own jobs already
+run as the operator.
+
 A run as root leaves out a user-scope job that names no account. The three-account shape runs `install-jobs`
 as root with `--home` set to the agents account's home, so such a job would be written there. `install-jobs`
 names each job it leaves out and installs nothing for it. `--single-account` installs it for the operator.
+
+On a multi-entity install, a system-scope declaration naming the bare `account = "agents"` renders once per
+entity, against that entity's own agents account, read from the install's own record the same way
+`account_entities.py` reads every other install's. Each rendering gets its own label (the declared one with
+the entity's name appended), so it installs and logs separately rather than one shared instance serving
+every entity. A single entity renders exactly as before, since `agents` is already that entity's own name.
+
+#### account-macos
+
+```toml
+scope = "system"
+platforms = ["macos", "linux"]
+account = "library"
+account-macos = "_library"
+```
+
+`account-macos` overrides `account` for the launchd side alone, for an account whose real name differs on
+macOS — company decision 0025 point 5 gives the Library's own service account `_library` on macOS, the
+platform's own convention for a daemon account's name, and `library` on Linux, where no such convention
+applies. It is refused without `account` (there is nothing to override) and without `"macos"` in `platforms`
+(it would never take effect). systemd never reads it: a job's `User=`/`Group=` on Linux are always `account`.
+
+`account = "bosun"` with `account-macos = "_bosun"` names the Bosun's own shared-service account the same
+way: platform decision 0113 runs the Bosun's shared services as the one Keel account `_bosun` on macOS and
+`bosun` on Linux, with the run register itself installed per entity instead (see "account" above, on a
+multi-entity install's own agents account).
+
+`{home}`, `{deploy}`, `{state}` and `{bin}` resolve against whichever name is in force on the platform the
+install is running on — `account-macos` on macOS, `account` on Linux — so a declaration using both never
+needs to say which: `install-jobs` already knows the platform it is installing for.
+
+### own-root
+
+```toml
+scope = "system"
+account = "library"
+own-root = "{state}/library"
+```
+
+`{root}` otherwise carries over from the install unchanged, the same as `{python}`; it names the Builder
+root the operator's account resolved, which an account with no path into that account's home cannot read.
+`own-root` gives a job naming an `account` its own answer instead, resolved against that account's own
+`{home}`, `{deploy}`, `{state}`, `{bin}` and `{python}`, never against `{root}` itself, which is what it
+replaces; a declaration naming `{root}` inside `own-root` is refused. The result must be an absolute
+path, since every other field that names `{root}` is written assuming it is one.
+
+It needs `account`, since it has nothing to replace without one, and it is refused without it.
+`--single-account` drops the account (see "account"), and drops `own-root` with it; a job with no
+account in force has nothing for `own-root` to replace, so `{root}` resolves as it does today.
+
+### account-environment
+
+```toml
+scope = "system"
+account = "library"
+
+[account-environment]
+LIBRARY_KB_INDEX = "{state}/reference/index.db"
+```
+
+`account-environment` adds entries to `[environment]`, resolved against every placeholder the same
+way, only while the job's `account` is in force. It needs `account`, since it has nothing to apply
+without one, and it is refused without it, as is a key it names that `[environment]` also names.
+`--single-account` drops the account (see "account"), and drops `account-environment` with it, so a
+job with no account in force gets none of these variables — the same answer it got before
+`account-environment` existed.
+
+### account-prepare
+
+```toml
+scope = "system"
+account = "library"
+working-directory = "{deploy}/library"
+
+account-prepare = [
+    { run = ["{deploy}/library/.venv/bin/python", "mint.py", "--out", "{home}/.tool/token"], creates = "{home}/.tool/token" },
+]
+```
+
+`account-prepare` adds steps to `prepare`, run the same way and in the same working directory, only
+while the job's `account` is in force. It needs `account`, since it has nothing to apply without one,
+and it is refused without it; like `prepare`, it needs `working-directory` too. `--single-account`
+drops the account (see "account") and drops `account-prepare` with it, so a job with no account in
+force runs none of these steps — not even once, as the plain user-scope job the operator would
+otherwise run them as. This is the one difference from `prepare`, which still runs for a user-scope
+job: `account-prepare` exists for a step that must run only as the account's own, such as minting a
+credential that account alone may hold, where a single-account run would mint it for the operator
+instead, and that is wrong rather than merely redundant.
+
+### account-only
+
+```toml
+scope = "system"
+account = "library"
+
+account-only = true
+```
+
+`account-only` says a job is left out entirely under `--single-account`, rather than converted the
+way `as_invoker` converts every other job that names an account. It needs `account`, since it has
+nothing to drop without one, and it is refused without it.
+
+This is for a job whose task exists only because its account is separate from the one installing
+it. The Library's own backup job is the case this exists for: it backs up the Library's database,
+cold store and blobs into a destination under the Library account's own home, so that `agents`
+never gets a readable copy of them. Under `--single-account` the Library already runs as the
+operator, so `jobs/builder-backup.toml` already backs up everything in one pass; converting the
+Library's own backup job too would run a second, redundant backup of the same files as the same
+account. `own-root`, `account-environment` and `account-prepare` all add to what a job does while
+its account is in force; `account-only` instead decides whether the job exists under
+`--single-account` at all.
+
+### single-account-command and single-account-working-directory
+
+```toml
+scope = "system"
+account = "bosun"
+command = ["{deploy}/agent-platform-shared/venv/bin/python3", "{deploy}/agent-platform-shared/bin/knowledge-watcher"]
+working-directory = "{deploy}/agent-platform-shared"
+
+single-account-command = ["{deploy}/agent-platform/.venv/bin/python3", "{deploy}/agent-platform/bin/knowledge-watcher"]
+single-account-working-directory = "{deploy}/agent-platform"
+```
+
+`single-account-command` replaces `command`, and `single-account-working-directory` replaces
+`working-directory`, only once `--single-account` converts this job the way `as_invoker` converts every
+other job that names an account (see "account"). They are for a job whose plain `command` or
+`working-directory` names a path that exists only while its account is separate from the one installing
+it, such as the deploy area `bin/stand-up-backend` places for the Bosun's shared services
+(`agent-platform-shared`) but never places on the single-account shape, which places a plain
+`agent-platform` checkout instead. Converting the job without this field would point its argv or working
+directory at a path the single-account shape never creates, and a job whose command cannot exec looks
+from the outside exactly like a job that ran and did nothing.
+
+Each needs `account`, since it has nothing to replace without one, and each is refused without it, the
+same restriction `own-root` carries. A job that declares neither keeps its plain `command` and
+`working-directory` unchanged under `--single-account`, exactly as it did before this field existed.
+`jobs-lint check` and the installer resolve a declared one against the full placeholder set, the same
+way they resolve `command` and `working-directory` themselves.
+
+This is unlike `account-only`, which drops a job entirely under `--single-account` because its task
+exists only while its account is separate from the one installing it: `single-account-command` and
+`single-account-working-directory` are for a job that still has a task once converted, just not at the
+path its plain declaration names.
 
 ### Calendar times
 
@@ -218,6 +405,9 @@ lists `tmux`. A name must be a bare command in the placeholder's own shape, so a
 one, and it may not reuse a built-in placeholder's name. `programs` is for user-scope jobs only,
 because a system-scope job runs as root and a program found on PATH could be one another account
 placed.
+
+**A job naming an `account` may give `{root}` its own answer with `own-root`,** rather than the
+install's own root; see "own-root".
 
 ## What each renderer does about the two supervisors disagreeing
 

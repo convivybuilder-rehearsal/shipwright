@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""place-backup-token — mint Orient's own backup token, and place the one copy
+`builder-backup apply-requests` reads it from.
+
+    sudo bin/place-backup-token --shape two|three      mint/place as needed, as root
+    bin/place-backup-token --shape single              mint/place as needed, as the operator
+    bin/place-backup-token --shape ... --dry-run        say what would happen, change nothing
+    bin/place-backup-token --shape ... --check          report only; 1 if anything is still missing
+    bin/place-backup-token --shape ... --status         the same report, changing nothing
+
+**THE ONE EXCEPTION `bin/stand-up-backend` NAMES BESIDE `bootstrap-library`.**
+Every other credential `stand-up-backend` hands to an account was minted by
+that account's own job declaration (`jobs/library.toml`'s own `prepare`) and
+only ever copied from there. Nothing mints `builder-backup`'s own reach into
+Orient that way — Orient's job declaration has nothing to do with off-site
+backup — so this is the one place that credential is actually made, read
+`builder-backup apply-requests`'s own contract (`shipwright/specs/
+builder-backup-status-and-requests`, "Credentials") for the entry's exact
+shape.
+
+**MINTS ONLY WHILE THE COPY IS ABSENT.** An existing entry of kind `"backup"`
+in Orient's own `api-tokens.json` has its own secret and name left exactly
+as they are — never replaced and never re-minted, the same rule
+`bin/deliver-library-credentials` applies to every credential it has already
+delivered once. Its `backup_sets` is the one field this keeps equal to the
+install's own current sets on every call, since `payload/bin/builder-update`
+runs this again on every update, so an entity added since the first mint is
+never left permanently missing from it (see `ensure_store_entry`).
+
+**WHO WRITES WHAT.** On a root-administered install (`--shape two` or
+`--shape three`), this runs as root, drops into Orient's own account to read
+and write its `api-tokens.json` (same account, same reasoning
+`deliver-library-credentials` already applies to every account's own home),
+and writes the plain copy itself, directly, into the root-owned
+`{prefix}/etc/`, mode 0600 in a mode-0700 directory. On the single-account
+shape there is no root and no second account: this already runs as the one
+account that is Orient, so both writes happen directly, with no privilege
+drop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import secrets
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "payload" / "lib"))
+from builder_backup import settings as backup_settings  # noqa: E402
+from builder_backup import requests as backup_requests  # noqa: E402
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# The same sibling every other installer tool loads, so none of them can
+# disagree about where the entities list comes from.
+ae = _load_sibling("account_entities", "account_entities.py")
+
+PROG = "place-backup-token"
+
+# Duplicated from `bin/provision-accounts`' own `ORIENT_ACCOUNT_NAMES`, the
+# same way `bin/deliver-library-credentials` already duplicates it.
+ORIENT_ACCOUNT_NAMES = {"macos": "_orient", "linux": "orient"}
+
+BACKUP_TOKEN_KIND = "backup"
+SECRET_BYTES = 32
+
+# `payload/bin/builder-backup`'s own `DEFAULT_OFFSITE_STATE`, duplicated for the reason every
+# other name shared across the `bin`/`payload` boundary already is: `payload/lib/builder_backup`
+# ships to adopters without `bin/`, and this is a `bin/` tool, not that module's own default.
+DEFAULT_OFFSITE_STATE = Path.home() / ".local" / "state" / "builder-offsite"
+
+
+class Refused(Exception):
+    """A refusal, in words. `main` prints it and returns 2."""
+
+
+def platform_name() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def orient_account_name() -> str:
+    return ORIENT_ACCOUNT_NAMES[platform_name()]
+
+
+def all_set_ids(entities: list[str]) -> list[str]:
+    """`payload/lib/builder_backup/settings.py`'s own `all_set_ids`, duplicated here rather
+    than imported: this needs it before dropping into Orient's own account, and a privileged
+    installer tool naming its own source of truth once is simpler than threading that module's
+    import through a dropped child."""
+    ids = ["library", "archives", "orient", "gateway-spend"]
+    for entity in entities:
+        ids += [f"knowledge:{entity}", f"agent-runs:{entity}"]
+    return ids
+
+
+def project_db_set_ids(shape: str, prefix: Path, offsite_state: Path) -> list[str]:
+    """Every `project-db:<project>:<database>` set `builder-backup project-db accept` has
+    already recorded, read directly from settings. These are never derived from `entities`
+    (`payload/lib/builder_backup/settings.py`'s own `project_db_owning_account`), so
+    `all_set_ids` above cannot name them — and without this, `ensure_store_entry`'s own
+    "keep backup_sets equal to the install's current sets" rule would drop an accepted
+    project-db id again the next time this runs, since it only ever recomputes from
+    `all_set_ids(entities)`. Reading settings needs no privilege drop: it is root-owned but
+    world-readable on a root-administered install, and the operator's own on a single account
+    — this process already is one or the other."""
+    settings_dir = (offsite_state if shape == "single"
+                    else backup_settings.privileged_settings_dir(prefix))
+    try:
+        data = backup_settings.load_settings(settings_dir / backup_settings.SETTINGS_FILENAME)
+    except backup_settings.SettingsError:
+        return []
+    return [set_id for set_id in data.get("sets", {})
+           if backup_settings.parse_project_db_set_id(set_id) is not None]
+
+
+def entry_name(shape: str, current_account: str) -> str:
+    return "builder-backup:root" if shape in ("two", "three") else f"builder-backup:{current_account}"
+
+
+def find_backup_entry(store: dict) -> tuple[str | None, dict | None]:
+    for secret, entry in store.items():
+        if isinstance(entry, dict) and entry.get("kind") == BACKUP_TOKEN_KIND:
+            return secret, entry
+    return None, None
+
+
+def orient_tokens_path(home: Path) -> Path:
+    """Orient's own token store, at the exact place `jobs/orient.toml`'s own
+    `ORIENT_CONFIG_ROOT` (`"{state}/orient"`) resolves to for whichever account runs it."""
+    return home / ".local" / "state" / "orient" / "api-tokens.json"
+
+
+def ensure_store_entry(tokens_path: Path, *, name: str, backup_sets: list[str]) -> tuple[str, bool]:
+    """`(secret, minted)`: the existing entry's own secret, unchanged, when one of kind
+    `"backup"` is already there; otherwise a freshly minted one, written in. Called only as
+    the account that owns `tokens_path`.
+
+    **AN EXISTING ENTRY'S OWN `backup_sets` IS KEPT EQUAL TO THE INSTALL'S CURRENT SETS**,
+    even though its secret and name are never touched: `payload/bin/builder-update` calls this
+    same function again on every update (`run_root_tool`, step 7, alongside re-rendering the
+    jobs), and an entity added since the entry was first minted would otherwise leave its two
+    sets forever missing from `backup_sets`, Orient's own record of what this credential
+    reaches — never read by `apply-requests`' second wall, which decides what an agent may
+    touch from `settings.json` and the request alone."""
+    try:
+        raw = json.loads(tokens_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw = {}
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{tokens_path} cannot be read ({exc}). Nothing was done.") from exc
+    if not isinstance(raw, dict):
+        raise Refused(f"{tokens_path} does not hold a JSON object. Nothing was done.")
+    secret, entry = find_backup_entry(raw)
+    if secret is not None:
+        if entry.get("backup_sets") != list(backup_sets):
+            raw[secret] = {**entry, "backup_sets": list(backup_sets)}
+            backup_settings.write_private(
+                tokens_path, (json.dumps(raw, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+        return secret, False
+    secret = secrets.token_hex(SECRET_BYTES)
+    raw[secret] = {"name": name, "kind": BACKUP_TOKEN_KIND, "backup_apply": True,
+                   "backup_sets": list(backup_sets)}
+    ensure_parent(tokens_path.parent)
+    backup_settings.write_private(
+        tokens_path, (json.dumps(raw, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+    return secret, True
+
+
+def ensure_parent(directory: Path) -> None:
+    """Create `directory` at mode 0700 when it is missing, and leave an existing one's mode
+    alone. Both directories this tool writes into are shared: `<prefix>/etc` is widened to 0711
+    by claude-subs so each account can pass through to its own subscription token, and Orient's
+    own directory is Orient's to set. Narrowing either on every install and update broke the
+    first (review)."""
+    if not directory.exists():
+        backup_settings.ensure_dir(directory, 0o700)
+
+
+def place_copy(copy_path: Path, secret: str) -> bool:
+    """Write `secret` to `copy_path`, mode 0600, unless it is already there with these exact
+    bytes. Returns whether anything was written."""
+    try:
+        if copy_path.read_text(encoding="utf-8").strip() == secret:
+            return False
+    except OSError:
+        pass
+    ensure_parent(copy_path.parent)
+    backup_settings.write_private(copy_path, (secret + "\n").encode("utf-8"), 0o600)
+    return True
+
+
+def copy_path_for(shape: str, prefix: Path, offsite_state: Path) -> Path:
+    if shape == "single":
+        return offsite_state / backup_requests.ORIENT_TOKEN_FILENAME
+    return prefix / "etc" / backup_requests.ORIENT_TOKEN_FILENAME
+
+
+def report(shape: str, entities: list[str], prefix: Path, offsite_state: Path) -> tuple[bool, bool, str]:
+    """`(entry_present, copy_present, detail)`, read-only — never mints, never writes."""
+    copy_path = copy_path_for(shape, prefix, offsite_state)
+    copy_present = False
+    try:
+        copy_present = copy_path.is_file() and bool(copy_path.read_text(encoding="utf-8").strip())
+    except OSError:
+        pass
+    if shape == "single":
+        tokens_path = orient_tokens_path(Path.home())
+        entry_present = _entry_present(tokens_path)
+    else:
+        name = orient_account_name()
+        try:
+            uid, gid, home = backup_settings.account_ids(name)
+        except backup_settings.SettingsError as exc:
+            return False, copy_present, str(exc)
+        entry_present = backup_settings.run_as_account(
+            uid, gid, lambda: _entry_present(orient_tokens_path(Path(home))))
+    return entry_present, copy_present, f"the entry {'exists' if entry_present else 'is missing'}; " \
+                                        f"the copy at {copy_path} {'exists' if copy_present else 'is missing'}"
+
+
+def _entry_present(tokens_path: Path) -> bool:
+    try:
+        raw = json.loads(tokens_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    secret, _entry = find_backup_entry(raw) if isinstance(raw, dict) else (None, None)
+    return secret is not None
+
+
+def place(shape: str, entities: list[str], prefix: Path, offsite_state: Path) -> tuple[bool, bool]:
+    """Mint if absent and place the copy if missing; returns `(minted, copied)`."""
+    backup_sets = all_set_ids(entities) + project_db_set_ids(shape, prefix, offsite_state)
+    copy_path = copy_path_for(shape, prefix, offsite_state)
+    if shape == "single":
+        current_account = pwd.getpwuid(os.getuid()).pw_name
+        name = entry_name(shape, current_account)
+        tokens_path = orient_tokens_path(Path.home())
+        secret, minted = ensure_store_entry(tokens_path, name=name, backup_sets=backup_sets)
+        copied = place_copy(copy_path, secret)
+        return minted, copied
+
+    if os.geteuid() != 0:
+        raise Refused("this needs root, to drop into Orient's own account and to write into "
+                      "the root-owned prefix. Nothing was done.")
+    account_name = orient_account_name()
+    try:
+        uid, gid, home = backup_settings.account_ids(account_name)
+    except backup_settings.SettingsError as exc:
+        raise Refused(str(exc)) from exc
+    name = entry_name(shape, "root")
+    tokens_path = orient_tokens_path(Path(home))
+    secret, minted = backup_settings.run_as_account(
+        uid, gid, lambda: ensure_store_entry(tokens_path, name=name, backup_sets=backup_sets))
+    copied = place_copy(copy_path, secret)
+    return minted, copied
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--shape", required=True, choices=("single", "two", "three"))
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON,
+                        help=f"the install's record, read for its entities (default "
+                             f"{ae.DEFAULT_INSTALL_JSON})")
+    parser.add_argument("--prefix", type=Path, default=backup_settings.PRIVILEGED_PREFIX,
+                        help="the root install's own prefix, for the plain copy on a "
+                             "root-administered install")
+    parser.add_argument("--offsite-state", type=Path, default=DEFAULT_OFFSITE_STATE,
+                        help="the operator's own off-site state directory, for the plain copy "
+                             "on a single account")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode.add_argument("--check", action="store_true", help="report only; 1 if anything is still missing")
+    mode.add_argument("--status", action="store_true", help="the same report, changing nothing")
+    args = parser.parse_args(argv)
+
+    try:
+        entities = ae.read_entities(args.install_json)
+    except ae.EntitiesInvalid as exc:
+        print(f"{PROG}: refusing — {exc}. Nothing was done.", file=sys.stderr)
+        return 2
+
+    if args.check or args.status:
+        entry_present, copy_present, detail = report(args.shape, entities, args.prefix, args.offsite_state)
+        print(f"{PROG}: {detail}")
+        return 0 if entry_present and copy_present else 1
+
+    if args.dry_run:
+        entry_present, copy_present, detail = report(args.shape, entities, args.prefix, args.offsite_state)
+        if entry_present and copy_present:
+            print(f"{PROG}: nothing to do — {detail}")
+        else:
+            print(f"{PROG}: would mint and place what is missing — {detail}")
+        return 0
+
+    try:
+        minted, copied = place(args.shape, entities, args.prefix, args.offsite_state)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    if not minted and not copied:
+        print(f"{PROG}: nothing to do — the token and its copy are both already in place")
+    else:
+        print(f"{PROG}: {'minted the token and ' if minted else ''}"
+              f"{'placed its copy' if copied else 'the copy was already in place'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

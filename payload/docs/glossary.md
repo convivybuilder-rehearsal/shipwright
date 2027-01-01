@@ -24,13 +24,13 @@ before you decide, and how many agents run at once. Out of the box it names noth
 merge. `agentctl kb merge`, the command the Library merges through, reads the policy and refuses
 anything it does not permit. A merge you start from Deck or Orient takes a separate path, through a
 merge check in the Library, and that check approves every merge it is asked about for now, as
-[What works and what does not yet](install-status.md) says. [Customizing Builder](customizing.md#the-agent-policy)
+[What does not work yet](install-status.md) says. [Customizing Builder](customizing.md#the-agent-policy)
 shows how to change it.
 
-**`agents`** — The account the three-account install runs Builder as. The steward, every crew's
-session, the agents they put to work, the Library and Builder's background jobs all run there, and
-`~/builder` is in it. It holds none of your credentials and has no administrator rights. You reach
-it over SSH and read what it writes through its group.
+**`agents`** — The account the two- and three-account installs run Builder as. The steward, every
+crew's session, the agents they put to work, and Builder's background jobs other than the
+Library's own all run there, and `~/builder` is in it. It holds none of your credentials and has no
+administrator rights. You reach it over SSH and read what it writes through its group.
 
 **approver** — The GitHub App that posts review checks on the three-account install. Its key is read
 only by the machine's administrator account and the program that runs a review, so no agent can post
@@ -107,8 +107,8 @@ and merged, and it keeps a copy of your work off your own disk.
 
 **GitHub App** — An identity on GitHub that belongs to a program instead of a person, with narrow
 permissions of its own. Builder acts on GitHub through three GitHub Apps you create on your own
-account, one for the Library, one for the Bosun, and the approver. The single-account install has no
-approver, and its agents act through an App of their own instead.
+account, one for the Library, one for the Bosun, and the approver. The single-account and
+two-account installs have no approver, and their agents act through an App of their own instead.
 [What you need](what-you-need.md#the-three-apps) explains them.
 
 **Homebrew** — A free program for the Mac that installs other programs from one typed command.
@@ -147,6 +147,12 @@ Reference Room for canonical knowledge, the Chart House for the state of every p
 Archives for records of what happened. Every change goes through it, except a change pushed to your
 knowledge repository with git, by you, by a crew's session or by the install's update of the starter
 set, which [Customizing Builder](customizing.md) describes.
+
+**`_library`** — The account the two- and three-account installs run the Library as, with no login
+of its own, the platform's own naming convention for an account like this one. It owns the Library's
+database, its credentials and its state, and nothing reaches any of that but the Library's own
+network listener — not even `agents` or `reviewers`. A no-login account does not count toward a
+shape's name.
 
 **library card** — The credential a call slip is traded for, bound to one agent for its working life.
 The Individuator holds it and makes every Library request for the agent, and the Library can
@@ -212,9 +218,10 @@ kind of signal is also found by search is decided for that kind.
 
 **single-account install** — The install shape that runs Builder on the server as one account,
 your own, for a server where you have no administrator password, or for starting without GitHub.
-The shape counts only the server's accounts; Deck runs on your laptop as your account there. It
-creates no account and has no approver. Its agents reach GitHub as an App you create, and the
-agents' instructions hold that no agent merges. [Connecting GitHub](connecting-github.md) sets it up.
+The shape counts only the server's accounts; Deck runs as your account too, on that same Mac or on
+a separate laptop. It creates no account and has no approver. Its agents reach GitHub as an App
+you create, and the agents' instructions hold that no agent merges. [Connecting
+GitHub](connecting-github.md) sets it up.
 
 **skill** — A set of instructions a session loads for a particular job. Builder installs seven of
 its own: `new-crew`, which creates a crew, `new-subcrew`, which is retired and sends a request
@@ -233,7 +240,7 @@ epic is done. It describes that end state and leaves history and plans out.
 machine, over an encrypted connection.
 
 **starter set** — The documents Builder installs into your knowledge repository to begin with,
-which are four agents, their instructions, a default profile and the agent policy.
+which are five agents, their instructions, a default profile and the agent policy.
 
 **steward** — The first session you meet after installing Builder. It owns no project. It asks what
 you want to build, creates crews, and carries decisions between them. It lives in its own directory,
@@ -248,15 +255,18 @@ application is called Terminal. In a path typed there, `~` stands for your accou
 
 **three-account install** — The install shape that runs Builder as `agents` and its reviews as
 `reviewers`, with the administrator password, so a merge waits on review checks no agent can post.
-This release installs only the single-account shape; the three-account install comes in a later
-release.
+[Installing](installing.md) gives its one command.
 
 **tmux** — A background program that keeps terminal sessions running after you close the window, so
 you can leave a session working and come back to it.
 
 **two-account install** — The install shape that runs Builder as `agents`, with reviews also running
 as `agents` rather than a separate account, so the account that writes a change is the same one that
-reviews it. It is designed and not built.
+reviews it, and its findings are called advice rather than a review check. The merge rule it relies
+on refuses every update to `main` except a pull request an organisation owner merges. The install
+prints that rule at its end for an owner to import, and `github-gate --check --shape two` checks it.
+The operator merges each pull request from a device that does not run Builder.
+[Accounts on the server](accounts-on-the-server.md) says more.
 
 **vault** — One of the Library's three parts, which are the Reference Room, the Chart House and the
 Archives. Each holds a different kind of thing under its own rules.
@@ -270,3 +280,7 @@ Each belongs either to an epic or to the corrections queue.
 
 **work queue** — The list of every piece of work across your projects, each one a work item. The
 Library serves it and keeps it in its database.
+
+**Writing Desk** — The page in Orient, at `/writing-desk`, where you write and publish your crew's
+blog. Each save or publish writes a revision to the Archives. [Writing a blog](writing-a-blog.md)
+explains it.

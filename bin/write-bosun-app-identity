@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Write the operator's own `~/.config/convivy/bosun-app.json`: the agents'
+GitHub App's bot identity, read by a coming agent-platform change instead of
+a hardcoded one.
+
+    bin/write-bosun-app-identity   write or refresh it; a no-op with no App
+
+Reads `create-github-app`'s own `app-slug` file, in the `github-app`
+directory beside `bosun-app.json` (never the read-only App's `app-slug`,
+under `github-app-read-only`): the write App is the one install-individuator
+registers as the `bosun` entry dispatched runs and `kb propose` present, so
+only its identity belongs here. With no `app-slug` file — an install made
+with `--no-github-app`, or an App created before `create-github-app` started
+recording one — this does nothing and exits 0: there is no identity to
+write yet, and `bin/builder-install`'s own closing text says so.
+
+Looks the identity up on GitHub's public API with no credential
+(`bosun_identity.fetch_bot_identity`), and refuses, naming what failed, when
+the slug is malformed or the account it describes is not exactly the Bot
+expected. Run again any time the App is recreated under a new slug, or to
+retry after a network problem; an unchanged identity leaves the file
+untouched.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+import urllib.request
+
+PROG = "write-bosun-app-identity"
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+bi = _load_sibling("bosun_identity", "bosun_identity.py")
+
+
+def main(argv: list[str], opener=urllib.request.urlopen) -> int:
+    if argv:
+        print(f"{PROG}: takes no arguments", file=sys.stderr)
+        return 2
+    cfg_root = bi.config_root()
+    slug_path = cfg_root / "github-app" / "app-slug"
+    try:
+        slug = slug_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        slug = ""
+    if not slug:
+        print(f"{PROG}: no {slug_path}; nothing to write yet.")
+        return 0
+    try:
+        identity = bi.fetch_bot_identity(slug, opener=opener)
+        wrote = bi.write_identity_file(cfg_root, bi.identity_bytes(identity))
+    except bi.Refused as exc:
+        print(f"{PROG}: refusing — {exc}. Nothing was written.", file=sys.stderr)
+        return 2
+    dest = cfg_root / bi.FILE_NAME
+    if wrote:
+        print(f"{PROG}: wrote {dest}")
+    else:
+        print(f"{PROG}: {dest} already matches {identity['bot_login']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

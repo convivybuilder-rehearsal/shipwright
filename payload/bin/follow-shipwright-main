@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""follow-shipwright-main — keep an opted-in install's deployed payload on shipwright's `main`.
+
+    follow-shipwright-main              one check; what the job runs every ten minutes
+    follow-shipwright-main --checkout DIR --deploy DIR --state DIR
+    follow-shipwright-main --accept <sha>  a person accepts one commit by its full sha
+
+**OFF UNLESS A PERSON OPTS IN.** Nothing installs this job unless the install's
+settings file holds `"follow_shipwright_main": true` — `/opt/builder/install.json`
+on a two- or three-account install, `~/.config/convivy/install.json` on a
+single-account one; an adopter's install moves by release through
+`builder-update`, never by main. The opt-in is the only switch.
+
+**WHAT A CHECK DOES.** It fetches `origin/main` of the shipwright checkout
+through the same read path the knowledge autopull job uses: a plain `git fetch`
+as the account that owns the checkout, with anonymous HTTPS first for a GitHub
+origin and `agentctl git` as the fallback for a private one. When the checkout
+is on `main`, has a clean working tree, and its commit is an ancestor of the
+fetched tip, every commit on the first-parent path from the checkout's commit
+to the tip must be a merge GitHub made and signed with its web-flow key, the
+same check `bin/orient-deploy` and `bin/library-deploy` apply through
+`bin/deploy_core.py`. Only then does it fast-forward `main` to that tip and
+re-install the deployed payload from it with the root and steward directory
+recorded in the deploy area's `.installed` stamp. It then runs
+`install-payload --status` and records the installed commit in its own state
+directory. When the installed commit already matches `origin/main` it changes
+nothing and installs nothing.
+
+**THE KEYRING COMES FROM THE INSTALL, NEVER THE FETCHED TIP.** On an install
+with a root prefix (`<install prefix>/install.json` exists), the key is read
+only from `payload/etc/github-web-flow.asc` in the root-extracted shipwright
+tree `<install prefix>/src/<shipwright_repo>@<commit>` named by
+`<install prefix>/src/installed`, and only when that file is a regular file
+owned by root, not group- or world-writable and readable by this account, and
+every directory above it up to `/` is a real root-owned directory with no group
+or other write bit. A copy in the deployed payload or an account's home is
+never accepted there, because the accounts job can write it. On a
+single-account install, which has no root prefix, the copy in the deployed
+payload (`etc/github-web-flow.asc`, placed by the last successful install) is
+used: the operator runs the job and owns everything it installs, so no second
+account is being constrained. A missing or invalid keyring, more or fewer than
+one public key, or no gpg at the platform's fixed path is a refusal.
+
+**ACCEPTING ONE COMMIT.** `--accept <sha>` records a full 40-character commit,
+and later checks skip the signed-merge check for a recorded commit, as the
+sibling deploy steps' `spare` set does. Any value that is not a 40-hex sha is
+refused. On a single-account install, which has no root prefix, the record is
+`<state>/accepted`, written by `--accept` as the operator's account: the
+operator runs the job and owns everything it installs, so no second account is
+being constrained. On an install with a root prefix (`<install
+prefix>/install.json` exists), the record is read only from `<install
+prefix>/var/follow-shipwright-main/accepted`, which must meet the keyring's
+rule: a regular file owned by root, not group- or world-writable and readable
+by the job's account, with every directory above it up to `/` a real
+root-owned directory with no group or other write bit. An accept file in the
+state directory is ignored there and named in the log, because the job's
+account can write it. A root-prefix accept file that fails the rule is
+refused like a bad keyring. On a root-prefix install `--accept` refuses unless
+run as uid 0, and its message names the root-extracted tree's own copy of this
+script to run with sudo; as root it creates `<install
+prefix>/var/follow-shipwright-main` mode 0755 when absent and writes the file
+atomically at mode 0644, refusing to follow a symlink at either path.
+
+**EVERY REFUSAL CHANGES NOTHING DEPLOYED.** A checkout on another branch, a
+dirty working tree, a diverged main or a commit on the path that is not a
+signed GitHub merge refuses before fast-forwarding, and a failed fetch refuses
+before anything else runs. A failed install is reported the same way and leaves
+the recorded installed commit as it was, so the next check retries at the same
+commit.
+
+**ONE ALERT CARD, ON THE BOARD THE BACKUP WATCHER USES.** A refusal or a failed
+step opens one Slate alert card naming the step and the commit, through the
+same `_import_slate` and `slate_session_key` route the backup watcher uses in
+`payload/lib/builder_backup/watch.py`. Repeated runs refresh that one card
+rather than adding another; the next successful check resolves it (and any
+other follow-shipwright-main card open on the board).
+
+**A HEARTBEAT EVERY RUN.** Whatever the outcome, each completed check writes
+the time it finished to `heartbeat` in the state directory. `builder-backup
+watch` reads that file from its own independent schedule and opens a card when
+it goes missing or grows older than an hour, so a stopped job still raises an
+alert.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+PROG = "follow-shipwright-main"
+SOURCE = "follow-shipwright-main"
+
+_LIB = Path(__file__).resolve().parent.parent / "lib"
+if str(_LIB) not in sys.path:
+    sys.path.insert(0, str(_LIB))
+from builder_backup import watch as watch_mod  # noqa: E402
+import signed_merge as sm  # noqa: E402
+
+STATE_FILE = "state.json"
+ACCEPTED_FILE = "accepted"
+ACCEPTED_DIR = Path("var") / "follow-shipwright-main"
+# Overridable so a test, which cannot write under the real /opt/builder, can
+# point the root-keyring lookup at its own fixture.
+PRIVILEGED_PREFIX = Path(os.environ.get("BUILDER_FOLLOW_PRIVILEGED_PREFIX") or "/opt/builder")
+# Overridable by a test, which never runs as root and still has to exercise
+# the root-prefix `--accept` path.
+GETEUID = os.geteuid
+MAIN_REFSPEC = "+refs/heads/main:refs/remotes/origin/main"
+GITHUB_HTTPS_ORIGIN = re.compile(
+    r"^https://(?:www\.)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$"
+)
+DEFAULT_RELATIVE_CHECKOUT = Path("src") / "shipwright"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_stamp(when: datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tail(text: str | None, limit: int = 500) -> str:
+    text = (text or "").strip()
+    return text[-limit:] if len(text) > limit else text
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Write `data` to `path` atomically, mode 0600, creating its directory at
+    mode 0700 when absent."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def write_heartbeat(state_dir: Path, when: datetime) -> None:
+    _write_json(state_dir / watch_mod.FOLLOW_HEARTBEAT_FILENAME,
+                {"checked_at": utc_stamp(when)})
+
+
+def _write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` atomically, mode 0600, creating its directory at
+    mode 0700 when absent."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def read_state(state_dir: Path) -> dict:
+    try:
+        data = json.loads((state_dir / STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_accepted(text: str) -> frozenset[str]:
+    return frozenset(line.strip() for line in text.splitlines()
+                     if sm.SHA.fullmatch(line.strip()))
+
+
+def root_accepted_path(prefix: Path) -> Path:
+    """The root-prefix accept record: `<prefix>/var/follow-shipwright-main/accepted`."""
+    return Path(os.path.abspath(str(prefix))) / ACCEPTED_DIR / ACCEPTED_FILE
+
+
+def read_accepted(state_dir: Path) -> frozenset[str]:
+    """The full 40-hex commits a person accepted with `--accept` from
+    `<state_dir>/accepted` on a single-account install, which has no root
+    prefix. A missing or unreadable file holds none.
+
+    That is acceptable only on the single-account shape: the operator runs the
+    job and owns everything it installs, including this state directory and the
+    deployed payload, so no second account is being constrained, as
+    `select_keyring` says of the single-account keyring copy."""
+    try:
+        text = (state_dir / ACCEPTED_FILE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return frozenset()
+    return _parse_accepted(text)
+
+
+def read_root_accepted(prefix: Path, *, root_uid: int | None = None,
+                       lstat=None) -> frozenset[str]:
+    """The accepted commits from `<prefix>/var/follow-shipwright-main/accepted`
+    on an install with a root prefix. A missing file holds none; an existing
+    file is used only when it and every directory above it up to `/` meet the
+    keyring's root-owned rule, and otherwise raises `signed_merge.Refusal`."""
+    if lstat is None:
+        lstat = sm.LSTAT
+    path = root_accepted_path(prefix)
+    try:
+        lstat(path)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise sm.Refusal(
+            "accepted", None,
+            f"the accept record at {path} could not be inspected: {exc}. "
+            f"Nothing was deployed.")
+    problem = sm.root_owned_file_problem(path, root_uid=root_uid, lstat=lstat)
+    if problem:
+        raise sm.Refusal(
+            "accepted", None,
+            f"there is no usable root-owned accept record at {path}: {problem}. "
+            f"Nothing was deployed.")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise sm.Refusal(
+            "accepted", None,
+            f"the root-owned accept record at {path} could not be read: {exc}. "
+            f"Nothing was deployed.")
+    return _parse_accepted(text)
+
+
+def record_accepted(state_dir: Path, sha: str) -> None:
+    """Record `sha` in the state directory on a single-account install, keeping
+    every earlier acceptance."""
+    accepted = read_accepted(state_dir)
+    if sha in accepted:
+        return
+    lines = sorted(accepted | {sha})
+    _write_text(state_dir / ACCEPTED_FILE, "".join(f"{line}\n" for line in lines))
+
+
+def _ensure_root_accepted_dir(prefix: Path, lstat) -> Path:
+    """`<prefix>/var/follow-shipwright-main`, creating it mode 0755 when
+    absent, refusing a symlink or non-directory at it or at `<prefix>/var`,
+    and refusing any component that is not a trusted root-owned directory."""
+    directory = root_accepted_path(prefix).parent
+    for path in (directory.parent, directory):
+        try:
+            st = lstat(path)
+        except FileNotFoundError:
+            try:
+                os.mkdir(path, 0o755)
+                os.chmod(path, 0o755)
+            except OSError as exc:
+                raise sm.Refusal(
+                    "accepted", None,
+                    f"could not create the root-owned accept directory {path}: {exc}. "
+                    f"Nothing was accepted.")
+            continue
+        except OSError as exc:
+            raise sm.Refusal(
+                "accepted", None,
+                f"the accept directory {path} could not be inspected: {exc}. "
+                f"Nothing was accepted.")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise sm.Refusal(
+                "accepted", None,
+                f"{path} is not a plain directory (a symbolic link or a file is there). "
+                f"Nothing was accepted.")
+    for path in (directory.parent, directory):
+        problem = sm.root_owned_dir_problem(path, lstat=lstat)
+        if problem:
+            raise sm.Refusal(
+                "accepted", None,
+                f"the accept directory {path} is not a trusted root-owned directory: "
+                f"{problem}. Nothing was accepted.")
+    return directory
+
+
+def record_root_accepted(prefix: Path, sha: str) -> Path:
+    """Record `sha` in `<prefix>/var/follow-shipwright-main/accepted` as root,
+    keeping every earlier acceptance. Creates the directory mode 0755 when
+    absent, writes the file atomically at mode 0644, and refuses a symlink or
+    other untrusted path."""
+    lstat = sm.LSTAT
+    prefix = Path(os.path.abspath(str(prefix)))
+    directory = _ensure_root_accepted_dir(prefix, lstat)
+    path = root_accepted_path(prefix)
+    try:
+        lstat(path)
+    except FileNotFoundError:
+        accepted = frozenset()
+    except OSError as exc:
+        raise sm.Refusal(
+            "accepted", None,
+            f"the accept record at {path} could not be inspected: {exc}. "
+            f"Nothing was accepted.")
+    else:
+        problem = sm.root_owned_file_problem(path, lstat=lstat)
+        if problem:
+            raise sm.Refusal(
+                "accepted", None,
+                f"there is no usable root-owned accept record at {path}: {problem}. "
+                f"Nothing was accepted.")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise sm.Refusal(
+                "accepted", None,
+                f"the root-owned accept record at {path} could not be read: {exc}. "
+                f"Nothing was accepted.")
+        accepted = _parse_accepted(text)
+    if sha in accepted:
+        return path
+    lines = sorted(accepted | {sha})
+    fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=str(directory))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("".join(f"{line}\n" for line in lines))
+            os.fchmod(handle.fileno(), 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def write_installed_commit(state_dir: Path, commit: str, when: datetime,
+                           checkout: Path) -> None:
+    state = read_state(state_dir)
+    state.update({
+        "installed_commit": commit,
+        "installed_at": utc_stamp(when),
+        "checkout": str(checkout),
+    })
+    _write_json(state_dir / STATE_FILE, state)
+
+
+def _base_env(home: Path) -> dict:
+    return {**os.environ, "HOME": str(home)}
+
+
+def _run(argv: list[str], cwd: Path | None, home: Path, run=subprocess.run,
+         extra_env: dict | None = None):
+    env = _base_env(home)
+    if extra_env:
+        env.update(extra_env)
+    try:
+        return run(argv, cwd=str(cwd) if cwd is not None else None,
+                   capture_output=True, text=True, check=False, env=env)
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+def _git(checkout: Path, args: list[str], home: Path, run=subprocess.run,
+         extra_env: dict | None = None):
+    return _run(["git", "-C", str(checkout), *args], None, home, run, extra_env)
+
+
+def _verification_runners(checkout: Path, home: Path, run=subprocess.run):
+    """The two injected runners the signed-merge check makes its calls through."""
+    def git_run(args: list[str], extra_env: dict | None = None):
+        return _git(checkout, args, home, run, extra_env)
+
+    def gpg_run(argv: list[str], extra_env: dict | None = None):
+        return _run(argv, None, home, run, extra_env)
+
+    return git_run, gpg_run
+
+
+def github_https_slug(checkout: Path, home: Path, run=subprocess.run) -> str | None:
+    result = _git(checkout, ["remote", "get-url", "origin"], home, run)
+    if result.returncode != 0:
+        return None
+    match = GITHUB_HTTPS_ORIGIN.match(result.stdout.strip())
+    return f"{match.group(1)}/{match.group(2)}" if match else None
+
+
+def find_agentctl(home: Path, run=subprocess.run, which=shutil.which) -> str | None:
+    candidate = home / ".local" / "bin" / "agentctl"
+    if candidate.is_file():
+        return str(candidate)
+    return which("agentctl")
+
+
+def fetch_main(checkout: Path, home: Path, run=subprocess.run):
+    """Fetch `origin/main` into `refs/remotes/origin/main`.
+
+    A GitHub HTTPS origin is fetched anonymously first, because the shipwright
+    repository is public and an install may hold no token for it; only when
+    that fails is it retried through `agentctl git`, which mints a read-only
+    token for a private origin. Any other origin is a plain `git fetch` as the
+    account that owns the checkout. This is the same read path the knowledge
+    autopull job takes: a `git fetch` by the owning account, never a root
+    credential.
+    """
+    slug = github_https_slug(checkout, home, run)
+    if not slug:
+        return _git(checkout, ["-c", "core.hooksPath=/dev/null", "fetch", "--quiet",
+                               "origin", MAIN_REFSPEC], home, run)
+    anonymous = _git(checkout, ["-c", "core.hooksPath=/dev/null",
+                                "-c", "credential.helper=", "fetch", "--quiet", "origin",
+                                MAIN_REFSPEC], home, run,
+                     extra_env={"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""})
+    if anonymous.returncode == 0:
+        return anonymous
+    agentctl = find_agentctl(home, run)
+    if not agentctl:
+        return anonymous
+    via_agentctl = _run([sys.executable, agentctl, "git", "-R", slug, "fetch", "--quiet",
+                         "origin", MAIN_REFSPEC], checkout, home, run)
+    if via_agentctl.returncode == 0:
+        return via_agentctl
+    return subprocess.CompletedProcess(
+        via_agentctl.args, via_agentctl.returncode, via_agentctl.stdout,
+        f"without a credential: {_tail(anonymous.stderr)}; through agentctl git: "
+        f"{_tail(via_agentctl.stderr)}")
+
+
+def head_commit(checkout: Path, home: Path, run=subprocess.run) -> str | None:
+    result = _git(checkout, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], home, run)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def branch_name(checkout: Path, home: Path, run=subprocess.run) -> str | None:
+    result = _git(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], home, run)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def origin_main_commit(checkout: Path, home: Path, run=subprocess.run) -> str | None:
+    result = _git(checkout, ["rev-parse", "--verify", "--quiet",
+                             "refs/remotes/origin/main^{commit}"], home, run)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def is_ancestor(checkout: Path, older: str, newer: str, home: Path,
+                run=subprocess.run) -> bool:
+    result = _git(checkout, ["merge-base", "--is-ancestor", older, newer], home, run)
+    return result.returncode == 0
+
+
+def working_tree_clean(checkout: Path, home: Path, run=subprocess.run) -> bool:
+    result = _git(checkout, ["status", "--porcelain", "--untracked-files=normal"], home, run)
+    return result.returncode == 0 and not result.stdout.strip()
+
+
+def read_install_record(deploy: Path) -> dict:
+    """The `root` and `steward_dir` recorded in the deploy area's `.installed`
+    stamp, or `{}` when the stamp is missing or names no readable value."""
+    try:
+        text = (deploy / ".installed").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    record = {}
+    for line in text.splitlines():
+        key, separator, value = line.partition(": ")
+        if separator:
+            record[key.strip()] = value.strip()
+    return record
+
+
+def install_payload_argv(checkout: Path, deploy: Path, root: str, steward_dir: str,
+                         commit: str) -> list[str]:
+    return [
+        "sh", str(checkout / "bin" / "install-payload"),
+        "--ref=main", f"--expect-commit={commit}",
+        f"--repo={checkout}", f"--deploy={deploy}",
+        f"--root={root}", f"--steward-dir={steward_dir}",
+    ]
+
+
+def status_argv(checkout: Path, deploy: Path) -> list[str]:
+    return ["sh", str(checkout / "bin" / "install-payload"),
+            "--status", f"--repo={checkout}", f"--deploy={deploy}"]
+
+
+def _alert_fields(step: str, commit: str | None, error: str, home: Path) -> dict:
+    return {
+        "host": Path(home).name,
+        "measurement": "follow_shipwright_main.check",
+        "subject": "follow-shipwright-main",
+        "step": step,
+        "commit": commit or "unknown",
+        "value": None,
+        "unit": None,
+        "limit": None,
+        "comparator": None,
+        "error": error,
+        "contributors": [],
+        "fix": (f"Inspect the {step} step of follow-shipwright-main and the checkout at "
+                f"{commit or 'unknown'}; the next successful check resolves this."),
+    }
+
+
+def _slate_board(home: Path, log=print):
+    key = watch_mod.slate_session_key(home)
+    if key is None:
+        log(f"{PROG}: HOST_HEALTH_SLATE is unset; opening no alert card")
+        return None, None
+    slate = watch_mod._import_slate(home)
+    if slate is None:
+        log(f"{PROG}: the slate module could not be found; opening no alert card")
+        return None, None
+    return slate, key
+
+
+def notify_failure(home: Path, step: str, commit: str | None, error: str,
+                   log=print) -> None:
+    condition = watch_mod.FOLLOW_CONDITION_PREFIX + step
+    try:
+        slate, key = _slate_board(home, log)
+        if slate is None:
+            return
+        for card in slate.open_alerts(key):
+            other = card.get("condition")
+            if (isinstance(other, str)
+                    and other.startswith(watch_mod.FOLLOW_CONDITION_PREFIX)
+                    and other != condition):
+                slate.resolve_alert(key, other, f"superseded by {condition}")
+        slate.open_alert(key, condition, _alert_fields(step, commit, error, home),
+                         source=SOURCE)
+    except Exception as exc:  # an unreachable board must not lose the heartbeat
+        log(f"{PROG}: could not open the alert card: {exc}")
+
+
+def notify_success(home: Path, log=print) -> None:
+    try:
+        slate, key = _slate_board(home, log)
+        if slate is None:
+            return
+        for card in slate.open_alerts(key):
+            condition = card.get("condition")
+            if isinstance(condition, str) and condition.startswith(
+                    watch_mod.FOLLOW_CONDITION_PREFIX):
+                slate.resolve_alert(key, condition,
+                                    "the checkout and deployed payload are current")
+    except Exception as exc:
+        log(f"{PROG}: could not resolve an alert card: {exc}")
+
+
+def run_once(*, checkout: Path, deploy: Path, state_dir: Path, home: Path,
+             now: datetime, prefix: Path | None = None, run=subprocess.run,
+             log=print) -> tuple[int, str]:
+    """One check. Returns `(exit_code, outcome)` and always writes the
+    heartbeat before returning."""
+    if prefix is None:
+        prefix = PRIVILEGED_PREFIX
+    failure: tuple[str, str | None, str] | None = None
+    installed = False
+    try:
+        root_prefix = sm.has_root_prefix(prefix, lstat=sm.LSTAT)
+        if root_prefix:
+            state_accepted = state_dir / ACCEPTED_FILE
+            try:
+                os.lstat(state_accepted)
+            except OSError:
+                state_accepted = None
+            if state_accepted is not None:
+                log(f"{PROG}: ignoring {state_accepted}: it is not trusted on this install; "
+                    f"the accept record is read only from {root_accepted_path(prefix)}")
+        if not (checkout / ".git").exists():
+            failure = ("fetch", None, f"no git checkout at {checkout}")
+        else:
+            head = head_commit(checkout, home, run)
+            fetched = fetch_main(checkout, home, run)
+            if fetched.returncode != 0:
+                failure = ("fetch", head,
+                           f"git fetch origin main failed: {_tail(fetched.stderr or fetched.stdout)}")
+            else:
+                branch = branch_name(checkout, home, run)
+                head = head_commit(checkout, home, run)
+                if branch != "main":
+                    failure = ("branch", head,
+                               f"checkout is on {branch or 'a detached commit'}, not main")
+                elif not working_tree_clean(checkout, home, run):
+                    failure = ("dirty", head, "checkout has uncommitted changes")
+                else:
+                    remote = origin_main_commit(checkout, home, run)
+                    if remote is None:
+                        failure = ("fetch", head,
+                                   "origin/main could not be resolved after the fetch")
+                    elif head is None:
+                        failure = ("diverged", None, "could not resolve the checkout's HEAD")
+                    elif head != remote and not is_ancestor(checkout, head, remote, home, run):
+                        failure = ("diverged", head,
+                                   f"main at {head} has diverged from origin/main at {remote}")
+                    else:
+                        if head != remote:
+                            try:
+                                keyring_path = sm.select_keyring(prefix, deploy)
+                                spare = (read_root_accepted(prefix) if root_prefix
+                                         else read_accepted(state_dir))
+                                git_run, gpg_run = _verification_runners(checkout, home, run)
+                                sm.check_path(
+                                    git_run, gpg_run, head, remote,
+                                    keyring_path=keyring_path, prog=PROG,
+                                    spare=spare)
+                            except sm.Refusal as refusal:
+                                failure = (refusal.reason, refusal.commit, refusal.message)
+                        if head != remote and failure is None:
+                            merged = _git(checkout, ["-c", "core.hooksPath=/dev/null",
+                                                     "merge", "--ff-only", remote], home, run)
+                            if merged.returncode != 0:
+                                failure = ("diverged", head,
+                                           f"could not fast-forward to {remote}: "
+                                           f"{_tail(merged.stderr or merged.stdout)}")
+                        if failure is None:
+                            remote = origin_main_commit(checkout, home, run) or remote
+                            recorded = read_state(state_dir).get("installed_commit")
+                            if recorded != remote:
+                                record = read_install_record(deploy)
+                                root = record.get("root")
+                                steward_dir = record.get("steward_dir")
+                                if not (root and os.path.isabs(root)
+                                        and steward_dir and os.path.isabs(steward_dir)):
+                                    failure = ("install-record", remote,
+                                               f"{deploy / '.installed'} names no absolute "
+                                               f"root and steward_dir")
+                                else:
+                                    installed_run = _run(
+                                        install_payload_argv(checkout, deploy, root,
+                                                             steward_dir, remote),
+                                        None, home, run)
+                                    if installed_run.returncode != 0:
+                                        failure = ("install", remote,
+                                                   f"install-payload failed: "
+                                                   f"{_tail(installed_run.stderr or installed_run.stdout)}")
+                                    else:
+                                        status = _run(status_argv(checkout, deploy), None,
+                                                      home, run)
+                                        if status.returncode != 0:
+                                            failure = ("status", remote,
+                                                       f"install-payload --status failed: "
+                                                       f"{_tail(status.stderr or status.stdout)}")
+                                        else:
+                                            write_installed_commit(state_dir, remote, now,
+                                                                   checkout)
+                                            installed = True
+    except Exception as exc:  # keep the heartbeat and an alert over a traceback
+        if failure is None:
+            failure = ("install", None, f"unexpected error: {exc}")
+
+    if failure is not None:
+        step, commit, error = failure
+        log(f"{PROG}: {step}: {error}")
+        notify_failure(home, step, commit, error, log)
+        outcome = step
+        code = 1
+    else:
+        if installed:
+            log(f"{PROG}: installed {origin_main_commit(checkout, home, run) or 'current main'}")
+        else:
+            log(f"{PROG}: no change")
+        notify_success(home, log)
+        outcome = "installed" if installed else "no-change"
+        code = 0
+    try:
+        write_heartbeat(state_dir, now)
+    except OSError as exc:
+        log(f"{PROG}: could not write the heartbeat: {exc}")
+        if code == 0:
+            code = 1
+    return code, outcome
+
+
+def main(argv: list[str] | None = None, *, now_fn=utc_now, run=subprocess.run,
+         log=print) -> int:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Keep an opted-in install's deployed payload on shipwright's main.",
+        epilog=(
+            "Accepting one commit: --accept SHA records a full 40-character commit, and "
+            "later checks skip the signed-merge check for it. On a single-account install "
+            "(no <prefix>/install.json), --accept runs as your account and records the "
+            "commit in <state>/accepted. On a two- or three-account install "
+            "(<prefix>/install.json exists), the record is read only from "
+            "<prefix>/var/follow-shipwright-main/accepted, owned by root, and --accept "
+            "must run as root from the root-extracted tree's own copy: sudo python3 "
+            "<prefix>/src/<shipwright_repo>@<commit>/payload/bin/follow-shipwright-main "
+            "--accept SHA. Never run the account's deployed copy with sudo, because the "
+            "account can write it."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--checkout", type=Path,
+                        default=Path.home() / DEFAULT_RELATIVE_CHECKOUT,
+                        help="the shipwright checkout to follow (default: ~/src/shipwright)")
+    from_env = os.environ.get("BUILDER_DEPLOY_DIR")
+    parser.add_argument("--deploy", type=Path,
+                        default=Path(from_env) if from_env else
+                        Path.home() / ".local" / "deploy" / "builder-payload",
+                        help="the deployed payload area holding the .installed stamp")
+    parser.add_argument("--state", type=Path,
+                        default=Path.home() / ".local" / "state" / "follow-shipwright-main",
+                        help="where the installed commit and heartbeat are kept")
+    parser.add_argument("--home", type=Path, default=Path.home(),
+                        help="the account home holding session-agent.env and the slate checkout")
+    parser.add_argument("--prefix", type=Path, default=PRIVILEGED_PREFIX,
+                        help="the install prefix; when it holds install.json, the web-flow "
+                             "keyring is read from the root-extracted shipwright tree "
+                             "src/installed names, and --accept reads and writes under "
+                             "<prefix>/var/follow-shipwright-main (default: /opt/builder)")
+    parser.add_argument("--accept", metavar="SHA", action="append",
+                        help="record this full 40-character commit so later checks skip the "
+                             "signed-merge check for it; on a single-account install this "
+                             "writes <state>/accepted, and on a root-prefix install it must "
+                             "run as root from the root-extracted tree's own copy and writes "
+                             "<prefix>/var/follow-shipwright-main/accepted")
+    args = parser.parse_args(argv)
+    if args.accept:
+        bad = next((sha for sha in args.accept if not sm.SHA.fullmatch(sha)), None)
+        if bad is not None:
+            print(f"{PROG}: --accept takes a full 40-character commit, and {bad!r} is not one.",
+                  file=sys.stderr)
+            return 2
+        prefix = Path(os.path.abspath(str(args.prefix)))
+        if sm.has_root_prefix(prefix, lstat=sm.LSTAT):
+            if GETEUID() != 0:
+                tree = sm.shipwright_tree(prefix)
+                if tree is None:
+                    print(f"{PROG}: --accept on an install with a root prefix must run as "
+                          f"root, and {prefix / 'src' / 'installed'} names no shipwright "
+                          f"tree to run it from. Re-run install-privileged.", file=sys.stderr)
+                    return 1
+                script = tree / "payload" / "bin" / "follow-shipwright-main"
+                shas = " ".join(args.accept)
+                print(f"{PROG}: --accept on an install with a root prefix must run as root. "
+                      f"Run the root-extracted tree's own copy with sudo, never the account's "
+                      f"deployed copy, which that account can write: "
+                      f"sudo python3 {script} --accept {shas}", file=sys.stderr)
+                return 1
+            try:
+                for sha in args.accept:
+                    path = record_root_accepted(prefix, sha)
+                    print(f"{PROG}: accepted {sha}; recorded in {path}")
+            except sm.Refusal as refusal:
+                print(f"{PROG}: {refusal.message}", file=sys.stderr)
+                return 1
+            return 0
+        for sha in args.accept:
+            record_accepted(args.state, sha)
+            print(f"{PROG}: accepted {sha}; recorded in {args.state / ACCEPTED_FILE}")
+        return 0
+    code, _outcome = run_once(checkout=args.checkout, deploy=args.deploy,
+                              state_dir=args.state, home=args.home, prefix=args.prefix,
+                              now=now_fn(), run=run, log=log)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

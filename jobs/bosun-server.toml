@@ -1,0 +1,61 @@
+name = "bosun-server"
+description = "Serves the Bosun's registration listener, which every entity's Individuator authenticates to, and the session table a dispatch checks before it runs an agent."
+label = "com.convivy.bosun-server"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/bosun-server",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# The Bosun's own shared-service account (platform decision 0113): one
+# no-login Keel account runs the services every entity shares, so that no
+# entity's agents can read another entity's sessions. `_bosun` on macOS, the
+# platform's own convention for a daemon account (see jobs/library.toml's
+# own account-macos comment); `bosun` on Linux.
+account = "bosun"
+account-macos = "_bosun"
+# The server refuses to start without its own certificate, which is issued at a
+# ceremony after the install. `install-jobs --start` starts it once that is in place.
+enabled-by-default = false
+working-directory = "{deploy}/agent-platform-shared"
+# THE SINGLE SHAPE HAS NO BOSUN SERVER. This job and the account that runs it
+# were both introduced together (platform decision 0113); a single-account
+# install has never run a registration listener or a session table separate
+# from the operator's own agents, and nothing on that shape needs this job
+# converted. `--single-account` leaves it out entirely rather than installing
+# it as the operator.
+account-only = true
+
+# THE LOOKUP TOKEN'S OWN DIRECTORY, created here before the service ever
+# starts, so BOSUN_LIBRARY_VERIFY_TOKEN_PATH below names a directory that
+# exists rather than one a later credential delivery has to create itself.
+directories = ["{home}/.config/bosun"]
+
+[log]
+stdout = "{state}/bosun-server.log"
+stderr = "{state}/bosun-server.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+# THE SESSION AND AUTHORIZATION-AUDIT TABLES, under this account's own state
+# rather than bosun_registration.py's own default (which resolves under
+# whichever account's passwd home is running it): pinned explicitly, the
+# same way jobs/library.toml pins LIBRARY_DB, so the path this job uses is
+# named once here rather than left to a default a reader would have to look
+# up in agent-platform's own code.
+BOSUN_SESSIONS_DB = "{state}/bosun/sessions.db"
+# THE LOOKUP CREDENTIAL bosun_registration.py verifies a registering
+# Individuator's machine against, delivered to this account's own
+# `.config/bosun` by a later install step. Pinned to the same path that
+# module's own default already resolves to once this job runs as the
+# account named above, so a reader sees the path without following that
+# module's own default resolution.
+BOSUN_LIBRARY_VERIFY_TOKEN_PATH = "{home}/.config/bosun/library-machine-verify.token"
+
+[schedule]
+at-load = true
+
+[restart]
+policy = "always"
+delay-seconds = 10

@@ -1,0 +1,67 @@
+name = "host-health-collect"
+description = "Measures free space per volume, memory pressure, network counters and this install's own stores every ten minutes, applies the limits policy, and posts one host_health signal."
+label = "com.convivy.host-health-collect"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/host-health-collect",
+]
+# macOS ONLY: Builder runs on macOS alone from 1.0, and every probe this
+# slice wires up (APFS store sizing, the macOS memory-pressure sysctl, Time
+# Machine) is a macOS mechanism.
+platforms = ["macos"]
+scope = "system"
+# `account = "agents"`, PINNED TO THE FIRST ENTITY ALONE ON A MULTI-ENTITY
+# INSTALL, NEVER FANNED OUT THE WAY A BARE `agents` JOB ORDINARILY IS
+# (FORMAT.md, "account"): there is one machine to measure, not one per
+# entity, so `bin/install-jobs`'s own `pin_host_health_to_first_entity`
+# rewrites this job's `account` to that entity's own agents account name
+# before `expand_for_entities` ever sees it — the same dodge
+# `jobs/backup-watch.toml` uses with `account = "root"`, applied here to a
+# literal account name instead of to root. A single entity changes
+# nothing: its own agents account already is the one `account = "agents"`
+# names.
+account = "agents"
+enabled-by-default = true
+working-directory = "{deploy}/agent-platform-shared"
+# THERE IS NO `agent-platform-shared` ON THE SINGLE-ACCOUNT SHAPE
+# (`bin/stand-up-backend` places it only on the two- and three-account
+# shapes); `--single-account` converts this job to run as the operator,
+# who gets a plain `agent-platform` checkout instead — the same pair
+# `jobs/knowledge-watcher.toml` already carries for the same reason.
+single-account-command = [
+  "{deploy}/agent-platform/.venv/bin/python3",
+  "{deploy}/agent-platform/bin/host-health-collect",
+]
+single-account-working-directory = "{deploy}/agent-platform"
+
+# THE STORE LIST, THE LIMITS POLICY (build plan section 2.1) AND
+# `HOST_HEALTH_SLATE` IN SESSION-AGENT.ENV (section 2's point 4) ARE WRITTEN
+# OR MERGED HERE, NEVER WITH `creates`: an update's own re-render of this
+# declaration has to reach `payload/bin/host-health-config` every time, so a
+# later release's own new default, or an operator's edit to merge around,
+# both reach a host that installed this slice before either existed. The
+# merge rule itself lives in agent-platform's own `host_health.
+# merge_store_list`/`merge_policy`, imported there from this account's own
+# deploy area, so it is decided in one place rather than copied here.
+prepare = [
+  ["{python}", "{deploy}/builder-payload/bin/host-health-config",
+   "--home", "{home}", "--root", "{root}", "--state", "{state}"],
+]
+
+[log]
+stdout = "{state}/host-health-collect.log"
+stderr = "{state}/host-health-collect.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+# NEVER `at-load`: the snapshot is posted to the Library, and at load it cannot
+# be. A fresh install starts its jobs two steps before
+# `deliver-library-credentials` hands this account its token, and an update
+# starts this job within seconds of the Library itself. The run exits 1, and that
+# status stands until the next run, so `bin/install-jobs` stops the install and
+# `builder-update` rolls the update back. The first run comes one interval after
+# the job is loaded instead.
+every-seconds = 600

@@ -1,0 +1,2269 @@
+#!/usr/bin/env python3
+"""migrate-bosun-files — move the Bosun's own files out of agents' home.
+
+    sudo bin/migrate-bosun-files               move what is still under agents' home
+    sudo bin/migrate-bosun-files --dry-run     say what would happen, change nothing
+    sudo bin/migrate-bosun-files --check       report only; 1 if anything is still pending
+    sudo bin/migrate-bosun-files --status      the same report, changing nothing
+    sudo bin/migrate-bosun-files --retire-bosun-jobs
+        stop and remove the units of com.convivy.bosun-server, com.convivy.kb-document-api
+        and each entity's gateway-spend service, for a rollback onto a release with no
+        `_bosun` shape at all; moves no file.
+        Combined with --dry-run/--check/--status, reports rather than acts.
+
+**THE PROBLEM THIS CLOSES.** Before platform decision 0113, the Bosun server
+and the document service had no shipped job declaration at all and, where
+either ran, ran as `agents` by hand: the session and authorization-audit
+table (`sessions.db`), the lookup credential the registration listener
+verifies a machine against (`library-machine-verify.token`), and the
+document service's own person-save credential (`kb-person-save-token`) could
+all sit under `agents`' own home. This release's `jobs/bosun-server.toml` and
+`jobs/kb-document-api.toml` run as `_bosun` instead, so `bin/stand-up-
+backend`'s own `supervise` step would otherwise start both services against
+an empty home, leaving any such file stranded and unreadable under `agents`.
+This step closes that gap, before `supervise` renders and starts either job
+for the first time.
+
+**WHAT IT MOVES, EXACTLY THREE FILES, EACH ONLY IF IT IS STILL UNDER
+`agents`' OWN HOME:**
+
+    {agents home}/.local/state/bosun/sessions.db
+        -> {_bosun home}/.local/state/bosun/sessions.db
+    {agents home}/.config/bosun/library-machine-verify.token
+        -> {_bosun home}/.config/bosun/library-machine-verify.token
+    {agents home}/.orient-control/kb-person-save-token
+        -> {_bosun home}/.orient-control/kb-person-save-token
+
+A fresh install, or one already migrated, finds none of the three under
+`agents`' own home and changes nothing. **A file already present at the
+destination is left alone and the source is not touched**, rather than
+overwritten: something else — a previous, successful run of this tool, or a
+fresh `_bosun` delivery — already put it there, and this never has two
+candidates for one destination to choose between.
+
+**EACH MOVE PRESERVES THE FILE'S OWN MODE** (`os.stat().st_mode`), set again
+explicitly after the move rather than assumed from `rename`, since a move
+across two accounts' homes can cross a filesystem boundary and `shutil.move`
+falls back to a copy there, which takes the umask rather than the source
+file's own permission bits. Ownership becomes `_bosun`'s own, the same way
+anything else delivered into that account's home is: nothing under `agents`'
+home is `_bosun`'s to own, and the services that read these files run as
+`_bosun` once they start.
+
+**NEITHER SIDE IS REACHED THROUGH A SYMLINK.** Every directory on the way to
+a source or a destination is opened with `O_NOFOLLOW`, and a symlink at any
+component, or at the source or destination file itself, refuses that one
+file's move rather than following it — the same posture `bin/deliver-
+library-credentials` already takes for the files it reads and writes.
+
+**A PARTIAL DIRECTORY TREE IS CREATED AS NEEDED, OWNED BY `_bosun`.** The
+destination's parent directories are created, mode 0700 for the credential
+files' own directories (`.config/bosun`, `.orient-control`) and 0750 for
+the session table's state directory, matching `jobs/bosun-server.toml`'s
+own `directories` entry and the mode every other account's `.orient-control`
+and state directory already carry.
+
+**IT ALSO CREATES THE DOCUMENT SERVICE'S SOCKET DIRECTORY, IF IT IS NOT
+THERE YET.** `/var/db/convivy-kb-documents`, owned by `_bosun` with
+Orient's own account's group and mode 2750, is the same directory
+`bin/migrate-orient-account`'s own `ensure_document_socket_dir()` already
+knows how to create and verify — loaded here as a sibling module, never
+reimplemented, with `_bosun` in place of `agents` as the owner. Before
+platform decision 0113 this lived in `bin/install-document-service`,
+called by `bin/stand-up-backend`'s own `document-service` step; that step
+is gone now that `jobs/kb-document-api.toml` runs the service itself, and
+creating its socket directory moved here, the one root-run step that
+already has to exist before `supervise` starts the Bosun's own jobs.
+Idempotent and refused rather than corrected, the same way the file moves
+above are, with one exception: a directory still owned by `agents` — every
+install from before platform decision 0113 — is re-chowned to `_bosun`
+rather than refused, since that is exactly the ownership this migration
+exists to move. An existing directory owned by anyone else is still left
+for the operator to resolve by hand. The `--from-account` path creates and
+verifies it too, without that `agents` exception: an operator-run install
+never had this directory owned by `agents`.
+
+**IT ALSO COPIES THE OPERATOR CONFIG, IF `_BOSUN` HAS NO COPY YET.**
+`operator.json` in its `~/.config/convivy`, mode 0600 and owned by `_bosun`,
+with that directory at 0700 — `agentctl` and the knowledge code the document
+service and the watcher both run raise without it. Copied from agents' own
+home, never moved: agents' own services keep reading their own copy, so
+only `_bosun`'s side is ever written, create-only the same way
+`bin/hand-library-inputs` already carries this identical file to the
+Library's account. On a multi-entity install, where there is no bare
+`agents` account for the three files above to move from, this is still
+copied, from the first entity's own `<entity>-agents` account instead. A
+`--from-account` move prefers that primary entity's fresh copy when one is
+there and falls back to the source account's home otherwise.
+
+**IT ALSO RETIRES THE PRE-0113 DOCUMENT SERVICE'S OWN LAUNCHDAEMON, WHEN
+IT IS STILL LIVE.** `bin/install-document-service` wrote
+`/Library/LaunchDaemons/com.convivy.kb-document-api.plist` under `agents`,
+and `jobs/kb-document-api.toml` declares the identical label for `_bosun`.
+`bin/install-jobs`'s own render, right after this step, classifies a live
+file it never wrote as a hand edit and skips it rather than replacing it —
+which would otherwise skip every job this installer declares, not only
+this one. Before that render runs, this step stops and removes that one
+LaunchDaemon, but only when it is confirmed to still be the file
+`install-document-service` wrote (its `Label` and `UserName` say so);
+anything else there, including the `_bosun` unit this release's own
+`install-jobs` already wrote on an earlier update, is left alone.
+
+**`--retire-bosun-jobs` IS A SEPARATE OPERATION, FOR THE OPPOSITE
+ROLLBACK.** A rollback onto a release with no `_bosun` shape at all moves
+no file and runs none of the above; that old release's own `install-jobs
+--stop` cannot reach `com.convivy.bosun-server`, `com.convivy.kb-
+document-api` or an entity's gateway-spend service either, since it only
+ever sees the labels its own tree declares, and none is declared there.
+`--retire-bosun-jobs`, run instead, stops and removes them explicitly, by
+label, needing no declaration from any tree.
+
+**IT ALSO HANDS THE DOCUMENT SERVICE'S SOCKET DIRECTORY BACK, WHEN IT IS
+STILL `_bosun`'S OWN.** The old release's own `install-document-service`,
+which the same rollback runs right after this one, calls `bin/migrate-
+orient-account`'s own `ensure_document_socket_dir()` with no
+`migrate_from_uid`, so it refuses outright on a directory it does not
+already own — and the forward "place" step already re-chowned
+`/var/db/convivy-kb-documents` to `_bosun` before any rollback runs. A
+directory still owned by `_bosun` is chowned back to `agents`, with
+Orient's own group and the fixed mode `ensure_document_socket_dir()`
+itself sets, before this tool returns, so the old release's own tool
+finds a directory it already owns rather than refusing. A directory owned
+by anyone else is left alone, reported rather than touched; nothing here
+creates a missing one, which stays the old release's own `install-
+document-service` to create, as it always has.
+
+**ONE REFUSAL RUNS BEFORE ANY OF THAT: THE LIBRARY'S INDEX-COPY GUARD.**
+`jobs/knowledge-watcher.toml` and `jobs/knowledge-autopull.toml` declare
+`_bosun` as their account, so the step that actually moves the knowledge
+watcher and the sync sender there — on a GitHub knowledge origin; a local
+one moves them to the one entity's own agents account instead, platform
+decision 0113 item 7's ruling 1 — is `supervise` (`bin/install-jobs`), the
+one right after this one in `bin/stand-up-backend`'s own order. The
+Library reads its own copy of the knowledge index and the bare knowledge
+repository from `LIBRARY_KB_INDEX` and `LIBRARY_KB_REPO`, and nothing
+refreshes either copy but the sync sender (`knowledge-autopull`) — so a
+machine whose installed Library still names a copy outside the Library's
+own account (an older release's install, from before the Library pointed
+those two variables at its own home) would have the watcher and the
+sender move off `agents` and then never again refresh whatever
+`LIBRARY_KB_INDEX`/`LIBRARY_KB_REPO` actually name, leaving the Library to
+serve a stale index with nothing reporting it. This holds whichever
+account the sender moves to, since it is the Library's own declared paths
+that are stale, not the sender's identity. `library_kb_guard` reads both
+variables — from the Library's installed launchd plist or systemd unit
+when one exists, or from this release's own `jobs/library.toml` on a
+fresh install, where no unit is installed yet and that declaration is
+what `supervise` is about to render unchanged — and refuses the whole run
+when either names a path inside an agents, reviewers or operator account's
+home. A path under the Library's own account, or under neither, passes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import grp
+import importlib.machinery
+import importlib.util
+import os
+import plistlib
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+def _python_too_old(version=None, executable: str | None = None) -> str | None:
+    """The message to die with under an interpreter that cannot read TOML.
+
+    `library_kb_guard` reads `jobs/library.toml`, and `tomllib` arrived in
+    Python 3.11 — the same reason `bin/install-jobs` carries this exact
+    check before its own equivalent import. Checked before `jobs.declaration`
+    is ever imported, so a stale `python3` fails with this sentence rather
+    than a bare `ModuleNotFoundError` naming a module nobody asked for.
+    """
+    version = version or sys.version_info
+    if version >= (3, 11):
+        return None
+    return (
+        f"migrate-bosun-files needs Python 3.11 or newer for tomllib, and this is "
+        f"{version[0]}.{version[1]} at {executable or sys.executable}. Run it under a "
+        f"newer interpreter — the index-copy guard reads jobs/library.toml, which is "
+        f"TOML and cannot be read without it."
+    )
+
+
+_too_old = _python_too_old()
+if _too_old:
+    sys.exit(_too_old)
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+sys.path.insert(0, str(REPO / "bin"))
+
+from jobs import declaration, placeholders, render_launchd, render_systemd  # noqa: E402
+import account_entities as ae  # noqa: E402
+import individuator_admission as ia  # noqa: E402
+import knowledge_origin as ko  # noqa: E402
+
+PROG = "migrate-bosun-files"
+
+AGENTS = "agents"
+BOSUN_ACCOUNT_NAMES = {"macos": "_bosun", "linux": "bosun"}
+# Duplicated from `bin/provision-accounts`' own `ORIENT_ACCOUNT_NAMES`, the
+# same way `bin/install-document-service` already duplicates it: Orient's
+# own group is what the document service's socket directory below is
+# chowned to.
+ORIENT_ACCOUNT_NAMES = {"macos": "_orient", "linux": "orient"}
+# Duplicated the same way, for `library_kb_guard`'s own fallback: the account
+# whose home a fresh install's `jobs/library.toml` resolves `{state}` against
+# when no unit is installed yet to read it from instead.
+LIBRARY_ACCOUNT_NAMES = {"macos": "_library", "linux": "library"}
+
+# Duplicated from `jobs/bosun-server.toml` and `jobs/kb-document-api.toml`'s
+# own `label`, for `--retire-bosun-jobs`: stopping and removing either by
+# label needs no declaration, only the string every release that has one
+# writes into it identically.
+BOSUN_SERVER_LABEL = "com.convivy.bosun-server"
+KB_DOCUMENT_API_LABEL = "com.convivy.kb-document-api"
+# Duplicated from `jobs/gateway-spend-api.toml`'s own `label` (CQ-173), the
+# same way, for the same reason: one instance per entity, each a system-scope
+# unit under the Bosun's own account, so a rollback onto a release with no
+# `_bosun` shape at all needs these stopped and removed too, by label, with
+# no declaration from either tree to read them from.
+GATEWAY_SPEND_API_LABEL = "com.convivy.gateway-spend-api"
+# Duplicated from `tools/jobs/render_systemd.py`'s own `unit_directory()`,
+# for the same reason `bin/migrate-orient-account`'s own `LAUNCHD_SYSTEM_DIR`
+# is duplicated rather than imported: a system-scope unit's directory is
+# fixed, never `{home}`-relative.
+SYSTEMD_SYSTEM_DIR = "/etc/systemd/system"
+# Named by absolute path: this tool runs as root, and PATH is never searched.
+LAUNCHCTL = "/bin/launchctl"
+SYSTEMCTL = "/bin/systemctl"
+SUDO = "/usr/bin/sudo"
+
+# `(source, destination)`, both relative to an account's own home. Keyed by
+# a label used only in this file's own report lines.
+FILES = {
+    "sessions.db": (
+        Path(".local", "state", "bosun", "sessions.db"),
+        Path(".local", "state", "bosun", "sessions.db"),
+    ),
+    "library-machine-verify.token": (
+        Path(".config", "bosun", "library-machine-verify.token"),
+        Path(".config", "bosun", "library-machine-verify.token"),
+    ),
+    "kb-person-save-token": (
+        Path(".orient-control", "kb-person-save-token"),
+        Path(".orient-control", "kb-person-save-token"),
+    ),
+}
+
+# The destination directory's own mode, by the first path component of the
+# relative path above: tighter for a credential's own directory, where
+# every other no-login account's equivalent (`.orient-control`,
+# `.config/bosun`) is 0700, than for the session table's state directory,
+# which matches the ordinary 0750 state mode `jobs/bosun-server.toml`'s own
+# `directories` entry creates ahead of the service's first start.
+DIR_MODE = {".config": 0o700, ".orient-control": 0o700, ".local": 0o750}
+
+
+class Refused(Exception):
+    """Something the operator has to decide about. Never a stack trace."""
+
+
+def platform_name() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def bosun_account_name(platform: str | None = None) -> str:
+    return BOSUN_ACCOUNT_NAMES[platform or platform_name()]
+
+
+def orient_account_name(platform: str | None = None) -> str:
+    return ORIENT_ACCOUNT_NAMES[platform or platform_name()]
+
+
+def library_account_name(platform: str | None = None) -> str:
+    return LIBRARY_ACCOUNT_NAMES[platform or platform_name()]
+
+
+_migrate_orient_account = None
+
+
+def moa():
+    """`bin/migrate-orient-account`, loaded on first use rather than at
+    import — the same helper, and the same reason, `bin/install-document-
+    service` already loads it under: only function and class definitions
+    run, no path check and no work."""
+    global _migrate_orient_account
+    if _migrate_orient_account is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "migrate_orient_account_for_migrate_bosun_files", str(REPO / "bin" / "migrate-orient-account"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        _migrate_orient_account = module
+    return _migrate_orient_account
+
+
+def ensure_document_socket_dir(bosun_uid: int, agents_uid: int | None = None) -> str | None:
+    """Create or verify `/var/db/convivy-kb-documents`, owned by `_bosun`
+    with Orient's own account's group, mode 2750 — `bin/migrate-orient-
+    account`'s own `ensure_document_socket_dir()`, called here instead of
+    reimplemented. Returns the group name delivered, or None when there is
+    no Orient account on this machine yet (the single-account shape, or a
+    not-yet-provisioned one), in which case nothing here is created.
+
+    `agents_uid`, when given, is passed through as `migrate_from_uid`: every
+    install from before platform decision 0113 already owns this directory
+    as `agents`, and that one prior owner is migrated onto `_bosun` rather
+    than refused."""
+    orient_name = orient_account_name()
+    orient_ids = account_ids(orient_name)
+    if orient_ids is None:
+        return None
+    try:
+        orient_group = grp.getgrgid(orient_ids[1]).gr_name
+    except KeyError:
+        orient_group = orient_name
+    moa().ensure_document_socket_dir(moa().KB_DOCUMENT_SOCKET_DIR, bosun_uid, orient_ids[1],
+                                     migrate_from_uid=agents_uid)
+    return orient_group
+
+
+def pre_bosun_document_service_plist() -> dict | None:
+    """The live `com.convivy.kb-document-api` LaunchDaemon's plist, parsed,
+    when it is still the one `bin/install-document-service` wrote for
+    `agents` before platform decision 0113 gave the document service its
+    own account — the install-jobs render right after this runs declares
+    the identical label for `_bosun`. Opened with `O_NOFOLLOW`, so a
+    symlink there is never followed and reads as None, the same as nothing
+    at that path. None too when the parsed `Label` or `UserName` says this
+    is not that file — including `_bosun`'s own unit, written by this
+    release's own `install-jobs` on an earlier update."""
+    if platform_name() != "macos":
+        return None
+    label = moa().KB_DOCUMENT_API_LABEL
+    live_plist = Path(moa().LAUNCHD_SYSTEM_DIR) / f"{label}.plist"
+    try:
+        fd = os.open(live_plist, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        plist = plistlib.loads(b"".join(chunks))
+    except (ValueError, OSError):
+        return None
+    if not isinstance(plist, dict) or plist.get("Label") != label or plist.get("UserName") != AGENTS:
+        return None
+    return plist
+
+
+def retire_pre_bosun_document_service(run=None) -> bool:
+    """Stop and remove the live LaunchDaemon `pre_bosun_document_service_plist`
+    confirms is still `install-document-service`'s own, so `install-jobs`'s
+    very next render — which declares the identical label for `_bosun` —
+    finds nothing there to classify as a hand edit and skip, and writes its
+    own unit in its place. `launchctl bootout` runs unconditionally once the
+    plist is confirmed; a service already stopped answers it an error this
+    ignores, the same way `install_document_service`'s own bootout before a
+    bootstrap does. `os.unlink` never follows a trailing symlink, so a
+    symlink planted at this path after the confirming read above removes
+    only the symlink itself, never a target it points to. Returns whether a
+    unit was retired; does nothing, and returns False, when there is none."""
+    if pre_bosun_document_service_plist() is None:
+        return False
+    run = run or subprocess.run
+    label = moa().KB_DOCUMENT_API_LABEL
+    live_plist = Path(moa().LAUNCHD_SYSTEM_DIR) / f"{label}.plist"
+    run([LAUNCHCTL, "bootout", f"system/{label}"], capture_output=True, check=False)
+    try:
+        os.unlink(live_plist)
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def gateway_spend_job_labels(entities: list[str]) -> list[str]:
+    """`GATEWAY_SPEND_API_LABEL`, once per entity (CQ-173), suffixed with
+    the entity's own name exactly the way `bin/install-jobs`' own
+    `expand_gateway_spend_for_entities` renders it: unchanged with one
+    entity, `.{entity}` appended with more than one."""
+    if len(entities) == 1:
+        return [GATEWAY_SPEND_API_LABEL]
+    return [f"{GATEWAY_SPEND_API_LABEL}.{entity}" for entity in entities]
+
+
+def bosun_job_labels_loaded(platform: str, labels: list[str], run=None) -> list[str]:
+    """Which of `labels` the supervisor has loaded right now, asked of it
+    directly rather than through any tree's own job declarations — a
+    rollback onto a release with no `_bosun` shape at all declares none of
+    them, and `install-jobs --running` only ever reports on a label the
+    tree it is pointed at declares."""
+    run = run or subprocess.run
+    loaded = []
+    for label in labels:
+        if platform == "macos":
+            result = run([LAUNCHCTL, "print", f"system/{label}"], capture_output=True, check=False)
+        else:
+            result = run([SYSTEMCTL, "is-active", f"{label}.service"], capture_output=True, check=False)
+        if result.returncode == 0:
+            loaded.append(label)
+    return loaded
+
+
+def kb_document_api_user(system_dir: str | None = None) -> str | None:
+    """The live `com.convivy.kb-document-api` LaunchDaemon's own
+    `UserName`, or None when there is no live plist at that path, it is a
+    symlink, or it does not hold a plist with that key — macOS only, the
+    only platform this label's pre-0113 equivalent ever ran on."""
+    directory = system_dir or moa().LAUNCHD_SYSTEM_DIR
+    path = Path(directory) / f"{KB_DOCUMENT_API_LABEL}.plist"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        plist = plistlib.loads(b"".join(chunks))
+    except (ValueError, OSError):
+        return None
+    return plist.get("UserName") if isinstance(plist, dict) else None
+
+
+def bosun_jobs_retired_problems(platform: str, entities: list[str], *,
+                                system_dir: str | None = None, run=None) -> list[str]:
+    """What is still wrong, after a rollback onto a release with no
+    `_bosun` shape, with the labels that release never declares.
+    `BOSUN_SERVER_LABEL` and each of `gateway_spend_job_labels(entities)`
+    (CQ-173) are a problem whenever loaded at all: no release before
+    `_bosun` ever ran either, so nothing legitimate is left to serve them.
+    `KB_DOCUMENT_API_LABEL` is a problem only when it is still `_bosun`'s
+    own: loaded as `agents`, from the old release's own
+    `install-document-service`, is the rollback's own correct outcome, not
+    a leftover."""
+    problems = []
+    labels = (BOSUN_SERVER_LABEL, KB_DOCUMENT_API_LABEL, *gateway_spend_job_labels(entities))
+    loaded = bosun_job_labels_loaded(platform, labels, run=run)
+    if BOSUN_SERVER_LABEL in loaded:
+        problems.append(f"{BOSUN_SERVER_LABEL} is still loaded; no release before _bosun ever ran it")
+    if KB_DOCUMENT_API_LABEL in loaded:
+        user = kb_document_api_user(system_dir) if platform == "macos" else None
+        if user is None or user == bosun_account_name(platform):
+            problems.append(f"{KB_DOCUMENT_API_LABEL} is still loaded as {user or 'unknown'}, not {AGENTS}")
+    for label in gateway_spend_job_labels(entities):
+        if label in loaded:
+            problems.append(f"{label} is still loaded; no release before _bosun ever ran it")
+    return problems
+
+
+def retire_bosun_jobs(platform: str, entities: list[str], *, system_dir: str | None = None,
+                      run=None) -> list[str]:
+    """Stop and remove `BOSUN_SERVER_LABEL`, `KB_DOCUMENT_API_LABEL`'s and
+    each of `gateway_spend_job_labels(entities)`'s (CQ-173) own
+    system-scope unit, for a rollback onto a release with no `_bosun`
+    shape at all: that release's own `install-jobs --stop` only sees its
+    own tree's declarations, which name none of these labels, so none is
+    otherwise reached. `launchctl bootout`/`systemctl disable --now`
+    tolerate a unit already stopped or already gone, the same way
+    `install_document_service`'s own bootout before a reinstall does.
+    `os.unlink` never follows a trailing symlink, so a symlink planted at
+    any of these paths is removed itself, never a target it points to.
+    Returns the path of each unit file actually removed."""
+    run = run or subprocess.run
+    removed = []
+    directory = system_dir or (moa().LAUNCHD_SYSTEM_DIR if platform == "macos" else SYSTEMD_SYSTEM_DIR)
+    for label in (BOSUN_SERVER_LABEL, KB_DOCUMENT_API_LABEL, *gateway_spend_job_labels(entities)):
+        if platform == "macos":
+            run([LAUNCHCTL, "bootout", f"system/{label}"], capture_output=True, check=False)
+            path = Path(directory) / f"{label}.plist"
+        else:
+            run([SYSTEMCTL, "disable", "--now", f"{label}.service"], capture_output=True, check=False)
+            path = Path(directory) / f"{label}.service"
+        try:
+            os.unlink(path)
+            removed.append(str(path))
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def document_socket_dir_owner() -> int | None:
+    """The real owner of `/var/db/convivy-kb-documents`, for
+    `--retire-bosun-jobs`'s own report and hand-back: `None` when there is
+    nothing there at all, or when it is a symlink or anything else
+    `O_NOFOLLOW` refuses to open as a directory — in every such case,
+    there is nothing here to report or hand back. Opened once, on this one
+    descriptor, never read by path again."""
+    try:
+        fd = os.open(moa().KB_DOCUMENT_SOCKET_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        return os.fstat(fd).st_uid
+    finally:
+        os.close(fd)
+
+
+def document_socket_dir_status(bosun_uid: int) -> str | None:
+    """None when `/var/db/convivy-kb-documents` is present with the owner,
+    group and mode `ensure_document_socket_dir()` would give it, or when
+    there is no Orient account on this machine to give it a group from.
+    Otherwise a sentence saying what is missing or wrong, for
+    `--from-account`'s own `--check`/`--status` report."""
+    orient_ids = account_ids(orient_account_name())
+    if orient_ids is None:
+        return None
+    path = moa().KB_DOCUMENT_SOCKET_DIR
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return f"{path} does not exist yet"
+    except OSError as exc:
+        return f"{path} could not be read ({exc.strerror})"
+    if stat.S_ISLNK(info.st_mode):
+        return f"{path} is a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"{path} is not a directory"
+    wanted = (bosun_uid, orient_ids[1], moa().KB_DOCUMENT_SOCKET_MODE)
+    actual = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    if actual != wanted:
+        return (f"{path} is owned by uid {info.st_uid} group {info.st_gid} "
+                f"mode {oct(stat.S_IMODE(info.st_mode))}, not uid {bosun_uid} "
+                f"group {orient_ids[1]} mode {oct(moa().KB_DOCUMENT_SOCKET_MODE)}")
+    return None
+
+
+def document_socket_dir_handback_message(owner: int, bosun_uid: int, platform: str) -> str:
+    """The sentence `--retire-bosun-jobs`'s own report prints for a
+    `document_socket_dir_owner` result that is not `None`: that the
+    directory is still `_bosun`'s own, so a real run hands it back before
+    the old release's own `install-document-service` runs, or that some
+    other owner already has it, left alone."""
+    bosun_name = bosun_account_name(platform)
+    if owner == bosun_uid:
+        return (f"{moa().KB_DOCUMENT_SOCKET_DIR} is still owned by {bosun_name}; a real run "
+                f"hands it back to agents before the old release's own install-document-service "
+                f"can take it")
+    return f"{moa().KB_DOCUMENT_SOCKET_DIR} is owned by uid {owner}, not {bosun_name}; left alone"
+
+
+def reinstate_document_socket_dir(bosun_uid: int, agents_uid: int, orient_gid: int) -> str | None:
+    """Hand `/var/db/convivy-kb-documents` back from `_bosun` to `agents`,
+    for `--retire-bosun-jobs`: the old release's own `install-document-
+    service` calls `bin/migrate-orient-account`'s own
+    `ensure_document_socket_dir()` with no `migrate_from_uid`, so it
+    refuses outright on a directory it does not already own — exactly
+    what the forward "place" step's own `ensure_document_socket_dir()`
+    above already made this one, before any rollback runs.
+
+    Opened with `O_NOFOLLOW` and chowned and chmoded on that one
+    descriptor, never by path, so a symlink planted at this path is
+    refused, the same as `document_socket_dir_owner` refuses it, rather
+    than followed. A directory owned by anyone other than `_bosun` is left
+    alone — not this migration's to take back — and nothing here is
+    created: a missing directory is the old release's own
+    `install-document-service` to create, as it always has.
+
+    Returns a sentence describing what happened, or `None` when there is
+    nothing at this path at all (or it is a symlink)."""
+    try:
+        fd = os.open(moa().KB_DOCUMENT_SOCKET_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        owner = os.fstat(fd).st_uid
+        if owner != bosun_uid:
+            return None
+        os.fchown(fd, agents_uid, orient_gid)
+        os.fchmod(fd, moa().KB_DOCUMENT_SOCKET_MODE)
+        return (f"{moa().KB_DOCUMENT_SOCKET_DIR} handed back to agents (group {orient_gid}), "
+                f"mode {oct(moa().KB_DOCUMENT_SOCKET_MODE)}, before the old release's own "
+                f"install-document-service runs")
+    finally:
+        os.close(fd)
+
+
+def account_home(name: str) -> str | None:
+    try:
+        return pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return None
+
+
+def account_ids(name: str) -> tuple[int, int] | None:
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    return entry.pw_uid, entry.pw_gid
+
+
+# --- the Library's index-copy guard --------------------------------------
+
+LIBRARY_JOB_SOURCE = REPO / "jobs" / "library.toml"
+# The two variables the Library reads its own copy of the knowledge index and
+# the bare knowledge repository from (`jobs/library.toml`'s own
+# `[account-environment]`). Checked in this order so the first one that is
+# missing or unsafe is the one named.
+LIBRARY_KB_VARIABLES = ("LIBRARY_KB_INDEX", "LIBRARY_KB_REPO")
+
+
+def library_unit_path(job, platform: str) -> Path:
+    """Where this machine's supervisor keeps the Library's unit — found by
+    the job's own label, the same way `bin/install-jobs`' own `destinations`
+    computes it for any job, never guessed. Both forms are independent of
+    `home`: the Library's job is system-scope, so a launchd plist always
+    lands in `/Library/LaunchDaemons` and a systemd unit always in
+    `/etc/systemd/system`, whatever account installed it."""
+    if platform == "macos":
+        return Path(render_launchd.install_path(job, home=""))
+    directory = render_systemd.unit_directory(job, home="")
+    return Path(directory) / f"{job.label}.service"
+
+
+def _read_launchd_environment(path: Path) -> dict[str, str] | None:
+    """`EnvironmentVariables` from the plist at `path`, or None when nothing
+    is installed there yet (a fresh install, before `supervise` has run)."""
+    try:
+        with open(path, "rb") as handle:
+            plist = plistlib.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, plistlib.InvalidFileException) as exc:
+        raise Refused(f"{path} could not be read as a property list ({exc}). Nothing was moved.")
+    environment = plist.get("EnvironmentVariables")
+    return dict(environment) if isinstance(environment, dict) else {}
+
+
+# `Environment="KEY=value"`, written by `tools/jobs/render_systemd.py`'s own
+# `_service_body`. Matched by this fixed prefix and a trailing quote, never a
+# key-shaped regex: the key side is already fenced to a bare variable name by
+# `declaration.ENVIRONMENT_KEY` at render time, and the value side can itself
+# contain an escaped quote, so splitting the interior at the first `=` is what
+# correctly separates the two.
+_SYSTEMD_ENVIRONMENT_PREFIX = 'Environment="'
+
+
+def _unescape_systemd_value(raw: str) -> str:
+    """The reverse of `render_systemd._quote` and `_specifiers`, applied in
+    the opposite order from theirs: undo the percent-doubling first, since it
+    touches only `%` and cannot be produced by any of the other three escapes,
+    then the two control-character escapes, then the quote escape, then the
+    backslash-doubling last — the same order `_quote` applies its own escapes
+    in, run backwards."""
+    value = raw.replace("%%", "%")
+    value = value.replace("\\r", "\r").replace("\\n", "\n")
+    value = value.replace('\\"', '"')
+    value = value.replace("\\\\", "\\")
+    return value
+
+
+def _read_systemd_environment(path: Path) -> dict[str, str] | None:
+    """Every `Environment=` line's key and value from the unit at `path`, or
+    None when nothing is installed there yet."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Refused(f"{path} could not be read ({exc}). Nothing was moved.")
+    environment: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith(_SYSTEMD_ENVIRONMENT_PREFIX) or not line.endswith('"'):
+            continue
+        interior = line[len(_SYSTEMD_ENVIRONMENT_PREFIX):-1]
+        if "=" not in interior:
+            continue
+        key, raw_value = interior.split("=", 1)
+        environment[key] = _unescape_systemd_value(raw_value)
+    return environment
+
+
+def library_kb_values(platform: str) -> tuple[dict[str, str], str]:
+    """`LIBRARY_KB_INDEX` and `LIBRARY_KB_REPO`, as the Library's own job
+    actually has them, and where they were read from (for the refusal
+    message).
+
+    **THE INSTALLED UNIT, THE ONE ACTUALLY RUNNING, WHEN THERE IS ONE.** An
+    upgrade's Library may still be running what an earlier release installed,
+    which is exactly the case this guard exists to catch: `supervise` has not
+    rewritten it yet at the point this runs (`bin/stand-up-backend`'s own
+    ordering), so the file on disk is the one answer that is true right now.
+
+    **`jobs/library.toml` ITSELF, OTHERWISE.** A fresh install has no
+    installed unit at all yet; the declaration this release ships is what
+    `supervise` is about to render for it unchanged, so it is the only source
+    of truth that exists yet, and resolving it the same way `install-jobs`
+    would — against the Library's own account, which `migrate-library-
+    account` has already created by the time this runs — is read here rather
+    than re-derived by hand.
+    """
+    try:
+        job = declaration.load(str(LIBRARY_JOB_SOURCE))
+    except declaration.DeclarationError as exc:
+        raise Refused(str(exc))
+    path = library_unit_path(job, platform)
+    read = _read_launchd_environment if platform == "macos" else _read_systemd_environment
+    installed = read(path)
+    if installed is not None:
+        return installed, f"the installed unit at {path}"
+
+    library_name = library_account_name(platform)
+    library_home = account_home(library_name)
+    if library_home is None:
+        raise Refused(
+            f"the `{library_name}` account does not exist yet, so there is nothing to "
+            f"read {' or '.join(LIBRARY_KB_VARIABLES)} from. Nothing was moved."
+        )
+    machine = placeholders.Machine.for_home(library_home, root="", python=sys.executable)
+    resolved = placeholders.resolve(job, machine)
+    return dict(resolved.environment), f"{LIBRARY_JOB_SOURCE} (no unit is installed yet)"
+
+
+def _inside(value: str, home: str) -> bool:
+    """Whether `value` names a path inside `home` — symlinks resolved on
+    both sides first, and compared by path component rather than string
+    prefix, so a sibling home named `<home>-other` does not read as inside
+    `<home>`."""
+    value_real = Path(value).resolve()
+    home_real = Path(home).resolve()
+    return value_real == home_real or home_real in value_real.parents
+
+
+def guarded_homes(operator: str | None,
+                  install_json: str = ae.DEFAULT_INSTALL_JSON) -> list[tuple[str, str]]:
+    """`(label, home)` for every account this guard refuses a path inside:
+    every entity's agents and reviewers account (`bin/provision-accounts`'
+    and the install record's own `account_entities.read_entities`/
+    `account_pairs`), and the operator's. An account this machine does not
+    have is left out rather than refused, the same way the file moves above
+    treat a missing account."""
+    try:
+        entities = ae.read_entities(install_json)
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+    homes = []
+    for agents_name, reviewers_name in ae.account_pairs(entities):
+        for name in (agents_name, reviewers_name):
+            home = account_home(name)
+            if home is not None:
+                homes.append((name, home))
+    if operator is not None:
+        home = account_home(operator)
+        if home is not None:
+            homes.append((operator, home))
+    return homes
+
+
+def library_kb_guard(operator: str | None, platform: str | None = None,
+                     install_json: str = ae.DEFAULT_INSTALL_JSON) -> str | None:
+    """None when it is safe to let the knowledge watcher and the sync
+    sender move off `agents` — to `_bosun` on a GitHub knowledge origin, or
+    to the one entity's own agents account on a local one (platform
+    decision 0113 item 7's ruling 1) — or the sentence refusing the move
+    otherwise.
+
+    Refuses when `LIBRARY_KB_INDEX` or `LIBRARY_KB_REPO` is absent, or names
+    a path inside any entity's agents or reviewers account, or the operator's
+    — a path under the Library's own account, or under none of them, passes.
+    This holds regardless of which account the sender is about to move to:
+    the risk is the Library's own declared paths being stale, not the
+    sender's identity.
+    """
+    platform = platform or platform_name()
+    values, source = library_kb_values(platform)
+    homes = guarded_homes(operator, install_json)
+    for variable in LIBRARY_KB_VARIABLES:
+        value = values.get(variable)
+        if not value:
+            return (
+                f"{source} names no {variable}. The Library's index-copy change — "
+                f"pointing LIBRARY_KB_INDEX and LIBRARY_KB_REPO at copies inside its own "
+                f"account — must be deployed before the knowledge watcher and the sync "
+                f"sender move off `agents`; otherwise nothing "
+                f"refreshes what the Library reads once they do, and it serves a stale "
+                f"index. Nothing was moved."
+            )
+        for label, home in homes:
+            if _inside(value, home):
+                return (
+                    f"{variable} is {value} (read from {source}), which is inside "
+                    f"{label}'s home ({home}). The Library's index-copy change — "
+                    f"pointing LIBRARY_KB_INDEX and LIBRARY_KB_REPO at copies inside its "
+                    f"own account — must be deployed before the knowledge watcher and the "
+                    f"sync sender move off `agents`; otherwise "
+                    f"nothing refreshes what the Library reads once they do, and it serves "
+                    f"a stale index. Nothing was moved."
+                )
+    return None
+
+
+def resolved_operator(explicit: str | None) -> str:
+    """The operator, for `guarded_homes`: the one named with `--operator`, or
+    `SUDO_USER` when this runs through sudo directly rather than through
+    `bin/stand-up-backend`'s own root wrapper, which clears it."""
+    operator = explicit or os.environ.get("SUDO_USER")
+    if not operator or operator == "root":
+        raise Refused(
+            "no operator named: pass --operator <login>, or run this through sudo from "
+            "the operator's own login, so the index-copy guard can tell whether "
+            "LIBRARY_KB_INDEX or LIBRARY_KB_REPO falls inside the operator's home. "
+            "Nothing was moved."
+        )
+    return operator
+
+
+def _opened_dir(home: str, parts: tuple[str, ...]) -> int:
+    """A file descriptor for the directory `parts` names under `home`,
+    opened one component at a time with `O_NOFOLLOW`, so a symlink planted
+    anywhere on the way is refused rather than followed. The caller closes
+    it. A missing component raises `FileNotFoundError`, as `os.open` does."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(home, flags)
+    try:
+        for part in parts:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _mkdir_under(parent_fd: int, name: str, mode: int, uid: int, gid: int) -> int:
+    """`name`, created under `parent_fd` if it is not already there, owned
+    `uid:gid` at `mode`; returns a descriptor for it, opened with
+    `O_NOFOLLOW`. An existing entry that is not a plain directory refuses,
+    the same way a planted symlink anywhere else on the path does."""
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    os.fchown(fd, uid, gid)
+    return fd
+
+
+def planned_moves(agents_home: str, bosun_home_str: str) -> list[tuple[str, Path, Path]]:
+    """Each `(label, src_rel, dst_rel)` still pending, both relative to an
+    account's own home: the source exists as a plain file, reached with no
+    symlink on the way, and nothing is already at the destination."""
+    pending: list[tuple[str, Path, Path]] = []
+    for label, (src_rel, dst_rel) in FILES.items():
+        source = Path(agents_home) / src_rel
+        destination = Path(bosun_home_str) / dst_rel
+        try:
+            parent_fd = _opened_dir(agents_home, src_rel.parts[:-1])
+        except FileNotFoundError:
+            continue
+        try:
+            src_stat = os.lstat(src_rel.parts[-1], dir_fd=parent_fd)
+        except FileNotFoundError:
+            continue
+        finally:
+            os.close(parent_fd)
+        if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+            raise Refused(
+                f"{source} is not a plain file (it is a symlink or a special file), so this "
+                f"will not move it. Move it aside by hand, then run this again. Nothing was "
+                f"changed."
+            )
+        if destination.exists() or destination.is_symlink():
+            # Already there — a previous successful run, or a fresh delivery
+            # under `_bosun`. The source is left exactly where it is rather
+            # than removed, since there is no verified copy to justify that.
+            continue
+        pending.append((label, src_rel, dst_rel))
+    return pending
+
+
+def move_one(agents_home: str, bosun_home_str: str, src_rel: Path, dst_rel: Path,
+             bosun_uid: int, bosun_gid: int) -> None:
+    """Move `{agents_home}/{src_rel}` to `{bosun_home_str}/{dst_rel}`,
+    preserving its mode and giving `_bosun` ownership. Every directory on
+    the way, on both sides, is opened through `O_NOFOLLOW` rather than
+    followed by path; the destination's directories are created as needed,
+    owned by `_bosun`, at `DIR_MODE`'s own mode for each top-level one."""
+    src_parent_fd = _opened_dir(agents_home, src_rel.parts[:-1])
+    try:
+        src_stat = os.lstat(src_rel.parts[-1], dir_fd=src_parent_fd)
+        if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+            raise Refused(f"{Path(agents_home) / src_rel} changed underneath this run; "
+                          f"refusing to move it.")
+        src_fd = os.open(src_rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_parent_fd)
+        try:
+            data = os.read(src_fd, src_stat.st_size + 1)
+        finally:
+            os.close(src_fd)
+
+        dest_fd = os.open(bosun_home_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in dst_rel.parts[:-1]:
+                next_fd = _mkdir_under(dest_fd, part, DIR_MODE.get(part, 0o700),
+                                       bosun_uid, bosun_gid)
+                os.close(dest_fd)
+                dest_fd = next_fd
+            leaf_fd = os.open(dst_rel.parts[-1],
+                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                              stat.S_IMODE(src_stat.st_mode), dir_fd=dest_fd)
+            try:
+                os.write(leaf_fd, data)
+                os.fchmod(leaf_fd, stat.S_IMODE(src_stat.st_mode))
+                os.fchown(leaf_fd, bosun_uid, bosun_gid)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(dest_fd)
+        os.unlink(src_rel.parts[-1], dir_fd=src_parent_fd)
+    finally:
+        os.close(src_parent_fd)
+
+
+# --- the operator config, copied rather than moved -----------------------
+
+# `lib/agent-platform/operator_config.py`'s own `get()`, which `agentctl` and
+# the knowledge code both call and raise without — the document service and
+# the knowledge watcher both run as `_bosun` once `supervise` starts their
+# jobs, so without this neither can start on a fresh install. Relative to an
+# account's own home, the same as `FILES`' own entries, but never moved:
+# agents' own account keeps reading its own copy, so only `_bosun`'s side is
+# ever written.
+OPERATOR_CONFIG_REL = Path(".config", "convivy", "operator.json")
+
+
+def primary_agents_account_name(install_json: str = ae.DEFAULT_INSTALL_JSON) -> str:
+    """The first entity's own agents account name (`account_pairs`'s own
+    order) — the same account `bin/hand-library-inputs`'s own
+    `primary_agents_account` already reads the identical file from. The bare
+    `agents` with one entity, `<entity>-agents` otherwise."""
+    try:
+        entities = ae.read_entities(install_json)
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+    return ae.account_pairs(entities)[0][0]
+
+
+def primary_agents_home(install_json: str = ae.DEFAULT_INSTALL_JSON) -> str | None:
+    """The first entity's own agents account home — the same account
+    `primary_agents_account_name` names. `None` when that account does not
+    exist on this machine yet. This resolves correctly on a multi-entity
+    install, where there is no bare `agents` account for `FILES`' own moves
+    to read from."""
+    return account_home(primary_agents_account_name(install_json))
+
+
+def operator_config_pending(agents_home: str, bosun_home_str: str, rel: Path = OPERATOR_CONFIG_REL) -> bool:
+    """Whether `_bosun` still needs its own copy of the file at `rel`
+    (`OPERATOR_CONFIG_REL` by default; `GATEWAY_ENV_REL` for `--from-
+    account`'s own gateway-keys copy): the source's own copy is a plain
+    file, reached with no symlink on the way, and nothing is already at the
+    destination. Mirrors `planned_moves`'s own checks for the three files
+    above, for the one difference that the source here is never removed."""
+    try:
+        parent_fd = _opened_dir(agents_home, rel.parts[:-1])
+    except FileNotFoundError:
+        return False
+    try:
+        src_stat = os.lstat(rel.parts[-1], dir_fd=parent_fd)
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(parent_fd)
+    if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+        raise Refused(
+            f"{Path(agents_home) / rel} is not a plain file (it is a symlink "
+            f"or a special file), so this will not copy it. Move it aside by hand, then run "
+            f"this again. Nothing was changed.")
+    destination = Path(bosun_home_str) / rel
+    return not (destination.exists() or destination.is_symlink())
+
+
+def copy_operator_config(agents_home: str, bosun_home_str: str, bosun_uid: int, bosun_gid: int,
+                         rel: Path = OPERATOR_CONFIG_REL) -> None:
+    """Copy the file at `rel` (`operator.json` by default; `llm-gateway.env`
+    for `--from-account`'s own gateway-keys copy) from `agents_home` to the
+    same relative path in `bosun_home_str`, mode 0600, owned by
+    `_bosun` — never a move, since the source account's own services keep
+    reading their own copy. Create-only at the destination (`O_EXCL`
+    below), the same rule `bin/hand-library-inputs` already carries this
+    identical file under for the Library's account: a file that appears at
+    the destination between `operator_config_pending`'s own check and this
+    call is left alone rather than overwritten.
+
+    Every directory on the way, on both sides, is opened through
+    `O_NOFOLLOW` rather than followed by path, mirroring `move_one`'s own
+    defence for the three files above — the source account controls that
+    side."""
+    src_parent_fd = _opened_dir(agents_home, rel.parts[:-1])
+    try:
+        src_stat = os.lstat(rel.parts[-1], dir_fd=src_parent_fd)
+        if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+            raise Refused(f"{Path(agents_home) / rel} changed underneath this "
+                          f"run; refusing to copy it.")
+        src_fd = os.open(rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_parent_fd)
+        try:
+            data = os.read(src_fd, src_stat.st_size + 1)
+        finally:
+            os.close(src_fd)
+    finally:
+        os.close(src_parent_fd)
+
+    dest_fd = os.open(bosun_home_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in rel.parts[:-1]:
+            next_fd = _mkdir_under(dest_fd, part, DIR_MODE.get(part, 0o700), bosun_uid, bosun_gid)
+            os.close(dest_fd)
+            dest_fd = next_fd
+        leaf_fd = os.open(rel.parts[-1],
+                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                          0o600, dir_fd=dest_fd)
+        try:
+            os.write(leaf_fd, data)
+            os.fchmod(leaf_fd, 0o600)
+            os.fchown(leaf_fd, bosun_uid, bosun_gid)
+        finally:
+            os.close(leaf_fd)
+    finally:
+        os.close(dest_fd)
+
+
+# --- the Individuator admission and the Bosun's own Builder root ---------
+#
+# Platform decision 0118: on a GitHub knowledge origin, `_bosun`/`bosun` is
+# admitted to the root Individuator the same way `bin/migrate-library-
+# account` already admits `_library`/`library` (CQ-178), and given its own
+# Builder root — an empty directory, never a `knowledge` checkout — so
+# CQ-857's own `agentctl kb sync` can clone the knowledge repository there
+# on its first run, with its own Bosun App read token. This installer mints
+# no token and creates no clone; it only records where the Bosun's own
+# tools find that account's root, the same way `bin/install-payload`
+# already records it for `agents` and the operator.
+
+# `{bosun_home}/builder`, the same `{home}/builder` convention
+# `bin/install-payload`'s own `DEFAULT_ROOT` already uses for the operator
+# and `agents`.
+BOSUN_BUILDER_ROOT_NAME = "builder"
+# `<root>/.builder-root` holds one line, the root's own resolved path — the
+# first condition `bin/install-payload` and `bin/stand-up-backend`'s own
+# `operator_root` already hold a Builder root to before trusting it.
+BUILDER_ROOT_MARKER_NAME = ".builder-root"
+# Where an account's own Builder root is recorded for its own tools to read
+# — `bin/hand-library-inputs`'s own `_crews_root`, `bin/deliver-library-
+# credentials` and `bin/install-payload` all read the first `CREWS_ROOT=`
+# line of this same file, relative to an account's own home.
+SESSION_AGENT_ENV_REL = Path(".config", "convivy", "session-agent.env")
+CREWS_ROOT_LINE_RE = re.compile(r"^[ \t]*CREWS_ROOT[ \t]*=[ \t]*(.*?)[ \t]*$")
+
+# The shell `bin/builder-install`'s own multi-entity preflight already runs
+# as the primary entity's agents account, read as data here rather than
+# reimplemented: `CREWS_ROOT` from that account's own `session-agent.env`,
+# then the knowledge checkout's own `origin`. Run as that account, never as
+# root, since running git as root inside an account's checkout could run
+# whatever that account placed there (bin/knowledge_origin.py's own
+# warning). A missing CREWS_ROOT and no knowledge checkout under it yet are
+# the two states a fresh install that has not placed one yet legitimately
+# reaches; each exits its own code below so `knowledge_origin_kind` can
+# tell either apart from `git remote get-url origin` itself failing, which
+# means the origin could not be read, not that there is none yet.
+_NO_CREWS_ROOT_EXIT = 3
+_NO_KNOWLEDGE_CHECKOUT_EXIT = 4
+_READ_PRIMARY_KNOWLEDGE_ORIGIN_SH = r'''CONFIG_DIR="$HOME/.config/convivy"
+CREWS_ROOT=$(sed -n "s/^[[:space:]]*CREWS_ROOT[[:space:]]*=[[:space:]]*//p" "$CONFIG_DIR/session-agent.env" 2>/dev/null | head -n 1 | sed "s/[[:space:]]*\$//; s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/")
+case "$CREWS_ROOT" in "~"|"~/"*) CREWS_ROOT="$HOME${CREWS_ROOT#?}" ;; esac
+[ -n "$CREWS_ROOT" ] || exit 3
+[ -d "$CREWS_ROOT/knowledge/.git" ] || exit 4
+exec git -C "$CREWS_ROOT/knowledge" remote get-url origin
+'''
+
+
+def knowledge_origin_kind(agents_name: str, run=None) -> str:
+    """'local' or 'github': the install's own knowledge origin, read from
+    the primary entity's own agents account, as that account.
+
+    'local' only for the three states that really mean there is no GitHub
+    origin to read yet, each told apart from a failed read: `agents_name`
+    names no account on this machine at all, that account has recorded no
+    CREWS_ROOT yet (`_NO_CREWS_ROOT_EXIT`), or its knowledge checkout does
+    not exist yet under it (`_NO_KNOWLEDGE_CHECKOUT_EXIT`) — the same as a
+    fresh, one-entity install that has not placed one yet
+    (`knowledge_origin.is_local`).
+
+    Every other failure — `sudo` itself failing to run, a nonzero exit for
+    any other reason, or `git remote get-url origin` itself failing —
+    raises `Refused` naming `agents_name` and what failed, rather than
+    being read as local: a real GitHub install whose read merely failed
+    must never silently leave the Bosun unadmitted."""
+    if account_home(agents_name) is None:
+        return "local"
+    run = run or subprocess.run
+    try:
+        done = run([SUDO, "-u", agents_name, "-H", "sh", "-c", _READ_PRIMARY_KNOWLEDGE_ORIGIN_SH],
+                  capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise Refused(f"could not read {agents_name}'s own knowledge checkout's origin: "
+                      f"sudo failed to run: {exc}. Nothing was changed.") from exc
+    if done.returncode in (_NO_CREWS_ROOT_EXIT, _NO_KNOWLEDGE_CHECKOUT_EXIT):
+        return "local"
+    if done.returncode != 0:
+        detail = done.stderr.strip() or f"exited {done.returncode}"
+        raise Refused(f"could not read {agents_name}'s own knowledge checkout's origin: "
+                      f"{detail}. Nothing was changed.")
+    return "local" if ko.is_local_url(done.stdout.strip()) else "github"
+
+
+def install_knowledge_origin_kind(install_json: str, from_account: str | None = None,
+                                  run=None) -> str:
+    """'local' or 'github' for the install whose record is `install_json`.
+
+    **install.json's `knowledge_repo` KEY ANSWERS FIRST**, read the same way
+    the rest of the installer reads it (`knowledge_origin.read_knowledge_repo`).
+    When present it means GitHub, whether or not any account holds a
+    knowledge checkout yet — the state a fresh install and an operator-run
+    move are both in when this runs, and a read of the source account's own
+    home would call it local. Where the key is absent (for example a
+    reporting mode, which writes nothing) this falls back to reading
+    checkouts: the primary entity's agents account, and when `from_account`
+    names a source account and that read is local, that account too. A
+    failed read still raises `Refused` from `knowledge_origin_kind`, never
+    reading as local.
+    """
+    try:
+        repo = ko.read_knowledge_repo(install_json)
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{install_json} cannot be read: {exc}. Nothing was changed.") from exc
+    if repo is not None:
+        return "github"
+    primary_agents_name = primary_agents_account_name(install_json)
+    if knowledge_origin_kind(primary_agents_name, run=run) != "local":
+        return "github"
+    if from_account is not None and knowledge_origin_kind(from_account, run=run) != "local":
+        return "github"
+    return "local"
+
+
+def bosun_builder_root(bosun_home: str) -> Path:
+    return Path(bosun_home) / BOSUN_BUILDER_ROOT_NAME
+
+
+def _read_plain_file_owned(path: Path, uid: int) -> bytes | None:
+    """`path`'s own bytes, when it is a regular file owned by `uid`,
+    opened with `O_NOFOLLOW` so a symlink there is never followed; `None`
+    otherwise, including when nothing is there."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def bosun_builder_root_ready(bosun_home: str, bosun_uid: int) -> bool:
+    """Whether the Bosun's own Builder root is already recorded: the root
+    directory exists, owned by `_bosun`/`bosun`; its own `.builder-root`
+    marker names it; and its own `session-agent.env` names it as
+    `CREWS_ROOT`. Never checks for a `knowledge` directory inside it —
+    that is CQ-857's own `agentctl kb sync` to create, on its first run."""
+    root = bosun_builder_root(bosun_home)
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != bosun_uid:
+        return False
+    marker = _read_plain_file_owned(root / BUILDER_ROOT_MARKER_NAME, bosun_uid)
+    if marker is None or marker.decode("utf-8", "replace").splitlines()[:1] != [str(root)]:
+        return False
+    env = _read_plain_file_owned(Path(bosun_home) / SESSION_AGENT_ENV_REL, bosun_uid)
+    if env is None:
+        return False
+    for line in env.decode("utf-8", "replace").splitlines():
+        match = CREWS_ROOT_LINE_RE.match(line)
+        if match:
+            return match.group(1) == str(root)
+    return False
+
+
+def _ensure_builder_root_marker(root_fd: int, root: Path, uid: int, gid: int) -> None:
+    """Create `root`'s own `.builder-root` marker, naming `root` itself, if
+    it is not there yet; refuse rather than overwrite one that already
+    names something else — a tree carrying another root's marker was moved
+    or copied, the same refusal `bin/install-payload` already makes."""
+    try:
+        info = os.stat(BUILDER_ROOT_MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{root / BUILDER_ROOT_MARKER_NAME} is not a plain file. "
+                          f"Nothing was changed.")
+        fd = os.open(BUILDER_ROOT_MARKER_NAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                recorded = f.read().decode("utf-8", "replace").splitlines()[:1]
+        finally:
+            os.close(fd)
+        if recorded != [str(root)]:
+            raise Refused(
+                f"{root / BUILDER_ROOT_MARKER_NAME} names {recorded}, not this root ({root}). "
+                f"Nothing was changed.")
+        return
+    fd = os.open(BUILDER_ROOT_MARKER_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=root_fd)
+    try:
+        os.write(fd, f"{root}\n".encode("utf-8"))
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+def _write_session_agent_env(dir_fd: int, name: str, root: Path, path_shown: Path,
+                             uid: int, gid: int) -> None:
+    """Add `CREWS_ROOT={root}` to the `session-agent.env` named by `name`
+    under `dir_fd`, creating it if it is not there yet; refuse rather than
+    overwrite a `CREWS_ROOT` that already names something else. `path_shown`
+    is the file's own full path, for a refusal to name."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{path_shown} is not a plain file. Nothing was changed.")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                text = f.read().decode("utf-8", "replace")
+        finally:
+            os.close(fd)
+        for line in text.splitlines():
+            match = CREWS_ROOT_LINE_RE.match(line)
+            if match:
+                if match.group(1) == str(root):
+                    return
+                raise Refused(
+                    f"{path_shown} already names CREWS_ROOT={match.group(1)}, not this root "
+                    f"({root}). Nothing was changed.")
+        fd = os.open(name, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            # Appended rather than rewritten, since the file may hold other
+            # lines. A last line with no trailing newline would otherwise
+            # swallow the new one — the same case bin/install-payload's own
+            # append to this file already guards.
+            prefix = "\n" if text and not text.endswith("\n") else ""
+            os.write(fd, f"{prefix}CREWS_ROOT={root}\n".encode("utf-8"))
+        finally:
+            os.close(fd)
+        return
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        os.write(fd, f"CREWS_ROOT={root}\n".encode("utf-8"))
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+def ensure_bosun_builder_root(bosun_home: str, bosun_uid: int, bosun_gid: int) -> Path:
+    """Create or confirm the Bosun's own Builder root at
+    `{bosun_home}/builder`, owned by `_bosun`/`bosun`, with its own
+    `.builder-root` marker and its own `session-agent.env`'s `CREWS_ROOT`
+    naming it — never a `knowledge` directory inside it, which CQ-857's own
+    `agentctl kb sync` creates itself, on its first run. Idempotent: a
+    second call finds the marker and the `CREWS_ROOT` line already in
+    place and writes neither again.
+    """
+    root = bosun_builder_root(bosun_home)
+
+    root_parent_fd = os.open(bosun_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root_fd = _mkdir_under(root_parent_fd, BOSUN_BUILDER_ROOT_NAME, 0o700, bosun_uid, bosun_gid)
+        try:
+            _ensure_builder_root_marker(root_fd, root, bosun_uid, bosun_gid)
+        finally:
+            os.close(root_fd)
+    finally:
+        os.close(root_parent_fd)
+
+    dest_fd = os.open(bosun_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in SESSION_AGENT_ENV_REL.parts[:-1]:
+            next_fd = _mkdir_under(dest_fd, part, DIR_MODE.get(part, 0o700), bosun_uid, bosun_gid)
+            os.close(dest_fd)
+            dest_fd = next_fd
+        _write_session_agent_env(dest_fd, SESSION_AGENT_ENV_REL.parts[-1], root,
+                                 Path(bosun_home) / SESSION_AGENT_ENV_REL, bosun_uid, bosun_gid)
+    finally:
+        os.close(dest_fd)
+    return root
+
+
+def settle_bosun_github_origin(bosun_name: str, bosun_home_str: str,
+                               bosun_ids: tuple[int, int], platform: str,
+                               install_json: str, *, from_account: str | None = None,
+                               mode: str | None, report=print) -> tuple[bool, bool]:
+    """Whether `_bosun` still needs its Individuator admission and its own
+    Builder root recorded, and on a real run does whichever is pending.
+
+    The knowledge origin is decided by `install_knowledge_origin_kind`: the
+    `knowledge_repo` key in `install_json` when present, otherwise the
+    primary entity's agents account's checkout and, with `from_account`
+    given, that source account's own when the primary's read is local. Both
+    answers are False on a local origin, where neither admission nor a
+    Builder root is wanted. Raises `Refused` when the origin cannot be read,
+    when admitting fails, or when recording the Builder root fails
+    (restoring an admission this call made first).
+
+    In a reporting mode (`mode` is not None) the two pending items are
+    printed the way the default path reports them and nothing is changed.
+    """
+    if install_knowledge_origin_kind(install_json, from_account) != "github":
+        return False, False
+    individuator_pending = ia.admission_pending(bosun_ids[0], bosun_name, platform)
+    builder_root_pending = not bosun_builder_root_ready(bosun_home_str, bosun_ids[0])
+    if mode is not None:
+        if individuator_pending:
+            report(f"{PROG}: {bosun_name} is not admitted to the Individuator yet "
+                   f"({ia.INDIVIDUATOR_CONFIG_PATH})")
+        if builder_root_pending:
+            report(f"{PROG}: {bosun_name} has no recorded Builder root yet "
+                   f"({bosun_builder_root(bosun_home_str)})")
+        return individuator_pending, builder_root_pending
+
+    individuator_original: bytes | None = None
+    if individuator_pending:
+        try:
+            individuator_original = ia.admit_account_to_individuator(
+                bosun_ids[0], platform, account=bosun_name)
+        except ia.Refused as exc:
+            raise Refused(str(exc)) from exc
+        except Exception as exc:
+            # admit_account_to_individuator's own kickstart can fail after it
+            # has already written the new admitted_accounts list; it carries
+            # the pre-write bytes on the exception itself as
+            # individuator_original for exactly this case.
+            original = getattr(exc, "individuator_original", None)
+            if original is None:
+                raise
+            try:
+                ia.restore_individuator_config(original)
+                note = "its own config was restored"
+            except Exception as restore_exc:
+                note = f"restoring its own config also failed: {restore_exc}"
+            raise Refused(f"admitting {bosun_name} to the Individuator failed: {exc}; "
+                          f"{note}.") from exc
+    if builder_root_pending:
+        try:
+            root = ensure_bosun_builder_root(bosun_home_str, bosun_ids[0], bosun_ids[1])
+        except (Refused, OSError) as exc:
+            note = "Nothing else was skipped because of it."
+            if individuator_original is not None:
+                try:
+                    ia.restore_individuator_config(individuator_original)
+                    note = "Its Individuator admission was restored."
+                except Exception as restore_exc:
+                    note = f"Restoring its Individuator admission also failed: {restore_exc}."
+            raise Refused(f"recording {bosun_name}'s own Builder root failed: {exc}. "
+                          f"{note}") from exc
+        report(f"{PROG}: recorded {root} as {bosun_name}'s own Builder root")
+    return individuator_pending, builder_root_pending
+
+
+# --- the operator-run install: --from-account ------------------------------
+#
+# `FILES`' own move above assumes the three files sit under a literal
+# `agents` account. An install whose Bosun server and document service
+# instead run as the operator needs the same three files, plus the model
+# provider keys in the operator's own `llm-gateway.env`
+# (the operator-run migration plan, slice 3), carried
+# from wherever `--from-account` names rather than from `agents`.
+PRIVILEGED_PREFIX = Path("/opt/builder")
+FROM_ACCOUNT_RECORD = PRIVILEGED_PREFIX / "var" / "migrate-bosun-files-from-account.json"
+
+# `~/.config/convivy/llm-gateway.env` under the source account's own home —
+# `bin/stand-up-gateway`'s own `ENV_REL`, duplicated here rather than
+# imported, the same way every other path in this file is. Carrying the
+# model provider keys it holds is this slice's own job; starting the
+# gateway with an empty database and a new master key is
+# `bin/stand-up-gateway`'s own, under its own work item (explicitly out of
+# scope here).
+GATEWAY_ENV_REL = Path(".config", "convivy", "llm-gateway.env")
+
+# agent-platform's own `install-individuator`'s hardcoded
+# `BOSUN_SERVER_LOCAL_LISTENER_DIR`: the directory bosun-server's
+# own local Unix-domain listener for client Individuators binds inside,
+# duplicated here the same way every other path in this file duplicates its
+# own counterpart, for `--from-account`'s own `--dry-run`/`--check`/
+# `--status` report and for finding its current owner.
+BOSUN_SERVER_LOCAL_LISTENER_DIR = Path("/var/db/bosun")
+
+
+def installed_agent_platform_tree(privileged_prefix: Path = PRIVILEGED_PREFIX) -> Path | None:
+    """root's own placed agent-platform tree, read from its own
+    installed-commit record — the identical record `bin/migrate-orient-
+    account`'s own `install_document_service()`/`install_agent_platform_
+    shared()` already read their own agent-platform tree from. `None` when
+    the record cannot be read, or names no agent-platform commit yet."""
+    installed_record = privileged_prefix / "src" / "installed"
+    try:
+        text = installed_record.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "agent-platform":
+            return privileged_prefix / "src" / f"agent-platform@{fields[1]}"
+    return None
+
+
+def individuator_tool_path(privileged_prefix: Path = PRIVILEGED_PREFIX) -> Path:
+    """The path to agent-platform's own `install-individuator`, in root's
+    own verified, placed tree. Refuses, naming what is wrong, when that
+    tree cannot be found, when the tool is missing from it, or when the
+    tree is not one this may run as root — `bin/migrate-orient-account`'s
+    own `ancestry_problem()`, against the identical root-owned, nowhere
+    group- or other-writable, no-symlink chain its own calls into an
+    agent-platform tree already require."""
+    tree = installed_agent_platform_tree(privileged_prefix)
+    if tree is None:
+        raise Refused(
+            f"could not find agent-platform's own placed tree under {privileged_prefix / 'src'} "
+            f"to run install-individuator from. Nothing was handed over.")
+    tool = tree / "bin" / "install-individuator"
+    if not tool.is_file():
+        raise Refused(f"{tool} does not exist in the placed agent-platform tree. Nothing was handed over.")
+    problem = moa().ancestry_problem(tool, moa().ROOT_UID, moa().ROOT_TOP)
+    if problem:
+        raise Refused(f"{tool} is not a tree this may run as root: {problem}. Nothing was handed over.")
+    return tool
+
+
+def hand_bosun_listener_dir(source_account: str, bosun_account: str, *, run=None,
+                            privileged_prefix: Path = PRIVILEGED_PREFIX) -> None:
+    """Hand `BOSUN_SERVER_LOCAL_LISTENER_DIR` from `source_account` to
+    `bosun_account`, through agent-platform's own `install-individuator
+    --bosun-listener-dir-only --from-account`, run as root from root's own
+    verified, placed agent-platform tree (`individuator_tool_path`). That
+    mode is itself verify-first: it refuses a directory `source_account`
+    does not already own — real, not a symlink, and not group- or
+    other-writable — leaving it unchanged rather than correcting it, and
+    that refusal reaches this call's own caller as `Refused`, unchanged.
+    """
+    tool = individuator_tool_path(privileged_prefix)
+    run = run or subprocess.run
+    done = run([str(tool), "--bosun-listener-dir-only",
+               f"--from-account={source_account}",
+               f"--bosun-server-account={bosun_account}"],
+              capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        detail = (getattr(done, "stderr", "") or getattr(done, "stdout", "") or "").strip()
+        raise Refused(
+            f"install-individuator --bosun-listener-dir-only --from-account={source_account} "
+            f"--bosun-server-account={bosun_account} exited {done.returncode}: {detail}. "
+            f"Nothing was handed over.")
+
+
+def restart_bosun_server_if_loaded(platform: str, run=None) -> bool:
+    """Restart bosun-server with `launchctl kickstart -k`, only when it is
+    currently loaded (`launchctl print system/com.convivy.bosun-server`
+    finds it — `bosun_job_labels_loaded`, shared with `--retire-bosun-
+    jobs`'s own check). bosun-server binds its local client listener once,
+    when it starts, and never retries, so a bosun-server already running
+    keeps whatever bind it had until it restarts; one not loaded yet binds
+    correctly on its own first start, with nothing here to kick. Does
+    nothing, returning `False`, on any platform but macOS, where
+    `BOSUN_SERVER_LOCAL_LISTENER_DIR` has no meaning."""
+    if platform != "macos":
+        return False
+    run = run or subprocess.run
+    if BOSUN_SERVER_LABEL not in bosun_job_labels_loaded(platform, [BOSUN_SERVER_LABEL], run=run):
+        return False
+    run([LAUNCHCTL, "kickstart", "-k", f"system/{BOSUN_SERVER_LABEL}"], capture_output=True, check=False)
+    return True
+
+
+def bosun_listener_dir_owner() -> int | None:
+    """The real uid owning `BOSUN_SERVER_LOCAL_LISTENER_DIR`, or `None`
+    when it is missing, a symlink, or anything else `O_NOFOLLOW` refuses to
+    open as a directory."""
+    try:
+        fd = os.open(str(BOSUN_SERVER_LOCAL_LISTENER_DIR), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        return os.fstat(fd).st_uid
+    finally:
+        os.close(fd)
+
+
+def bosun_listener_dir_status_line(source_account: str, source_uid: int | None,
+                                   bosun_name: str, bosun_uid: int) -> tuple[str, bool]:
+    """A sentence describing `BOSUN_SERVER_LOCAL_LISTENER_DIR`'s current
+    owner, for `--from-account`'s own `--dry-run`/`--check`/`--status`
+    report, and whether `install-individuator --bosun-listener-dir-only
+    --from-account` still has to hand it from `source_account` to
+    `bosun_name`: pending only when it is still owned by `source_account`'s
+    own uid."""
+    owner = bosun_listener_dir_owner()
+    if owner is None:
+        return f"{BOSUN_SERVER_LOCAL_LISTENER_DIR} does not exist, or is not a plain directory", False
+    if owner == bosun_uid:
+        return f"{BOSUN_SERVER_LOCAL_LISTENER_DIR} is owned by {bosun_name}", False
+    if source_uid is not None and owner == source_uid:
+        return (f"{BOSUN_SERVER_LOCAL_LISTENER_DIR} is still owned by {source_account}; a real run "
+               f"hands it to {bosun_name}, copies the files, and restarts bosun-server if it is "
+               f"already loaded"), True
+    return (f"{BOSUN_SERVER_LOCAL_LISTENER_DIR} is owned by uid {owner}, neither {source_account} "
+           f"nor {bosun_name}; left alone"), False
+
+
+def gateway_env_source(source_home_str: str, gateway_env_src: Path | None) -> Path:
+    """Where `--from-account`'s own gateway-env copy reads from:
+    `gateway_env_src` when given (`--gateway-env`), otherwise
+    `GATEWAY_ENV_REL` under `source_home_str`."""
+    return gateway_env_src if gateway_env_src is not None else Path(source_home_str) / GATEWAY_ENV_REL
+
+
+def _gateway_env_parent(gateway_env_path: Path, source_home_str: str | None) -> tuple[int, str] | None:
+    """When `gateway_env_path` lies under `source_home_str`, a descriptor for
+    its parent directory, opened from that home one component at a time with
+    `O_NOFOLLOW` (`_opened_dir`), and the file's own name; otherwise `None`.
+    The source account controls everything under its own home, `.config` and
+    `.config/convivy` included, so a link planted on the way is refused here
+    rather than followed by root. A path outside that home is one the
+    operator named with `--gateway-env`, opened directly. The caller closes
+    the descriptor. A missing directory raises `FileNotFoundError`; a link on
+    the way raises another `OSError`."""
+    if source_home_str is None:
+        return None
+    home = os.path.normpath(source_home_str)
+    target = os.path.normpath(str(gateway_env_path))
+    if not target.startswith(home + os.sep):
+        return None
+    parts = Path(os.path.relpath(target, home)).parts
+    return _opened_dir(home, parts[:-1]), parts[-1]
+
+
+def _refuse_gateway_env_walk(gateway_env_path: Path, exc: OSError) -> Refused:
+    return Refused(
+        f"could not open {gateway_env_path}: a directory on the way to it is a symlink or not a "
+        f"directory ({exc.strerror}), so this will not copy it. Nothing was changed.")
+
+
+def gateway_env_pending(gateway_env_path: Path, bosun_home_str: str,
+                        source_home_str: str | None = None) -> bool:
+    """Whether `_bosun` still needs its own copy of `gateway_env_path`:
+    mirrors `operator_config_pending`'s own checks. Under `source_home_str`
+    every directory on the way is opened with `O_NOFOLLOW`
+    (`_gateway_env_parent`); a path outside it, which `--gateway-env` may
+    name, is checked directly."""
+    try:
+        opened = _gateway_env_parent(gateway_env_path, source_home_str)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _refuse_gateway_env_walk(gateway_env_path, exc) from exc
+    try:
+        if opened is None:
+            src_stat = os.lstat(gateway_env_path)
+        else:
+            src_stat = os.lstat(opened[1], dir_fd=opened[0])
+    except FileNotFoundError:
+        return False
+    finally:
+        if opened is not None:
+            os.close(opened[0])
+    if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+        raise Refused(
+            f"{gateway_env_path} is not a plain file (it is a symlink or a special file), so "
+            f"this will not copy it. Move it aside by hand, then run this again. Nothing was "
+            f"changed.")
+    destination = Path(bosun_home_str) / GATEWAY_ENV_REL
+    return not (destination.exists() or destination.is_symlink())
+
+
+def copy_gateway_env(gateway_env_path: Path, bosun_home_str: str, bosun_uid: int, bosun_gid: int,
+                     source_home_str: str | None = None) -> None:
+    """Copy `gateway_env_path` into `{bosun_home_str}/{GATEWAY_ENV_REL}`,
+    mode 0600, owned by `_bosun` — never a move, the same as
+    `copy_operator_config`. Under `source_home_str` every directory on the
+    way is opened with `O_NOFOLLOW` (`_gateway_env_parent`), as
+    `copy_operator_config` does; a path outside it, which `--gateway-env` may
+    name, is opened directly with `O_NOFOLLOW` on the file itself."""
+    try:
+        opened = _gateway_env_parent(gateway_env_path, source_home_str)
+    except OSError as exc:
+        raise _refuse_gateway_env_walk(gateway_env_path, exc) from exc
+    try:
+        if opened is None:
+            src_fd = os.open(gateway_env_path, os.O_RDONLY | os.O_NOFOLLOW)
+        else:
+            src_fd = os.open(opened[1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=opened[0])
+    except OSError as exc:
+        raise Refused(f"could not open {gateway_env_path}: {exc.strerror}. Nothing was changed.") from exc
+    finally:
+        if opened is not None:
+            os.close(opened[0])
+    try:
+        src_stat = os.fstat(src_fd)
+        if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+            raise Refused(f"{gateway_env_path} changed underneath this run; refusing to copy it.")
+        data = os.read(src_fd, src_stat.st_size + 1)
+    finally:
+        os.close(src_fd)
+
+    dest_fd = os.open(bosun_home_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in GATEWAY_ENV_REL.parts[:-1]:
+            next_fd = _mkdir_under(dest_fd, part, DIR_MODE.get(part, 0o700), bosun_uid, bosun_gid)
+            os.close(dest_fd)
+            dest_fd = next_fd
+        leaf_fd = os.open(GATEWAY_ENV_REL.parts[-1],
+                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                          0o600, dir_fd=dest_fd)
+        try:
+            os.write(leaf_fd, data)
+            os.fchmod(leaf_fd, 0o600)
+            os.fchown(leaf_fd, bosun_uid, bosun_gid)
+        finally:
+            os.close(leaf_fd)
+    finally:
+        os.close(dest_fd)
+
+
+def operator_config_source_home(source_home_str: str, bosun_home_str: str,
+                                install_json: str = ae.DEFAULT_INSTALL_JSON) -> str:
+    """The home `_bosun`'s own operator config copy is taken from.
+
+    The operator-config step writes the fresh file per entity into the primary
+    entity's agents account. A `--from-account` source account may hold an
+    operator-run install's older file, or none at all, so prefer the primary
+    entity's own copy when there is a plain file there; fall back to the source
+    account's home when the primary has none.
+    """
+    primary = primary_agents_home(install_json)
+    if primary is not None and operator_config_pending(primary, bosun_home_str):
+        return primary
+    return source_home_str
+
+
+def from_account_pending(source_home_str: str, bosun_home_str: str,
+                         gateway_env_src: Path | None = None,
+                         operator_source_home: str | None = None) -> tuple[list[tuple[str, Path, Path]], bool, bool]:
+    """What a `--from-account` move still has to do: the subset of `FILES`
+    still under `source_home_str` and not yet at `_bosun`'s own home
+    (`planned_moves`'s own check — copy-or-move makes no difference to
+    whether something is pending), whether the operator config is still
+    pending, and whether the gateway env is. `operator_source_home` overrides
+    `source_home_str` as the operator config's source alone."""
+    pending = planned_moves(source_home_str, bosun_home_str)
+    operator_pending = operator_config_pending(operator_source_home or source_home_str, bosun_home_str)
+    gateway_pending = gateway_env_pending(gateway_env_source(source_home_str, gateway_env_src), bosun_home_str,
+                                          source_home_str)
+    return pending, operator_pending, gateway_pending
+
+
+def copy_one(agents_home: str, bosun_home_str: str, src_rel: Path, dst_rel: Path,
+             bosun_uid: int, bosun_gid: int) -> None:
+    """`move_one`'s own body, without the final `os.unlink` of the source:
+    every service migration under `--from-account` copies and leaves the
+    original where it was (the operator-run migration plan, "Going
+    back"), unlike the agents-path move above, which keeps
+    removing its originals."""
+    src_parent_fd = _opened_dir(agents_home, src_rel.parts[:-1])
+    try:
+        src_stat = os.lstat(src_rel.parts[-1], dir_fd=src_parent_fd)
+        if stat.S_ISLNK(src_stat.st_mode) or not stat.S_ISREG(src_stat.st_mode):
+            raise Refused(f"{Path(agents_home) / src_rel} changed underneath this run; "
+                          f"refusing to copy it.")
+        src_fd = os.open(src_rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_parent_fd)
+        try:
+            data = os.read(src_fd, src_stat.st_size + 1)
+        finally:
+            os.close(src_fd)
+
+        dest_fd = os.open(bosun_home_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in dst_rel.parts[:-1]:
+                next_fd = _mkdir_under(dest_fd, part, DIR_MODE.get(part, 0o700),
+                                       bosun_uid, bosun_gid)
+                os.close(dest_fd)
+                dest_fd = next_fd
+            leaf_fd = os.open(dst_rel.parts[-1],
+                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                              stat.S_IMODE(src_stat.st_mode), dir_fd=dest_fd)
+            try:
+                os.write(leaf_fd, data)
+                os.fchmod(leaf_fd, stat.S_IMODE(src_stat.st_mode))
+                os.fchown(leaf_fd, bosun_uid, bosun_gid)
+            finally:
+                os.close(leaf_fd)
+        finally:
+            os.close(dest_fd)
+    finally:
+        os.close(src_parent_fd)
+
+
+_migrate_library_account = None
+
+
+def mla():
+    """`bin/migrate-library-account`, loaded on first use rather than at
+    import — the same helper `bin/migrate-orient-account`'s own `mla()`
+    already loads its sibling under. Reused here for its generic
+    `--from-operator` record helpers (`write_from_operator_record`,
+    `read_from_operator_record`, `clear_from_operator_record`), none of
+    which name the Library anywhere in their own bodies."""
+    global _migrate_library_account
+    if _migrate_library_account is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "migrate_library_account_for_migrate_bosun_files", str(REPO / "bin" / "migrate-library-account"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        _migrate_library_account = module
+    return _migrate_library_account
+
+
+def already_moved_from_account(source_account: str, record_path: Path = FROM_ACCOUNT_RECORD) -> bool:
+    """Whether a `--from-account` move already completed for
+    `source_account`, per the record `migrate_bosun_from_account` itself
+    wrote on success (`write_from_operator_record`, reused through
+    `mla()`) — the same record `rollback_bosun_from_account` already reads.
+
+    `from_account_pending` recomputes what is still missing at `_bosun`'s
+    own home every time it is called, so a rerun after a later step failed
+    normally just copies whatever is not there yet rather than refusing;
+    this record lets a caller report the whole step done, by name, without
+    re-deriving that from file state, the same way
+    `bin/migrate-library-account` and `bin/migrate-orient-account` already
+    do for their own `--from-account`/`--from-operator` moves.
+
+    `mla().read_from_operator_record` trusts the record only when it is
+    root-owned, carries no group- or other-write bit, and is not a
+    symlink — the same checks it already applies when `--rollback` reads
+    it. `None` where there is no record at all, or where it names some
+    *other* source account, answers False.
+    """
+    record = mla().read_from_operator_record(path=record_path)
+    return record is not None and record.get("source_account") == source_account
+
+
+def archive_bosun_home_paths(bosun_home_str: str, names: list[Path], report=print) -> Path | None:
+    """Move every path in `names` (each relative to `bosun_home_str`) into a
+    dated folder beside it — "moves what each service account was given to
+    a dated folder in that same account" (the operator-run
+    migration plan, "Going back"). Returns the bundle path, or
+    `None` when nothing was found. A rename within one account's own home,
+    the same as `bin/migrate-orient-account`'s own
+    `archive_orient_home_paths`."""
+    suffix = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}"
+    bundle = Path(bosun_home_str) / f"from-account-rollback-{suffix}"
+    moved_any = False
+    for rel in names:
+        src = Path(bosun_home_str) / rel
+        if not os.path.lexists(src):
+            continue
+        dest = bundle / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dest)
+        moved_any = True
+    if not moved_any:
+        return None
+    report(f"{PROG}: archived {bosun_home_str}'s own --from-account files to {bundle}")
+    return bundle
+
+
+def migrate_bosun_from_account(source_account: str, source_home_str: str, bosun_home_str: str,
+                               bosun_ids: tuple[int, int], gateway_env_src: Path | None = None, *,
+                               bosun_name: str, platform: str, listener_pending: bool,
+                               operator_source_home: str | None = None, run=None,
+                               report=print, record_path: Path = FROM_ACCOUNT_RECORD) -> None:
+    """Copy the Bosun's three files, the operator config and the model
+    provider keys in `llm-gateway.env` from `source_home_str` — an
+    operator-run install, where Bosun's services run as the operator rather
+    than `agents` — into `_bosun`'s own home. Never deletes the source: see
+    `copy_one`'s own docstring. Records every relative path it copied, for
+    `rollback_bosun_from_account` to archive away from a fresh process.
+
+    On macOS, when `listener_pending` (the caller's own
+    `bosun_listener_dir_status_line` check), hands
+    `BOSUN_SERVER_LOCAL_LISTENER_DIR` from `source_account` to `bosun_name`
+    (`hand_bosun_listener_dir`) before any file is copied, so a refused
+    handover stops this call, with the mode's own message, before anything
+    else happens — a retry then recomputes everything from scratch rather
+    than finding the files already copied and writing a record with
+    nothing in it.
+
+    Restarts bosun-server, if it is already loaded
+    (`restart_bosun_server_if_loaded`), only at the very end, after every
+    copy and after the record is written, and only when this call handed
+    the listener directory over or copied something: a bosun-server
+    already running keeps whatever bind it had until restarted, so
+    restarting before the copies land risks it creating one of the same
+    files under `_bosun` first, which would make `planned_moves` see that
+    file as already there and skip copying the real one over it. If the
+    restart itself raises, the copies and the record are already in place;
+    the caller sees that exception and the operator still needs to restart
+    bosun-server by hand.
+
+    The record is written only when this call actually copied something —
+    never on a call that only handed the listener directory over, which
+    would otherwise overwrite an existing record with empty copy lists.
+    """
+    handed_over = False
+    if platform == "macos" and listener_pending:
+        hand_bosun_listener_dir(source_account, bosun_name, run=run)
+        report(f"{PROG}: handed {BOSUN_SERVER_LOCAL_LISTENER_DIR} from {source_account} to {bosun_name}")
+        handed_over = True
+    operator_source = operator_source_home or source_home_str
+    pending, operator_pending, gateway_pending = from_account_pending(
+        source_home_str, bosun_home_str, gateway_env_src, operator_source)
+    copied_rel: list[str] = []
+    # The absolute source path each entry was copied from — never recomputed
+    # from `copied_rel` alone, since a custom `--gateway-env` makes the live
+    # `llm-gateway.env` a path outside `source_home_str` that
+    # `GATEWAY_ENV_REL` alone cannot name. Named so `--retire-operator
+    # --delete-originals` (the operator-run migration plan, Slice 4) knows
+    # exactly which of the retiring operator's own files this move copied,
+    # without guessing one back from a destination-relative name. Only files
+    # copied from the retiring operator's own home belong here: the operator
+    # config taken from the primary entity's agents account is that account's
+    # live file, which `--from-account` copies and never moves, so deleting it
+    # would break the account that still reads it.
+    copied_sources: list[str] = []
+    for _label, src_rel, dst_rel in pending:
+        copy_one(source_home_str, bosun_home_str, src_rel, dst_rel, *bosun_ids)
+        copied_rel.append(str(dst_rel))
+        copied_sources.append(str(Path(source_home_str) / src_rel))
+        report(f"{PROG}: copied {Path(source_home_str) / src_rel} to {Path(bosun_home_str) / dst_rel}")
+    if operator_pending:
+        copy_operator_config(operator_source, bosun_home_str, *bosun_ids)
+        copied_rel.append(str(OPERATOR_CONFIG_REL))
+        if os.path.normpath(operator_source) == os.path.normpath(source_home_str):
+            copied_sources.append(str(Path(operator_source) / OPERATOR_CONFIG_REL))
+        report(f"{PROG}: copied {OPERATOR_CONFIG_REL} from {operator_source}'s own home to _bosun's")
+    if gateway_pending:
+        gateway_env_path = gateway_env_source(source_home_str, gateway_env_src)
+        copy_gateway_env(gateway_env_path, bosun_home_str, *bosun_ids, source_home_str=source_home_str)
+        copied_rel.append(str(GATEWAY_ENV_REL))
+        copied_sources.append(str(gateway_env_path))
+        report(f"{PROG}: copied {gateway_env_path} to _bosun's own {GATEWAY_ENV_REL}, "
+              f"carrying its model provider keys forward")
+    if pending or operator_pending or gateway_pending:
+        mla().write_from_operator_record(
+            {"source_account": source_account, "source_home": source_home_str, "copied": copied_rel,
+             "copied_sources": copied_sources},
+            path=record_path)
+    if platform == "macos" and (handed_over or pending or operator_pending or gateway_pending):
+        if restart_bosun_server_if_loaded(platform, run=run):
+            report(f"{PROG}: restarted bosun-server so it binds its local listener under {bosun_name}")
+
+
+def rollback_bosun_from_account(bosun_home_str: str, bosun_name: str, platform: str, *, run=None,
+                                report=print, record_path: Path = FROM_ACCOUNT_RECORD) -> None:
+    """Reverse a `--from-account` move, from a fresh process: archive away
+    whatever `_bosun` was given, reading only `record_path` and `_bosun`'s
+    own account. The source's own files were never touched (`copy_one`
+    never deletes them), so there is nothing to give back on that side.
+
+    The document service's socket directory is deliberately left owned by
+    `_bosun`: the forward `--from-account` run creates it without a
+    `migrate_from_uid`, so handing it back to `agents` the way
+    `reinstate_document_socket_dir` does for `--retire-bosun-jobs` would
+    make the next forward run refuse it. Left as `_bosun`'s own, that next
+    run finds it already correct and does nothing.
+
+    `BOSUN_SERVER_LOCAL_LISTENER_DIR`, on macOS, is handed back the other
+    way — from `bosun_name` to the record's own `source_account` — through
+    the same `install-individuator --bosun-listener-dir-only --from-
+    account` mode, with the two accounts swapped. Never restarts
+    bosun-server here, and never calls launchctl at all: bosun-server runs
+    as `_bosun`, and once the directory belongs to `source_account` again
+    at mode 0755, `_bosun` cannot bind in it, so a kickstart here would
+    break the listener. If bosun-server is still loaded as `_bosun` after
+    this call, it cannot bind its listener until a forward run hands the
+    directory back to `_bosun`, copies the files and restarts it."""
+    record = mla().read_from_operator_record(path=record_path)
+    if record is None:
+        raise Refused(f"no record at {record_path} — nothing to undo. If _bosun's files were "
+                      f"copied by hand, archive them yourself.")
+    archive_bosun_home_paths(bosun_home_str, [Path(p) for p in (record.get("copied") or [])],
+                             report=report)
+    source_account = record.get("source_account")
+    if platform == "macos" and source_account:
+        hand_bosun_listener_dir(bosun_name, source_account, run=run)
+        report(f"{PROG}: handed {BOSUN_SERVER_LOCAL_LISTENER_DIR} back from {bosun_name} to {source_account}")
+    mla().clear_from_operator_record(path=record_path)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Move the Bosun's own files from agents' home to _bosun's.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode_group.add_argument("--check", action="store_true", help="report only; 1 if anything is still pending")
+    mode_group.add_argument("--status", action="store_true", help="the same report, changing nothing")
+    parser.add_argument("--agents-home", help="agents' own home (default: read from the directory service)")
+    parser.add_argument("--operator", help="the operator account (default: $SUDO_USER)")
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON,
+                        help="the install's own record, for its entities list (default: %(default)s)")
+    parser.add_argument("--retire-bosun-jobs", action="store_true",
+                        help="stop and remove the units of com.convivy.bosun-server, "
+                             "com.convivy.kb-document-api and each entity's gateway-spend "
+                             "service, and hand the document "
+                             "service's socket directory back to agents if it is still "
+                             "_bosun's own, for a rollback onto a release with no _bosun shape; "
+                             "moves no file. Combined with --dry-run/--check/--status, reports "
+                             "rather than acts: 1 if any of those units, or the socket directory, is "
+                             "still _bosun's own")
+    parser.add_argument("--from-account", metavar="ACCOUNT",
+                        help="copy the Bosun's three files, the operator config and the model "
+                             "provider keys in llm-gateway.env from an operator-run install, "
+                             "where they sit under ACCOUNT rather than agents, into _bosun's "
+                             "own home. Never deletes ACCOUNT's own copies. On macOS, also hands "
+                             "the bosun-server local listener directory (/var/db/bosun) from "
+                             "ACCOUNT to _bosun, and restarts bosun-server if it is loaded.")
+    parser.add_argument("--gateway-env", type=Path, metavar="PATH",
+                        help="ACCOUNT's own llm-gateway.env (default: the gateway environment file "
+                             "under --from-account's own .config); only with --from-account")
+    parser.add_argument("--rollback", action="store_true",
+                        help="reverse a --from-account move, from a fresh process; needs "
+                             "--from-account too, naming the account the files were copied from")
+    args = parser.parse_args(argv)
+    mode = "dry-run" if args.dry_run else "check" if args.check else "status" if args.status else None
+
+    if args.rollback and not args.from_account:
+        print(f"{PROG}: --rollback needs --from-account ACCOUNT, naming the account _bosun's "
+              f"files were copied from. Nothing was changed.", file=sys.stderr)
+        return 2
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to read agents' own home and write "
+              f"into _bosun's. Nothing was moved.", file=sys.stderr)
+        return 2
+
+    if args.from_account:
+        platform = platform_name()
+        bosun_name = bosun_account_name(platform)
+        bosun_home_str = account_home(bosun_name)
+        if bosun_home_str is None:
+            print(f"{PROG}: no `{bosun_name}` account on this machine — nothing to move.")
+            return 0
+        if args.rollback:
+            try:
+                rollback_bosun_from_account(bosun_home_str, bosun_name, platform)
+            except Refused as exc:
+                print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+                return 2
+            return 0
+        source_home_str = account_home(args.from_account)
+        if source_home_str is None:
+            print(f"{PROG}: no {args.from_account} account on this machine — nothing to move.")
+            return 0
+        # The record this move itself wrote on success, not re-derived file
+        # state, is what says the whole step is already done — see
+        # already_moved_from_account's own docstring. Checked before
+        # from_account_pending() ever reads the source, so a record that
+        # says done is believed outright, never second-guessed against
+        # file state that a later, unrelated change under the source
+        # account could otherwise make from_account_pending refuse on.
+        moved = already_moved_from_account(args.from_account)
+        if moved:
+            operator_source_home = None
+            pending, operator_pending, gateway_pending = [], False, False
+        else:
+            try:
+                operator_source_home = operator_config_source_home(
+                    source_home_str, bosun_home_str, args.install_json)
+                pending, operator_pending, gateway_pending = from_account_pending(
+                    source_home_str, bosun_home_str, args.gateway_env, operator_source_home)
+            except Refused as exc:
+                print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+                return 2
+        why_not = (f"_bosun already moved from {args.from_account}" if moved
+                   else f"_bosun already has everything from {args.from_account}")
+        bosun_ids = account_ids(bosun_name)
+        assert bosun_ids is not None  # just resolved by name above
+        socket_problem = document_socket_dir_status(bosun_ids[0])
+        listener_text, listener_pending = (None, False)
+        if platform == "macos":
+            source_ids = account_ids(args.from_account)
+            listener_text, listener_pending = bosun_listener_dir_status_line(
+                args.from_account, source_ids[0] if source_ids is not None else None,
+                bosun_name, bosun_ids[0])
+        if mode in ("dry-run", "check", "status"):
+            # The key answers when stand-up-backend has written it; otherwise
+            # the primary account's checkout is read, then the source's.
+            try:
+                individuator_pending, builder_root_pending = settle_bosun_github_origin(
+                    bosun_name, bosun_home_str, bosun_ids, platform, args.install_json,
+                    from_account=args.from_account, mode=mode)
+            except Refused as exc:
+                print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+                return 2
+            anything_pending = (pending or operator_pending or gateway_pending
+                                or individuator_pending or builder_root_pending or listener_pending)
+            if anything_pending:
+                described = ", ".join(str(dst) for _label, _src, dst in pending)
+                print(f"{PROG}: still pending from {args.from_account}: "
+                      f"{described or 'nothing of the three files'}"
+                      f"{', the operator config' if operator_pending else ''}"
+                      f"{', llm-gateway.env' if gateway_pending else ''}"
+                      f"{', the Individuator admission' if individuator_pending else ''}"
+                      f"{', its own Builder root' if builder_root_pending else ''}"
+                      f"{', the bosun-server local listener directory' if listener_pending else ''}")
+            else:
+                print(f"{PROG}: nothing pending — {why_not}")
+            if socket_problem is not None:
+                print(f"{PROG}: {socket_problem}")
+            if listener_text is not None:
+                print(f"{PROG}: {listener_text}")
+            if mode == "dry-run":
+                return 0
+            return 1 if (anything_pending or socket_problem is not None) else 0
+        if not (pending or operator_pending or gateway_pending or listener_pending):
+            print(f"{PROG}: nothing to move — {why_not}")
+        else:
+            try:
+                migrate_bosun_from_account(args.from_account, source_home_str, bosun_home_str, bosun_ids,
+                                           args.gateway_env, bosun_name=bosun_name, platform=platform,
+                                           listener_pending=listener_pending,
+                                           operator_source_home=operator_source_home)
+            except Refused as exc:
+                print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+                return 2
+        try:
+            settle_bosun_github_origin(bosun_name, bosun_home_str, bosun_ids, platform,
+                                       args.install_json, from_account=args.from_account,
+                                       mode=None)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        if account_ids(orient_account_name()) is not None:
+            try:
+                orient_group = ensure_document_socket_dir(bosun_ids[0])
+            except moa().Refused as exc:
+                print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+                return 2
+            if orient_group is not None:
+                print(f"{PROG}: {moa().KB_DOCUMENT_SOCKET_DIR} is owned by {bosun_name}:{orient_group}, mode 2750")
+        return 0
+
+    if args.retire_bosun_jobs:
+        platform = platform_name()
+        try:
+            entities = ae.read_entities(args.install_json)
+        except ae.EntitiesInvalid as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        bosun_ids = account_ids(bosun_account_name(platform)) if platform == "macos" else None
+        socket_owner = document_socket_dir_owner() if bosun_ids is not None else None
+        socket_pending = socket_owner is not None and bosun_ids is not None and socket_owner == bosun_ids[0]
+        if mode in ("dry-run", "check", "status"):
+            problems = bosun_jobs_retired_problems(platform, entities)
+            if problems:
+                print("\n".join(f"{PROG}: {p}" for p in problems))
+            else:
+                print(f"{PROG}: none of {BOSUN_SERVER_LABEL}, {KB_DOCUMENT_API_LABEL} or "
+                      f"gateway-spend-api's own label is a leftover from _bosun")
+            if socket_owner is not None:
+                print(f"{PROG}: {document_socket_dir_handback_message(socket_owner, bosun_ids[0], platform)}")
+            if mode == "dry-run":
+                return 0
+            return 1 if (problems or socket_pending) else 0
+        removed = retire_bosun_jobs(platform, entities)
+        if removed:
+            print("\n".join(f"retired {path}" for path in removed))
+        else:
+            print(f"{PROG}: none of {BOSUN_SERVER_LABEL}, {KB_DOCUMENT_API_LABEL} or "
+                  f"gateway-spend-api's own label had a unit file to remove")
+        if socket_pending:
+            agents_ids = account_ids(AGENTS)
+            orient_ids = account_ids(orient_account_name(platform))
+            if agents_ids is not None and orient_ids is not None:
+                reinstated = reinstate_document_socket_dir(bosun_ids[0], agents_ids[0], orient_ids[1])
+                if reinstated is not None:
+                    print(f"{PROG}: {reinstated}")
+        elif socket_owner is not None:
+            print(f"{PROG}: {document_socket_dir_handback_message(socket_owner, bosun_ids[0], platform)}")
+        return 0
+
+    # The literal `agents` account, for the three files above alone — a
+    # multi-entity install never has one, and `FILES`' own moves are left
+    # exactly as they are there (none of the three is ever a multi-entity
+    # account's own file).
+    agents_home_str = args.agents_home or account_home(AGENTS)
+
+    bosun_name = bosun_account_name()
+    bosun_home_str = account_home(bosun_name)
+    if bosun_home_str is None:
+        print(f"{PROG}: no `{bosun_name}` account on this machine — nothing to move. Either "
+              f"this is the single-account shape, where the Bosun's services run as the "
+              f"operator, or `_bosun` has not been provisioned yet.")
+        return 0
+
+    try:
+        operator = resolved_operator(args.operator)
+        refusal = library_kb_guard(operator, install_json=args.install_json)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    if refusal is not None:
+        print(f"{PROG}: refusing — {refusal}", file=sys.stderr)
+        return 2
+
+    pending: list[tuple[str, Path, Path]] = []
+    if agents_home_str is not None:
+        try:
+            pending = planned_moves(agents_home_str, bosun_home_str)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+
+    # The operator config's own source: the literal `agents` account when
+    # there is one, the first entity's own `<entity>-agents` otherwise — see
+    # `primary_agents_home`. Unlike the three files above, this step still
+    # runs on a multi-entity install.
+    try:
+        operator_home_str = agents_home_str or primary_agents_home(args.install_json)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    try:
+        operator_pending = (
+            operator_home_str is not None
+            and operator_config_pending(operator_home_str, bosun_home_str)
+        )
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+
+    bosun_ids = account_ids(bosun_name)
+    assert bosun_ids is not None  # just resolved by name above
+    agents_ids = account_ids(AGENTS)
+    socket_dir_missing = (
+        account_ids(orient_account_name()) is not None
+        and not Path(moa().KB_DOCUMENT_SOCKET_DIR).is_dir()
+    )
+    old_document_service_live = pre_bosun_document_service_plist() is not None
+
+    # On a GitHub knowledge origin, admit `_bosun`/`bosun` to the root
+    # Individuator and record its own Builder root, so its own
+    # `agentctl kb sync` has a place to clone the knowledge repository into.
+    # install.json's knowledge_repo key answers when present; where it is
+    # absent the primary entity's own agents account's checkout is read —
+    # never on a local origin, where there is nothing for the Bosun's own
+    # clone to read from GitHub.
+    platform = platform_name()
+    try:
+        individuator_pending, builder_root_pending = settle_bosun_github_origin(
+            bosun_name, bosun_home_str, bosun_ids, platform, args.install_json,
+            mode=mode)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+
+    if mode in ("dry-run", "check", "status"):
+        if pending:
+            described = ", ".join(
+                f"{Path(agents_home_str) / src} -> {Path(bosun_home_str) / dst}"
+                for _label, src, dst in pending
+            )
+            print(f"{PROG}: {len(pending)} file(s) still under agents' home: {described}")
+        else:
+            print(f"{PROG}: nothing is left under agents' own home")
+        if operator_pending:
+            print(f"{PROG}: {bosun_name} has no copy of the operator config yet "
+                  f"({OPERATOR_CONFIG_REL})")
+        if socket_dir_missing:
+            print(f"{PROG}: {moa().KB_DOCUMENT_SOCKET_DIR} does not exist yet")
+        if old_document_service_live:
+            print(f"{PROG}: the pre-0113 document service LaunchDaemon is still live under "
+                  f"agents; a real run retires it before install-jobs renders its own")
+        if mode == "dry-run":
+            return 0
+        return 1 if (pending or operator_pending or socket_dir_missing or old_document_service_live
+                     or individuator_pending or builder_root_pending) else 0
+
+    if old_document_service_live:
+        retire_pre_bosun_document_service()
+        print(f"{PROG}: retired the pre-0113 document service LaunchDaemon, still live under "
+              f"agents, so install-jobs places its own under _bosun")
+
+    if account_ids(orient_account_name()) is not None:
+        try:
+            orient_group = ensure_document_socket_dir(bosun_ids[0], agents_ids[0] if agents_ids else None)
+        except moa().Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        if orient_group is not None:
+            print(f"{PROG}: {moa().KB_DOCUMENT_SOCKET_DIR} is owned by {bosun_name}:{orient_group}, mode 2750")
+
+    operator_copied = False
+    if operator_pending:
+        try:
+            copy_operator_config(operator_home_str, bosun_home_str, bosun_ids[0], bosun_ids[1])
+        except (Refused, OSError) as exc:
+            print(f"{PROG}: refusing — copying {OPERATOR_CONFIG_REL} to {bosun_name}'s home "
+                  f"failed: {exc}. Nothing else was skipped because of it.", file=sys.stderr)
+            return 2
+        operator_copied = True
+        print(f"{PROG}: copied {OPERATOR_CONFIG_REL} from agents' own home to {bosun_name}'s, "
+              f"mode 0600")
+
+    if not pending:
+        if not operator_copied:
+            print(f"{PROG}: nothing to move — none of the three files is still under agents' own home")
+        return 0
+
+    moved = []
+    for _label, src_rel, dst_rel in pending:
+        destination = Path(bosun_home_str) / dst_rel
+        try:
+            move_one(agents_home_str, bosun_home_str, src_rel, dst_rel, bosun_ids[0], bosun_ids[1])
+        except (Refused, OSError) as exc:
+            print(f"{PROG}: refusing — moving {Path(agents_home_str) / src_rel} to "
+                  f"{destination} failed: {exc}. {len(moved)} file(s) already moved: "
+                  f"{', '.join(moved) or 'none'}.", file=sys.stderr)
+            return 2
+        moved.append(str(destination))
+
+    print("\n".join(f"moved {dst}" for dst in moved))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

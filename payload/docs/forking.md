@@ -37,12 +37,12 @@ git's vocabulary throughout.
 
 ## Which repositories to fork
 
-Builder is five repositories: `shipwright`, `agent-platform`, `library`, `convivy-orient` and
-`write-better`. There are two good ways to use Builder. Use it as it is, and ask for the features
-you want. Or fork all five and build your own system from them: once you change one repository you
-are developing Builder, and the changes you want will reach across all five. The install
-looks for all five side by side in one folder, meaning five folders next to each other inside one
-parent folder, and it does not care which of them are forks.
+Builder is six repositories: `shipwright`, `agent-platform`, `library`, `convivy-orient`,
+`convivy-deck` and `write-better`. There are two good ways to use Builder. Use it as it is, and ask
+for the features you want. Or fork all six and build your own system from them: once you change one
+repository you are developing Builder, and the changes you want will reach across all six. The
+install looks for all six side by side in one folder, meaning six folders next to each other inside
+one parent folder, and it does not care which of them are forks.
 
 **Fork `shipwright` from a release.** A release of `shipwright` carries two files at its root that a
 clone of its source repository does not: `release.json`, which names the release and the commit of
@@ -59,7 +59,7 @@ not set`, because the newer Library needs a setting the older job declaration di
 
 Clone each fork, and each repository you did not fork, into one folder. In the commands below,
 replace each `<...>` with that repository's address, and note that `~/src` is a folder named `src`
-in your home folder. This example forks two repositories and takes the other three from Builder:
+in your home folder. This example forks two repositories and takes the other four from Builder:
 
 ```
 mkdir -p ~/src && cd ~/src
@@ -67,6 +67,7 @@ git clone <your fork of shipwright> shipwright
 git clone <your fork of agent-platform> agent-platform
 git clone <Builder's library> library
 git clone <Builder's convivy-orient> convivy-orient
+git clone <Builder's convivy-deck> convivy-deck
 git clone <Builder's write-better> write-better
 ```
 
@@ -172,10 +173,10 @@ python3 ~/.claude/skills/take-upstream/upstream.py apply 0.9.1/the-glossary-says
 
 It makes one branch per change, `upstream/0.9.1-the-glossary-says-where-each-entry-leads` here,
 built from `main` with one commit carrying the change's What and Why. Your working tree, which is the
-files as they sit in your folder, and your current branch are left as they were. Add `--open-prs`
-when your fork is on GitHub and `gh`, GitHub's command-line program, is signed in, and
-each branch is pushed and gets a pull request of its own, so every change goes through your fork's
-review. Without it, merge the branch the way your fork takes any change.
+files as they sit in your folder, and your current branch are left as they were. The branch is only
+made locally; push it and open its pull request yourself, so the change goes through your fork's
+review like any other: `git push origin upstream/0.9.1-the-glossary-says-where-each-entry-leads`,
+then open a pull request from that branch on your fork's GitHub page.
 
 ### Merge a conflicting change by hand
 

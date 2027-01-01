@@ -6,7 +6,27 @@
 #     curl -fsSL https://convivybuilder.org/install.sh | sh -s -- --shape three
 #     sh bin/builder-install [--role server|laptop] [--shape single|two|three]
 #         [--src-dir DIR] [--release vX.Y.Z] [--no-github-app]
+#         [--github-app-port N] [--github-owner LOGIN]
+#         [--permission-mode auto|default|acceptEdits|bypassPermissions]
+#         [--remote-control on|off]
 #     sh bin/builder-install --verify vX.Y.Z [--manifest FILE] [--src-dir DIR]
+#     sh bin/builder-install --update --shape single|two|three
+#         [--release vX.Y.Z] [--plan] [--src-dir DIR]
+#
+# WHY --update RUNS THE INSTALLED builder-update RATHER THAN DOING ANYTHING
+# ITSELF. An install's own copy of builder-update already fetches the target
+# release, verifies it against the INSTALLED release's own release-signers,
+# and hands off to the target release's own copy, the same way a normal
+# install here hands off to installers it has just cloned. This only finds
+# that installed copy — on the single-account shape, the operator's own
+# linked command or clone; on the two- and three-account shapes, the
+# administrator's own shipwright clone, never a file under the agents
+# account's home, because link-commands links builder-update into the agents
+# account's own home on those shapes, and the administrator never runs code
+# from there — and runs it with --shape, --release and --plan passed
+# through. --shape is required: this never guesses a shape, because
+# guessing wrongly here would run the single-account shape's update path on
+# a two- or three-account machine, or back out of a confirmed one.
 #
 # WHY POSIX sh. `curl ... | sh` has to work on whatever shell Debian, Ubuntu
 # and macOS each run as `/bin/sh`, before anything else is known to be on the
@@ -69,6 +89,16 @@ set -eu
 # exact text tools/build-site.py rewrites.
 main() {
 
+# **EXPLICIT, NEVER THE INHERITED LOGIN UMASK.** On Ubuntu 24.04,
+# USERGROUPS_ENAB and pam_umask give every account's login session umask
+# 0002, so a clone made directly by this shell — the operator's own, on
+# every shape, and the only one on the single-account shape — would come
+# out group-writable, which install-backend's source_problem refuses to
+# trust. This governs only what this shell creates itself; a command run
+# through `sudo -u` gets a fresh PAM session that resets it again, so each
+# of those sets its own umask 022 separately.
+umask 022
+
 # The installers are Python run from the clones; keep their caches out of them.
 PYTHONDONTWRITEBYTECODE=1
 export PYTHONDONTWRITEBYTECODE
@@ -104,11 +134,44 @@ TRUST_NAMESPACE=builder-release
 
 ROLE=server
 SHAPE=single
+# Root's interpreter on a Mac for the three-account shape, the one
+# install-privileged and stand-up-backend pin for root there; stand-up-backend
+# also builds the agents account's venvs with it.
+MAC_ROOT_PYTHON3=/opt/homebrew/bin/python3.11
 SRC_DIR="${HOME:-}/src"
 RELEASE=""
 VERIFY_VERSION=""
 MANIFEST_PATH=""
+# A durable copy of the manifest the most recent successful verify_release
+# call checked, made before that call's own cleanup removes a fetched
+# manifest (see verify_release_cleanup); kept so install-deck can be handed
+# the path to a manifest a verifier OUTSIDE its own clone has already
+# checked, since a verifier is never read from the clone it checks, never
+# re-fetching or re-verifying it
+# itself. Removed once install-deck has run.
+VERIFIED_MANIFEST_PATH=""
 NO_GITHUB_APP=no
+GITHUB_APP_PORT=""
+GITHUB_OWNER=""
+# This machine's own name for its certificate ceremony with the Library
+# (--shape two and --shape three alone); empty until resolved below, either
+# from --machine-name or derived from the hostname the same way
+# install-individuator derives its own default.
+MACHINE_NAME=""
+PERMISSION_MODE=""
+REMOTE_CONTROL=""
+UPDATE=no
+PLAN=no
+# The GitHub repository (owner/name) to clone Builder's knowledge checkout
+# from, before install-payload runs; empty means a fresh install gets
+# install-payload's own local one, as before.
+KNOWLEDGE_REPO=""
+# Tracked separately from ROLE and SHAPE themselves, which already default to
+# "server" and "single" for a fresh install: --update needs to tell "single
+# because it was typed" from "single because nothing was typed", since only
+# the first is a real answer to which shape a machine runs.
+ROLE_EXPLICIT=no
+SHAPE_EXPLICIT=no
 # The organisation every repository is cloned from, read off REPOS_BASE
 # rather than written a second time, for install-privileged's --org.
 ORG=${REPOS_BASE##*/}
@@ -124,26 +187,66 @@ die() {
 usage() {
     cat <<EOF
 usage: $PROG [--role server|laptop] [--shape single|two|three] [--src-dir DIR]
-       $PROG [--release vX.Y.Z]
+       $PROG [--release vX.Y.Z] [--knowledge-repo OWNER/NAME]
        $PROG --verify vX.Y.Z [--manifest FILE] [--src-dir DIR]
+       $PROG --update --shape single|two|three [--release vX.Y.Z] [--plan]
+             [--src-dir DIR]
 
   --role server     install Builder's backend here (default)
   --role laptop     install Deck here, to work from
   --shape single    one account, this one, with no administrator (default)
-  --shape two       not built yet in this release
-  --shape three     the agents and reviewers accounts and a root-owned
-                    privileged half; needs administrator rights on a
-                    supported server platform (see supported-setups.md)
+  --shape two       the operator plus an \`agents\` account, with reviews
+                    running as \`agents\`, which are advice the operator
+                    reads; needs administrator rights on a supported server
+                    platform (see supported-setups.md)
+  --shape three     an agents/reviewers account pair per entity and a
+                    root-owned privileged half; needs administrator rights
+                    on a supported server platform (see supported-setups.md)
   --src-dir DIR     clone the six repositories into DIR (default ~/src)
   --release vX.Y.Z  the release to install, when this copy carries none
+  --knowledge-repo OWNER/NAME
+                    clone Builder's knowledge repository from this GitHub
+                    repository before install-payload runs, as the account
+                    whose checkout it is, rather than leaving install-payload
+                    to create a local one. A checkout already there is left
+                    alone when its origin already names OWNER/NAME, and
+                    refused, naming both, when it names a different
+                    repository or a local path. Fresh-install only; refused
+                    together with --update.
   --no-github-app   on a server install, skip creating the operator's
                     GitHub App; connecting-github.md shows how to create
                     it by hand later
+  --github-app-port N
+                    serve the GitHub App step's page on 127.0.0.1:N rather
+                    than any free port, so a tool driving this install over
+                    ssh can forward that port before the step starts
+  --github-owner LOGIN
+                    on \`--shape two\`, the GitHub organisation or user that
+                    owns the agents' App and the crews' repositories; needed
+                    only when that is not already recorded beside the App's
+                    key (an App created by hand before this option existed)
+  --machine-name NAME
+                    on \`--shape two\` and \`--shape three\`, this machine's own
+                    name for its certificate ceremony with the Library
+                    (lowercase letters, digits and hyphens, starting with a
+                    letter or digit, at most 64 characters); default: the
+                    lowercased short hostname, with every other character
+                    mapped to a hyphen
+  --permission-mode auto|default|acceptEdits|bypassPermissions
+                    which permission mode crew sessions run in (default
+                    auto); with a terminal and this unset, asks
+  --remote-control on|off
+                    whether crew sessions start with remote control
+                    (default off); with a terminal and this unset, asks
   --verify vX.Y.Z   check a signed release manifest and this machine's
                     clones against it; installs nothing
   --manifest FILE   the release manifest --verify reads, with FILE.sig
                     beside it, for an offline check; omitted, --verify
                     fetches both from $SITE_BASE
+  --update          hand off to the installed release's own builder-update,
+                    which moves an install already here to a later release;
+                    installs nothing by itself. --shape is required, and
+                    --release and --plan, when given, are passed through.
 EOF
 }
 
@@ -183,6 +286,303 @@ have_dev_tool() {
     xcode-select -p >/dev/null 2>&1
 }
 
+# `--shape two`'s GitHub App route, where an App's key is read only by the
+# root Individuator: the Individuator's own config at $1 is root-owned, mode 600, so this reads it
+# as root through sudo into a temp file this process owns, then parses that
+# copy with this run's own $PYTHON3 — never a second sudo'd interpreter.
+# Prints the $2-named entry's ("bosun" or "library") app_id, or nothing when
+# the file cannot be read (not installed yet), is not valid JSON, or
+# carries no such entry.
+individuator_app_id() {
+    IAI_CONFIG_PATH=$1
+    IAI_ENTRY_NAME=$2
+    IAI_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-individuator-config.XXXXXX")
+    if sudo cat "$IAI_CONFIG_PATH" >"$IAI_TMP" 2>/dev/null; then
+        "$PYTHON3" -I -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1]) as f:
+        config = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+for app in config.get("github_apps") or []:
+    if isinstance(app, dict) and app.get("name") == sys.argv[2]:
+        app_id = app.get("app_id")
+        if app_id is not None:
+            print(app_id)
+        break
+' "$IAI_TMP" "$IAI_ENTRY_NAME"
+    fi
+    rm -f "$IAI_TMP"
+}
+
+# Like individuator_app_id, but prints the whole JSON object for the
+# $2-named entry rather than only its app_id — so a config built for one
+# App's own install-individuator call can carry another App's entry forward
+# unchanged: --github-apps-config replaces the daemon's github_apps
+# wholesale, so every entry that should survive has to be in the file a
+# call hands it, not only the one that call is creating or registering.
+individuator_entry_json() {
+    IEJ_CONFIG_PATH=$1
+    IEJ_ENTRY_NAME=$2
+    IEJ_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-individuator-config.XXXXXX")
+    if sudo cat "$IEJ_CONFIG_PATH" >"$IEJ_TMP" 2>/dev/null; then
+        "$PYTHON3" -I -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1]) as f:
+        config = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+for app in config.get("github_apps") or []:
+    if isinstance(app, dict) and app.get("name") == sys.argv[2]:
+        print(json.dumps(app))
+        break
+' "$IEJ_TMP" "$IEJ_ENTRY_NAME"
+    fi
+    rm -f "$IEJ_TMP"
+}
+
+# Like individuator_app_id, but reads the root Individuator's own config's
+# operator_accounts list (platform decision 0122) and prints "yes" when $2
+# already appears in it, "no" otherwise -- including when the file cannot be
+# read (not installed yet). Lets a rerun tell an already-admitted steward
+# account from one install.json has just started naming.
+individuator_admits_operator_account() {
+    IAOA_CONFIG_PATH=$1
+    IAOA_ACCOUNT=$2
+    IAOA_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-individuator-config.XXXXXX")
+    IAOA_RESULT=no
+    if sudo cat "$IAOA_CONFIG_PATH" >"$IAOA_TMP" 2>/dev/null; then
+        if "$PYTHON3" -I -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1]) as f:
+        config = json.load(f)
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if sys.argv[2] in (config.get("operator_accounts") or []) else 1)
+' "$IAOA_TMP" "$IAOA_ACCOUNT"; then
+            IAOA_RESULT=yes
+        fi
+    fi
+    rm -f "$IAOA_TMP"
+    printf '%s\n' "$IAOA_RESULT"
+}
+
+# Builds one entry of install-individuator's own --github-apps-config
+# format for the bosun App: no
+# `repositories` (it reaches any repository a caller names within
+# `owners`), `accounts` naming $3 (space-separated: every entity's agents
+# account on the three-account shape, the one agents account on the
+# two-account shape), and `verb_accounts` granting `_bosun` read and
+# kb-read and $4 (the operator's own account, or empty on a shape that
+# admits no operator account to the root Individuator) rulesets-read and
+# installation-status. $5 ("yes" on the three-account shape alone) also
+# admits `_library` to `read`: merge admission there mirrors a code
+# repository's own clone through the bosun entry, which the Library's own
+# App has no other way to reach. $1: the App's id. $2: the account the
+# entry trusts.
+bosun_entry_json() {
+    "$PYTHON3" -I -c '
+import json
+import sys
+
+app_id, owner, agents_accounts, operator_account, admit_library = sys.argv[1:6]
+read_accounts = ["_bosun"]
+if admit_library == "yes":
+    read_accounts.append("_library")
+verb_accounts = {
+    "read": read_accounts,
+    "kb-read": ["_bosun"],
+}
+if operator_account:
+    verb_accounts["rulesets-read"] = [operator_account]
+    verb_accounts["installation-status"] = [operator_account]
+print(json.dumps({
+    "name": "bosun",
+    "app_id": app_id,
+    "owners": [owner],
+    "accounts": agents_accounts.split(),
+    "verb_accounts": verb_accounts,
+}))
+' "$1" "$2" "$3" "$4" "$5"
+}
+
+# Builds one entry for the Library's own App: $1 its id, $2 the knowledge
+# repository's owner, $3 the knowledge repository's bare name, $4 the
+# agents account's name (space-separated: every entity's agents account
+# on the three-account shape, the one agents account on the two-account
+# shape). `repositories` holds `owner/name`: the root daemon compares
+# each mint request's full `owner/name` against this list, so a bare name
+# matches nothing and every Library mint is refused `repository_not_allowed`.
+# `accounts` admits the agents accounts to every verb of this App. `verb_accounts`
+# admits `_library`, which `accounts` leaves out, to `read` and `push` alone, for
+# its mirror reads and its person-signed saves. The knowledge repository's own
+# merge ruleset refuses a direct push to `main`, with the Library's App kept off
+# its bypass list; these grants are not what refuses it.
+library_entry_json() {
+    "$PYTHON3" -I -c '
+import json
+import sys
+
+app_id, owner, repo_name, agents_accounts = sys.argv[1:5]
+print(json.dumps({
+    "name": "library",
+    "app_id": app_id,
+    "owners": [owner],
+    "repositories": [owner + "/" + repo_name],
+    "accounts": agents_accounts.split(),
+    "verb_accounts": {
+        "read": ["_library"],
+        "push": ["_library"],
+    },
+}))
+' "$1" "$2" "$3" "$4"
+}
+
+# Writes $1 as a JSON array of every entry named afterward — each already
+# serialized JSON text, from bosun_entry_json/library_entry_json or read
+# back from the daemon's own config by individuator_entry_json.
+write_apps_config() {
+    WAC_OUT=$1
+    shift
+    "$PYTHON3" -I -c '
+import json
+import sys
+
+out_path = sys.argv[1]
+entries = [json.loads(a) for a in sys.argv[2:]]
+with open(out_path, "w") as f:
+    json.dump(entries, f)
+' "$WAC_OUT" "$@"
+}
+
+# True (exit 0) when $2 appears in any entry's `accounts` or `verb_accounts`
+# list in the --github-apps-config file $1 -- the same two lists
+# install-individuator's own validation reads before refusing an account
+# the call did not admit with --account. Read from the written file itself,
+# rather than from the conditions that put the account there, so a call's
+# --account flags can never fall out of step with the config it is paired
+# with.
+config_names_account() {
+    CNA_CONFIG_PATH=$1
+    CNA_ACCOUNT=$2
+    "$PYTHON3" -I -c '
+import json
+import sys
+
+config_path, account = sys.argv[1:3]
+with open(config_path) as f:
+    entries = json.load(f)
+for entry in entries:
+    if not isinstance(entry, dict):
+        continue
+    if account in (entry.get("accounts") or []):
+        sys.exit(0)
+    for verb_account_list in (entry.get("verb_accounts") or {}).values():
+        if account in verb_account_list:
+            sys.exit(0)
+sys.exit(1)
+' "$CNA_CONFIG_PATH" "$CNA_ACCOUNT"
+}
+
+# Prints the Library App's own bot login then its integer user id, two
+# lines, read from the bot-identity.json create-github-app --library left
+# beside its key. Exits non-zero, printing nothing, when the file is
+# missing or not shaped as expected; the caller checks that.
+library_bot_identity() {
+    "$PYTHON3" -I -c '
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    identity = json.load(f)
+login = identity["bot_login"]
+user_id = identity["bot_user_id"]
+if not isinstance(login, str) or not login or not isinstance(user_id, int):
+    sys.exit(1)
+print(login)
+print(user_id)
+' "$1"
+}
+
+# Best-effort secure erase of $1, then remove it; a no-op when it is already
+# gone. GNU shred ships on every Linux target this installs on; macOS has
+# no such binary, so there this overwrites the file's own bytes with zeros
+# before unlinking it rather than leaving them on disk for an undelete.
+shred_file() {
+    SHRED_TARGET=$1
+    [ -f "$SHRED_TARGET" ] || return 0
+    if command -v shred >/dev/null 2>&1; then
+        shred -u "$SHRED_TARGET" 2>/dev/null && return 0
+    fi
+    SHRED_SIZE=$(wc -c <"$SHRED_TARGET" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$SHRED_SIZE" in
+        ''|*[!0-9]*) ;;
+        0) ;;
+        *) dd if=/dev/zero "of=$SHRED_TARGET" bs=1 "count=$SHRED_SIZE" conv=notrunc >/dev/null 2>&1 || true ;;
+    esac
+    rm -f "$SHRED_TARGET"
+}
+
+# Sets AP_TREE to root's extracted agent-platform tree at the verified
+# commit, reusing install-privileged's copy at that path and extracting one
+# the same way when it is absent.
+ensure_agent_platform_tree() {
+    AP_SHA=$VERIFIED_AGENT_PLATFORM_COMMIT
+    AP_TREE="/opt/builder/src/agent-platform@$AP_SHA"
+    if [ -d "$AP_TREE" ]; then
+        echo "$PROG: reusing $AP_TREE for install-individuator"
+    else
+        BAD_AP_ENTRY=$(git -C "$SRC_DIR/agent-platform" ls-tree -r "$AP_SHA" | first_link_or_gitlink)
+        if [ -n "$BAD_AP_ENTRY" ]; then
+            die "agent-platform@$AP_SHA holds a symbolic link or a submodule (gitlink), which is refused before it is ever placed for root: $BAD_AP_ENTRY. Nothing was changed."
+        fi
+        echo "$PROG: placing agent-platform@$AP_SHA at $AP_TREE for install-individuator"
+        sudo mkdir -p "$AP_TREE" || die "could not create $AP_TREE as root"
+        git -C "$SRC_DIR/agent-platform" -c tar.umask=0022 archive "$AP_SHA" | sudo tar -x -C "$AP_TREE" \
+            || die "could not extract agent-platform@$AP_SHA into $AP_TREE"
+    fi
+}
+
+# Shreds $2, the operator's copy of the App key, only once the root
+# Individuator installed from the agent-platform tree $1 reports its
+# register socket up through `install-individuator --status`; refuses and
+# keeps the key otherwise. install-individuator's own exit 0 is never
+# trusted alone.
+shred_app_key_once_individuator_is_up() {
+    SAK_AP_TREE=$1
+    SAK_KEY=$2
+    INDIVIDUATOR_STATUS_POLL_SECONDS=${BUILDER_INDIVIDUATOR_STATUS_POLL_SECONDS:-1}
+    INDIVIDUATOR_STATUS_MAX_ATTEMPTS=${BUILDER_INDIVIDUATOR_STATUS_MAX_ATTEMPTS:-30}
+    INDIVIDUATOR_UP=no
+    INDIVIDUATOR_STATUS_TRY=0
+    while [ "$INDIVIDUATOR_STATUS_TRY" -lt "$INDIVIDUATOR_STATUS_MAX_ATTEMPTS" ]; do
+        INDIVIDUATOR_STATUS_OUTPUT=$(sudo "$SAK_AP_TREE/bin/install-individuator" --status 2>/dev/null) \
+            || INDIVIDUATOR_STATUS_OUTPUT=""
+        case "$INDIVIDUATOR_STATUS_OUTPUT" in
+            *'register_socket:'*'(present)'*)
+                INDIVIDUATOR_UP=yes
+                break
+                ;;
+        esac
+        INDIVIDUATOR_STATUS_TRY=$((INDIVIDUATOR_STATUS_TRY + 1))
+        [ "$INDIVIDUATOR_STATUS_TRY" -lt "$INDIVIDUATOR_STATUS_MAX_ATTEMPTS" ] \
+            && sleep "$INDIVIDUATOR_STATUS_POLL_SECONDS"
+    done
+    if [ "$INDIVIDUATOR_UP" != yes ]; then
+        die "the root Individuator did not report its register socket up after install-individuator finished; $SAK_KEY was not removed. See its own daemon log for why, then run this again."
+    fi
+    shred_file "$SAK_KEY"
+}
+
 # ---------------------------------------------------------------------------
 # --verify. Defined here, called once option parsing and platform detection
 # are done, and never reached by a normal install. See the WHY block near
@@ -198,22 +598,35 @@ sha256_of() {
 verify_clone() {
     # $1: a repository name, as it sits under $3. $2: the commit the manifest
     # names for it, or empty when the manifest named none. $3: the directory
-    # holding the clones to check.
+    # holding the clones to check. $4: the account that owns them, when not
+    # this one.
     CHECK_NAME=$1
     CHECK_WANT=$2
     CHECK_SRC_DIR=$3
+    CHECK_AS=${4:-}
     if [ -z "$CHECK_WANT" ]; then
         echo "$PROG: $CHECK_NAME: the manifest names no commit for it" >&2
         [ "$VERIFY_STATUS" -ge 1 ] || VERIFY_STATUS=1
         return
     fi
     CHECK_DIR="$CHECK_SRC_DIR/$CHECK_NAME"
-    if [ "$GIT_OK" != yes ] || [ ! -d "$CHECK_DIR/.git" ]; then
+    # ANOTHER ACCOUNT'S CLONE IS READ AS THAT ACCOUNT. git refuses to read a
+    # repository another user owns ("dubious ownership"), and a safe.directory
+    # exception would instead let that account's .git/config run commands as
+    # this one, which is what the refusal exists to stop.
+    if [ -n "$CHECK_AS" ]; then
+        CHECK_RUN="sudo -u $CHECK_AS -H"
+    else
+        CHECK_RUN=""
+    fi
+    # Another account's home may not be listable from this one, so its clone's
+    # existence is left to that account's own git read below.
+    if [ "$GIT_OK" != yes ] || { [ -z "$CHECK_AS" ] && [ ! -d "$CHECK_DIR/.git" ]; }; then
         printf '%s: %-16s could not check: no clone at %s\n' "$PROG" "$CHECK_NAME" "$CHECK_DIR"
         [ "$VERIFY_STATUS" -ge 1 ] || VERIFY_STATUS=3
         return
     fi
-    CHECK_HAVE=$(git -C "$CHECK_DIR" rev-parse HEAD 2>/dev/null) || CHECK_HAVE=""
+    CHECK_HAVE=$($CHECK_RUN git -C "$CHECK_DIR" rev-parse HEAD 2>/dev/null </dev/null) || CHECK_HAVE=""
     if [ -z "$CHECK_HAVE" ]; then
         printf '%s: %-16s could not check: could not read its commit\n' "$PROG" "$CHECK_NAME"
         [ "$VERIFY_STATUS" -ge 1 ] || VERIFY_STATUS=3
@@ -240,13 +653,50 @@ in_git_checkout() {
     done
 }
 
+verify_release_cleanup() {
+    # Called explicitly on every return path below, success and refusal
+    # alike, and kept as the EXIT trap only as a backstop for a signal
+    # that cuts this short. `SIGNERS_TMP` and `VERIFY_OUT` are always this
+    # call's own, remade fresh every time `verify_release` runs, so
+    # nothing later in this process needs the copy this call made once it
+    # returns.
+    #
+    # `MANIFEST_FETCH_DIR` is cleaned the same way, but only when THIS
+    # call is the one that fetched it (`MANIFEST_WAS_FETCHED=yes`):
+    # `MANIFEST_PATH` is reset alongside it, to the same "not fetched yet"
+    # state it started this call in, so a later call in this same process
+    # — the three-account shape's own second `verify_release`, for
+    # `agents`'s clones, which otherwise reuses the first call's already-
+    # fetched `MANIFEST_PATH` rather than fetching its own — fetches its
+    # own fresh copy instead of trying to read a path this call has just
+    # removed. A manifest given by hand (`--manifest`) is the caller's
+    # own and is never reset here, so later calls keep using it.
+    #
+    # Without this, the EXIT trap below only ever sees the LAST call's
+    # own temp paths: calling `verify_release` a second time reassigns
+    # the same global `SIGNERS_TMP`/`VERIFY_OUT`/`MANIFEST_FETCH_DIR`,
+    # orphaning whatever the first call created with nothing left to name
+    # it by. Measured on a Debian three-account install: the first call's
+    # `.builder-install-manifest.*` (the fetched manifest, its signature
+    # and the release archive), `.builder-install-signers.*` and
+    # `.builder-install-verify.*` all survived a clean exit 0.
+    rm -f "${SIGNERS_TMP:-}" "${VERIFY_OUT:-}"
+    if [ "${MANIFEST_WAS_FETCHED:-no}" = yes ]; then
+        [ -z "${MANIFEST_FETCH_DIR:-}" ] || rm -rf "${MANIFEST_FETCH_DIR:-}"
+        MANIFEST_FETCH_DIR=""
+        MANIFEST_PATH=""
+    fi
+}
+
 verify_release() {
     # $1: the release, as --verify or the main flow names it. $2: the
     # directory holding the clones to check, default $SRC_DIR — named
     # explicitly by the three-account shape's second call, to check the
-    # agents account's own clones rather than the operator's.
+    # agents account's own clones rather than the operator's. $3: the account
+    # that owns those clones, whose own git reads them.
     V=$1
     VERIFY_SRC_DIR=${2:-$SRC_DIR}
+    VERIFY_AS=${3:-}
     VV=${V#v}
     case "$VV" in
         *"
@@ -274,22 +724,26 @@ verify_release() {
     GIT_OK=no
     have_dev_tool git && GIT_OK=yes
 
-    # Every temporary path this function may create, cleaned up on return
-    # whichever way it returns.
+    # Every temporary path this function may create, cleaned up explicitly
+    # on every return path below; the trap is a backstop for a signal that
+    # cuts this short, never the primary cleanup (see
+    # verify_release_cleanup).
     SIGNERS_TMP=""
     VERIFY_OUT=""
     MANIFEST_FETCH_DIR=""
-    trap 'rm -f "${SIGNERS_TMP:-}" "${VERIFY_OUT:-}"; [ -z "${MANIFEST_FETCH_DIR:-}" ] || rm -rf "${MANIFEST_FETCH_DIR:-}"' EXIT
+    trap verify_release_cleanup EXIT
 
     # --manifest FILE takes a local copy, for an offline check; every route
     # that already has one on disk before calling --verify passes it.
     # Omitted, this fetches the release's manifest and its .sig from the
-    # site into MANIFEST_FETCH_DIR, removed by the trap above. A fetch that
-    # fails is "could not check", never a silent pass.
+    # site into MANIFEST_FETCH_DIR, removed explicitly below on every
+    # return path (see verify_release_cleanup). A fetch that fails is
+    # "could not check", never a silent pass.
     MANIFEST_WAS_FETCHED=no
     if [ -z "$MANIFEST_PATH" ]; then
         if ! command -v curl >/dev/null 2>&1; then
             echo "$PROG: could not check: no --manifest given, and curl is not on PATH to fetch one" >&2
+            verify_release_cleanup
             exit 3
         fi
         MANIFEST_FETCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.builder-install-manifest.XXXXXX")
@@ -298,6 +752,7 @@ verify_release() {
                 || ! curl -fsSL -o "$MANIFEST_FETCH_DIR/release-manifest.sig" "$MANIFEST_URL.sig"
         then
             echo "$PROG: could not check: could not fetch the $V release manifest from $SITE_BASE" >&2
+            verify_release_cleanup
             exit 3
         fi
         MANIFEST_PATH="$MANIFEST_FETCH_DIR/release-manifest"
@@ -305,11 +760,13 @@ verify_release() {
     fi
     if [ ! -f "$MANIFEST_PATH" ]; then
         echo "$PROG: could not check: $MANIFEST_PATH does not exist" >&2
+        verify_release_cleanup
         exit 3
     fi
     SIGFILE="$MANIFEST_PATH.sig"
     if [ ! -f "$SIGFILE" ]; then
         echo "$PROG: could not check: $SIGFILE does not exist" >&2
+        verify_release_cleanup
         exit 3
     fi
 
@@ -337,6 +794,7 @@ verify_release() {
         VERIFY_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
         if in_git_checkout "$VERIFY_SCRIPT_DIR"; then
             echo "$PROG: could not check: this copy is running from inside a git checkout, and a checkout's own release-signers cannot vouch for itself. Check a clone by hand with the site's install.sh --verify instead." >&2
+            verify_release_cleanup
             exit 3
         fi
         if [ -f "$VERIFY_SCRIPT_DIR/../release-signers" ]; then
@@ -345,6 +803,7 @@ verify_release() {
     fi
     if [ -z "$SIGNERS_FILE" ]; then
         echo "$PROG: could not check: no trust list of release signers is available to this copy" >&2
+        verify_release_cleanup
         exit 3
     fi
 
@@ -354,6 +813,7 @@ verify_release() {
     then
         cat "$VERIFY_OUT" >&2
         echo "$PROG: refusing — the $V release manifest's signature does not verify against the trust list" >&2
+        verify_release_cleanup
         exit 1
     fi
     FINGERPRINT=$(sed -n 's/.*with [A-Za-z0-9-]* key \(SHA256:[^ ]*\).*/\1/p' "$VERIFY_OUT" | head -n 1)
@@ -368,6 +828,7 @@ verify_release() {
     M_VERSION="" M_shipwright="" M_agentplatform="" M_library=""
     M_convivyorient="" M_convivydeck="" M_writebetter=""
     ARCHIVE_URL="" ARCHIVE_SHA=""
+    M_DECKARCHIVE_URL="" M_DECKARCHIVE_SHA="" M_DECKARCHIVE_COUNT=0
     while read -r KEY V1 V2; do
         case "$KEY" in
             version) M_VERSION=$V1 ;;
@@ -380,20 +841,38 @@ verify_release() {
             # Today's manifest carries exactly one archive line; a release
             # naming more than one would need a list here instead of one slot.
             archive) ARCHIVE_URL=$V1; ARCHIVE_SHA=$V2 ;;
+            # Deck's own prebuilt, signed and notarized bundle, named by a
+            # second, distinct key rather than a second `archive` line: an
+            # older installed release's own builder-install keeps only one
+            # `archive` slot, so a second line of that key would silently
+            # replace the Homebrew archive's. An older verifier, which has
+            # never heard of `deck-archive`, ignores this line entirely.
+            deck-archive)
+                M_DECKARCHIVE_COUNT=$((M_DECKARCHIVE_COUNT + 1))
+                M_DECKARCHIVE_URL=$V1
+                M_DECKARCHIVE_SHA=$V2
+                ;;
         esac
     done < "$MANIFEST_PATH"
 
     if [ "$M_VERSION" != "$VV" ]; then
         echo "$PROG: refusing — the manifest names version ${M_VERSION:-(none)}, not $VV" >&2
+        verify_release_cleanup
         exit 1
     fi
 
-    verify_clone shipwright "$M_shipwright" "$VERIFY_SRC_DIR"
-    verify_clone agent-platform "$M_agentplatform" "$VERIFY_SRC_DIR"
-    verify_clone library "$M_library" "$VERIFY_SRC_DIR"
-    verify_clone convivy-orient "$M_convivyorient" "$VERIFY_SRC_DIR"
-    verify_clone convivy-deck "$M_convivydeck" "$VERIFY_SRC_DIR"
-    verify_clone write-better "$M_writebetter" "$VERIFY_SRC_DIR"
+    if [ "$M_DECKARCHIVE_COUNT" -gt 1 ]; then
+        echo "$PROG: refusing — the manifest names $M_DECKARCHIVE_COUNT deck-archive lines, and exactly one is expected" >&2
+        verify_release_cleanup
+        exit 1
+    fi
+
+    verify_clone shipwright "$M_shipwright" "$VERIFY_SRC_DIR" "$VERIFY_AS"
+    verify_clone agent-platform "$M_agentplatform" "$VERIFY_SRC_DIR" "$VERIFY_AS"
+    verify_clone library "$M_library" "$VERIFY_SRC_DIR" "$VERIFY_AS"
+    verify_clone convivy-orient "$M_convivyorient" "$VERIFY_SRC_DIR" "$VERIFY_AS"
+    verify_clone convivy-deck "$M_convivydeck" "$VERIFY_SRC_DIR" "$VERIFY_AS"
+    verify_clone write-better "$M_writebetter" "$VERIFY_SRC_DIR" "$VERIFY_AS"
 
     # A FETCHED MANIFEST NAMES AN ARCHIVE WITH NOTHING LOCAL TO HASH IT
     # AGAINST, so a fetch that stopped here could only ever report "could not
@@ -411,6 +890,7 @@ verify_release() {
                 -o "$MANIFEST_FETCH_DIR/$ARCHIVE_NAME" "$ARCHIVE_URL"
         then
             echo "$PROG: could not check: could not fetch $ARCHIVE_NAME from $ARCHIVE_URL" >&2
+            verify_release_cleanup
             exit 3
         fi
     fi
@@ -440,18 +920,31 @@ verify_release() {
 
     if [ "$VERIFY_STATUS" -eq 0 ]; then
         # The commit this manifest, signature-checked above, names for
-        # write-better, shipwright, agent-platform and library. A normal
-        # install hands the write-better one to the backend installer, and
-        # the other three to install-privileged's anonymous, tag-pinned
-        # fetch on the three-account bootstrap, so what each places is what
-        # this run checked — never a later, untrusted re-read of a clone a
-        # root step in between could have moved.
+        # write-better, shipwright, agent-platform, library and convivy-
+        # orient. A normal install hands the write-better one to the backend
+        # installer, and the other four to install-privileged's anonymous,
+        # tag-pinned fetch on the three-account bootstrap, so what each
+        # places is what this run checked — never a later, untrusted
+        # re-read of a clone a root step in between could have moved.
         VERIFIED_WRITE_BETTER_COMMIT=$M_writebetter
         VERIFIED_SHIPWRIGHT_COMMIT=$M_shipwright
         VERIFIED_AGENT_PLATFORM_COMMIT=$M_agentplatform
         VERIFIED_LIBRARY_COMMIT=$M_library
+        VERIFIED_CONVIVY_ORIENT_COMMIT=$M_convivyorient
+        # A copy that outlives THIS call's own cleanup below, which removes a
+        # fetched manifest (MANIFEST_PATH itself) the moment this function
+        # returns. install-deck reads the deck-archive line from this exact,
+        # already signature-checked manifest — never a second, untrusted
+        # fetch of its own — so the laptop role keeps this path and hands it
+        # to install-deck as --manifest, then removes it once that step has
+        # run. A name distinct from MANIFEST_FETCH_DIR/MANIFEST_PATH, so
+        # verify_release_cleanup's own reset of those two never touches it.
+        [ -z "$VERIFIED_MANIFEST_PATH" ] || rm -f "$VERIFIED_MANIFEST_PATH"
+        VERIFIED_MANIFEST_PATH=$(mktemp "${TMPDIR:-/tmp}/.builder-install-verified-manifest.XXXXXX")
+        cp "$MANIFEST_PATH" "$VERIFIED_MANIFEST_PATH"
         echo "$PROG: genuine: every clone is the release Convivy signed as v$VV"
     fi
+    verify_release_cleanup
     return "$VERIFY_STATUS"
 }
 
@@ -500,21 +993,115 @@ read_write_better_commit() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# --update. Defined here, called once option parsing and platform detection
+# are done, and never reached by a normal install. See the WHY block near
+# the top of this file for what it does and does not do; this only finds
+# the installed builder-update and hands off to it.
+# ---------------------------------------------------------------------------
+
+run_update() {
+    if [ "$SHAPE_EXPLICIT" != yes ]; then
+        die "--update needs --shape single|two|three; it never guesses which one a machine runs. Nothing was changed."
+    fi
+    if [ "$ROLE_EXPLICIT" = yes ]; then
+        die "--update moves an install that is already here; --role only chooses what a fresh install sets up. Nothing was changed."
+    fi
+    if [ "$NO_GITHUB_APP" = yes ] || [ -n "$GITHUB_APP_PORT" ] \
+            || [ -n "$PERMISSION_MODE" ] || [ -n "$REMOTE_CONTROL" ] || [ -n "$GITHUB_OWNER" ]; then
+        die "--update moves an install that is already here; --no-github-app, --github-app-port, --permission-mode, --remote-control and --github-owner only apply to a fresh install. Nothing was changed."
+    fi
+    if [ -n "$MANIFEST_PATH" ]; then
+        die "--update moves an install that is already here; --manifest only applies to --verify. Nothing was changed."
+    fi
+    if [ -n "$KNOWLEDGE_REPO" ]; then
+        die "--update moves an install that is already here; --knowledge-repo only applies to a fresh install, before the knowledge repository first exists. Nothing was changed."
+    fi
+
+    UPDATE_SRC_DIR=$SRC_DIR
+    # Resolved to absolute now, while still running as the operator: cd /
+    # below (needed because sudo keeps the operator's working directory even
+    # where agents cannot enter it, as agents_clone_or_verify's own comment
+    # explains) would otherwise change what a relative --src-dir names.
+    case "$UPDATE_SRC_DIR" in
+        /*) ;;
+        *) UPDATE_SRC_DIR="$(pwd)/$UPDATE_SRC_DIR" ;;
+    esac
+    UPDATE_CLONE="$UPDATE_SRC_DIR/shipwright/payload/bin/builder-update"
+    case "$SHAPE" in
+        single)
+            # The operator's own linked command, from a prior install and
+            # link-commands, when this shell's PATH already carries it; the
+            # clone itself otherwise, for a shell that has not picked up the
+            # PATH edit yet.
+            if command -v builder-update >/dev/null 2>&1; then
+                UPDATE_CMD=builder-update
+            elif [ -x "$UPDATE_CLONE" ]; then
+                UPDATE_CMD=$UPDATE_CLONE
+            else
+                die "no install was found at $UPDATE_SRC_DIR, and builder-update is not on PATH either. Run $PROG (without --update) first."
+            fi
+            ;;
+        two|three)
+            # NEVER THE LINKED COMMAND. On these shapes, link-commands links
+            # builder-update into the agents account's own home, which the
+            # administrator never runs code from — always the
+            # administrator's own shipwright clone instead.
+            [ -x "$UPDATE_CLONE" ] \
+                || die "no administrator clone was found at $UPDATE_SRC_DIR/shipwright. --update hands off to the administrator's own shipwright clone, never a file under the $AGENTS account's home; pass --src-dir if it clones somewhere else. Nothing was changed."
+            UPDATE_CMD=$UPDATE_CLONE
+            ;;
+    esac
+
+    # From /, not the operator's working directory: builder-update's own
+    # verify_release_agents runs as agents through sudo, which keeps the
+    # operator's working directory even though agents cannot enter it, and on
+    # macOS that makes every command agents runs fail getcwd (see
+    # agents_clone_or_verify's own comment for the same reason on this
+    # script's side). UPDATE_SRC_DIR is resolved to an absolute path above,
+    # and UPDATE_CMD is either that same absolute clone path or a bare name
+    # looked up on PATH, so cd cannot change what either one names.
+    cd / || die "could not cd to / before handing off to $UPDATE_CMD"
+    if [ -n "$RELEASE" ] && [ "$PLAN" = yes ]; then
+        exec "$UPDATE_CMD" --shape "$SHAPE" --src-dir "$UPDATE_SRC_DIR" --release "$RELEASE" --plan
+    elif [ -n "$RELEASE" ]; then
+        exec "$UPDATE_CMD" --shape "$SHAPE" --src-dir "$UPDATE_SRC_DIR" --release "$RELEASE"
+    elif [ "$PLAN" = yes ]; then
+        exec "$UPDATE_CMD" --shape "$SHAPE" --src-dir "$UPDATE_SRC_DIR" --plan
+    else
+        exec "$UPDATE_CMD" --shape "$SHAPE" --src-dir "$UPDATE_SRC_DIR"
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        --role) [ $# -ge 2 ] || { usage >&2; exit 2; }; ROLE=$2; shift 2 ;;
-        --role=*) ROLE=${1#--role=}; shift ;;
-        --shape) [ $# -ge 2 ] || { usage >&2; exit 2; }; SHAPE=$2; shift 2 ;;
-        --shape=*) SHAPE=${1#--shape=}; shift ;;
+        --role) [ $# -ge 2 ] || { usage >&2; exit 2; }; ROLE=$2; ROLE_EXPLICIT=yes; shift 2 ;;
+        --role=*) ROLE=${1#--role=}; ROLE_EXPLICIT=yes; shift ;;
+        --shape) [ $# -ge 2 ] || { usage >&2; exit 2; }; SHAPE=$2; SHAPE_EXPLICIT=yes; shift 2 ;;
+        --shape=*) SHAPE=${1#--shape=}; SHAPE_EXPLICIT=yes; shift ;;
         --src-dir) [ $# -ge 2 ] || { usage >&2; exit 2; }; SRC_DIR=$2; shift 2 ;;
         --src-dir=*) SRC_DIR=${1#--src-dir=}; shift ;;
         --release) [ $# -ge 2 ] || { usage >&2; exit 2; }; RELEASE=$2; shift 2 ;;
         --release=*) RELEASE=${1#--release=}; shift ;;
+        --knowledge-repo) [ $# -ge 2 ] || { usage >&2; exit 2; }; KNOWLEDGE_REPO=$2; shift 2 ;;
+        --knowledge-repo=*) KNOWLEDGE_REPO=${1#--knowledge-repo=}; shift ;;
         --verify) [ $# -ge 2 ] || { usage >&2; exit 2; }; VERIFY_VERSION=$2; shift 2 ;;
         --verify=*) VERIFY_VERSION=${1#--verify=}; shift ;;
         --manifest) [ $# -ge 2 ] || { usage >&2; exit 2; }; MANIFEST_PATH=$2; shift 2 ;;
         --manifest=*) MANIFEST_PATH=${1#--manifest=}; shift ;;
         --no-github-app) NO_GITHUB_APP=yes; shift ;;
+        --github-app-port) [ $# -ge 2 ] || { usage >&2; exit 2; }; GITHUB_APP_PORT=$2; shift 2 ;;
+        --github-app-port=*) GITHUB_APP_PORT=${1#--github-app-port=}; shift ;;
+        --github-owner) [ $# -ge 2 ] || { usage >&2; exit 2; }; GITHUB_OWNER=$2; shift 2 ;;
+        --github-owner=*) GITHUB_OWNER=${1#--github-owner=}; shift ;;
+        --machine-name) [ $# -ge 2 ] || { usage >&2; exit 2; }; MACHINE_NAME=$2; shift 2 ;;
+        --machine-name=*) MACHINE_NAME=${1#--machine-name=}; shift ;;
+        --permission-mode) [ $# -ge 2 ] || { usage >&2; exit 2; }; PERMISSION_MODE=$2; shift 2 ;;
+        --permission-mode=*) PERMISSION_MODE=${1#--permission-mode=}; shift ;;
+        --remote-control) [ $# -ge 2 ] || { usage >&2; exit 2; }; REMOTE_CONTROL=$2; shift 2 ;;
+        --remote-control=*) REMOTE_CONTROL=${1#--remote-control=}; shift ;;
+        --update) UPDATE=yes; shift ;;
+        --plan) PLAN=yes; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "$PROG: unrecognised argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -530,11 +1117,122 @@ case "$SHAPE" in
     *) die "--shape must be 'single', 'two' or 'three', not '$SHAPE'" ;;
 esac
 
-# BEFORE ANYTHING ELSE, IN EVERY MODE: stand-up-backend refuses --shape two
-# the same way, and this never silently substitutes --shape three or single
-# for the shape the operator named.
-if [ "$SHAPE" = two ]; then
-    die "the two-account install is not built yet in this release. The install with a reviewers account is \`--shape three\`. Nothing was installed or changed."
+# Checked here rather than left to create-github-app, which reads it only as the
+# install's last step: a mistyped port would otherwise cost the whole install
+# before anything said so.
+if [ -n "$GITHUB_APP_PORT" ]; then
+    case "$GITHUB_APP_PORT" in
+        *[!0-9]*|??????*) die "--github-app-port must be a port number, not '$GITHUB_APP_PORT'. Nothing was installed or changed." ;;
+    esac
+    if [ "$GITHUB_APP_PORT" -lt 1 ] || [ "$GITHUB_APP_PORT" -gt 65535 ]; then
+        die "--github-app-port must be between 1 and 65535, not $GITHUB_APP_PORT. Nothing was installed or changed."
+    fi
+fi
+# Checked here, before anything runs, with GitHub's own login rules: letters,
+# digits and hyphens, at most 39 characters, never starting or ending in a
+# hyphen.
+if [ -n "$GITHUB_OWNER" ]; then
+    case "$GITHUB_OWNER" in
+        *"
+"*) GITHUB_OWNER_OK= ;;
+        *) GITHUB_OWNER_OK=$(printf '%s\n' "$GITHUB_OWNER" \
+            | sed -n -E '/^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/p') ;;
+    esac
+    [ -n "$GITHUB_OWNER_OK" ] \
+        || die "--github-owner must be a GitHub login: letters, digits and hyphens, at most 39 characters, never starting or ending in a hyphen, not '$GITHUB_OWNER'. Nothing was installed or changed."
+fi
+# --machine-name applies only to the two- and three-account shapes, which
+# run a certificate ceremony with the Library naming this machine; the
+# single-account shape runs no such ceremony, so a --machine-name there
+# would be silently ignored rather than checked here, or passed to
+# anything.
+if [ "$SHAPE" = single ] && [ -n "$MACHINE_NAME" ]; then
+    die "--machine-name only applies to --shape two and --shape three. Nothing was installed or changed."
+fi
+# --machine-name, checked and defaulted here for the same reason the flags
+# above are: a mistyped or underivable name would otherwise cost the whole
+# install before the certificate ceremony at the end ever reads it. The
+# default-derivation rule is install-individuator's own
+# (agent-platform/bin/install-individuator), reproduced here so this
+# install's own --machine-name= passed to every install-individuator call
+# agrees with what that tool would otherwise have derived on its own.
+if [ "$SHAPE" = two ] || [ "$SHAPE" = three ]; then
+    if [ -n "$MACHINE_NAME" ]; then
+        case "$MACHINE_NAME" in
+            [a-z0-9]*) ;;
+            *) die "--machine-name must start with a lowercase letter or digit, not '$MACHINE_NAME'. Nothing was installed or changed." ;;
+        esac
+        case "$MACHINE_NAME" in
+            *[!a-z0-9-]*) die "--machine-name must be lowercase letters, digits and hyphens only, not '$MACHINE_NAME'. Nothing was installed or changed." ;;
+        esac
+        MN_LEN=$(printf '%s' "$MACHINE_NAME" | wc -c | tr -d ' ')
+        [ "$MN_LEN" -le 64 ] \
+            || die "--machine-name must be at most 64 characters, not $MN_LEN ('$MACHINE_NAME'). Nothing was installed or changed."
+    else
+        MN_HOSTNAME=$(hostname -s 2>/dev/null || hostname)
+        MN_DERIVED=$(printf '%s' "$MN_HOSTNAME" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9-' '-')
+        MN_DERIVED=$(printf '%s' "$MN_DERIVED" | sed -e 's/^-*//' -e 's/-*$//')
+        MN_DERIVED=$(printf '%s' "$MN_DERIVED" | cut -c1-64)
+        case "$MN_DERIVED" in
+            [a-z0-9]*) ;;
+            *) die "could not derive a valid machine name from hostname '$MN_HOSTNAME'; pass --machine-name. Nothing was installed or changed." ;;
+        esac
+        MACHINE_NAME=$MN_DERIVED
+    fi
+fi
+# Checked here rather than left to the step that resolves them against
+# co-launch.env, so a mistyped value costs nothing rather than the whole install.
+case "$PERMISSION_MODE" in
+    ""|auto|default|acceptEdits|bypassPermissions) ;;
+    *) die "--permission-mode must be 'auto', 'default', 'acceptEdits' or 'bypassPermissions', not '$PERMISSION_MODE'. Nothing was installed or changed." ;;
+esac
+
+case "$REMOTE_CONTROL" in
+    ""|on|off) ;;
+    *) die "--remote-control must be 'on' or 'off', not '$REMOTE_CONTROL'. Nothing was installed or changed." ;;
+esac
+
+# Checked here, before anything else runs, the same way the three value
+# checks above are: a mistyped --knowledge-repo would otherwise cost the
+# whole install before anything said so. Exactly one slash, an owner GitHub
+# accepts (letters, digits and hyphens, neither leading nor trailing) and a
+# repository name GitHub accepts (letters, digits, hyphens, underscores and
+# dots, never bare "." or "..").
+case "$KNOWLEDGE_REPO" in
+    "") ;;
+    */*)
+        KR_OWNER=${KNOWLEDGE_REPO%%/*}
+        KR_NAME=${KNOWLEDGE_REPO#*/}
+        case "$KR_NAME" in
+            */*) die "--knowledge-repo must be exactly owner/name, not '$KNOWLEDGE_REPO'. Nothing was installed or changed." ;;
+        esac
+        case "$KR_OWNER" in
+            ""|*[!A-Za-z0-9-]*|-*|*-)
+                die "--knowledge-repo's owner '$KR_OWNER' is not a name GitHub allows. Nothing was installed or changed." ;;
+        esac
+        case "$KR_NAME" in
+            ""|.|..|*[!A-Za-z0-9._-]*)
+                die "--knowledge-repo's repository name '$KR_NAME' is not a name GitHub allows. Nothing was installed or changed." ;;
+        esac
+        ;;
+    *) die "--knowledge-repo must be exactly owner/name, not '$KNOWLEDGE_REPO'. Nothing was installed or changed." ;;
+esac
+
+# On the single-account shape the backend step's knowledge index reads a
+# hosted knowledge repository through this install's own GitHub App, and
+# never through a personal credential, while the one-command install creates
+# that App only as its last step. So a fresh --knowledge-repo install with no
+# App yet would clone, place the whole backend and only then refuse at the
+# index. Checked here instead, before anything runs: the App's id and key, at
+# the paths create-github-app writes and `agentctl kb sync` reads. Only where
+# the clone runs: a server install, never a laptop one, and never --update,
+# which refuses --knowledge-repo itself and should say so.
+if [ -n "$KNOWLEDGE_REPO" ] && [ "$SHAPE" = single ] && [ "$ROLE" = server ] \
+        && [ "$UPDATE" != yes ]; then
+    KR_APP_DIR="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app"
+    if [ ! -f "$KR_APP_DIR/app-id" ] || [ ! -f "$KR_APP_DIR/app.pem" ]; then
+        die "--knowledge-repo needs this install's GitHub App already in place, with its id and key in $KR_APP_DIR, and installed on $KNOWLEDGE_REPO: the knowledge index reads the repository through it. Create it first (Connecting GitHub, in connecting-github.md), install it on $KNOWLEDGE_REPO, then run this again. Nothing was installed or changed."
+    fi
 fi
 
 case "$(uname -s)" in
@@ -543,9 +1241,26 @@ case "$(uname -s)" in
     *) die "$(uname -s) is neither Linux nor macOS, and Builder installs on only those two" ;;
 esac
 
+if [ -n "$VERIFY_VERSION" ] && [ "$UPDATE" = yes ]; then
+    die "--update and --verify do different jobs; run them separately. Nothing was changed."
+fi
+
+# --plan previews --update, the only command it is ever passed through to;
+# nothing else in a fresh install is plan-aware, so --plan given without
+# --update would otherwise preview nothing while the rest of the install
+# still ran for real.
+if [ "$PLAN" = yes ] && [ "$UPDATE" != yes ]; then
+    die "--plan only previews --update; without --update there is nothing for it to preview. Nothing was changed."
+fi
+
 if [ -n "$VERIFY_VERSION" ]; then
     verify_release "$VERIFY_VERSION"
     exit $?
+fi
+
+if [ "$UPDATE" = yes ]; then
+    run_update
+    die "could not hand off to the installed builder-update"
 fi
 
 # BEFORE ANYTHING IS INSTALLED OR CLONED: the single shape runs every step as
@@ -566,14 +1281,14 @@ fi
 
 PYTHON3=""
 find_python311() {
-    if command -v python3.11 >/dev/null 2>&1; then
-        PYTHON3=python3.11
-        return 0
-    fi
     if have_dev_tool python3 \
-        && python3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 11) else 1)' 2>/dev/null
+        && python3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 11) else 1)' 2>/dev/null
     then
         PYTHON3=python3
+        return 0
+    fi
+    if command -v python3.11 >/dev/null 2>&1; then
+        PYTHON3=python3.11
         return 0
     fi
     return 1
@@ -589,9 +1304,9 @@ note_missing() {
 # once more after install_missing_prereqs has tried to fix what it can, so
 # the die below names only what is still actually absent — never what apt
 # or brew merely claimed to have installed. GIT_MISSING_NOTE, PY311_MISSING_
-# NOTE and TMUX_MISSING_NOTE, set by install_missing_prereqs when a route
-# exists but could not run (no /dev/tty for Homebrew's installer), replace
-# the default line for that program on the second call.
+# NOTE, TMUX_MISSING_NOTE and GPG_MISSING_NOTE, set by install_missing_prereqs
+# when a route exists but could not run (no /dev/tty for Homebrew's
+# installer), replace the default line for that program on the second call.
 build_missing() {
     MISSING=""
 
@@ -616,7 +1331,8 @@ build_missing() {
     fi
 
     # The server runs the sessions, so it needs Claude Code and tmux. The laptop
-    # only builds Deck, which install-deck does with python3.11, git and `swift`.
+    # only installs Deck, which install-deck now does by downloading the
+    # deck-archive a verified manifest names, with no Swift toolchain needed.
     if [ "$ROLE" = server ]; then
         if ! command -v claude >/dev/null 2>&1; then
             note_missing "Claude Code — install it and sign in with \`curl -fsSL https://claude.ai/install.sh | bash\`, then run \`claude\` once"
@@ -629,22 +1345,39 @@ build_missing() {
                 note_missing "tmux — install it with \`brew install tmux\`"
             fi
         fi
-    elif [ "$PLATFORM" = macos ] && ! have_dev_tool swift; then
-        note_missing "swift — install Apple's Command Line Tools with \`xcode-select --install\`"
+
+        if [ "$PLATFORM" = macos ] && ! command -v gpg >/dev/null 2>&1; then
+            if [ -n "${GPG_MISSING_NOTE:-}" ]; then
+                note_missing "$GPG_MISSING_NOTE"
+            else
+                note_missing "gpg — install it with \`brew install gnupg\`"
+            fi
+        fi
     fi
 
-    # `--shape three` CHECKS ADMINISTRATOR RIGHTS AND THE PLATFORM BEFORE
-    # ANYTHING IS CLONED OR CHANGED. provision-accounts and install-privileged
-    # both need root, and this shape is only rehearsed on the three platforms
-    # supported-setups.md lists; quietly falling back to the single-account
-    # shape on a machine that lacks either would hand the operator a boundary
-    # they did not choose. Neither item below has an install route, so this
-    # part of the list is the same on both calls to build_missing.
-    if [ "$ROLE" = server ] && [ "$SHAPE" = three ]; then
+    # `--shape two` AND `--shape three` BOTH CHECK ADMINISTRATOR RIGHTS AND
+    # THE PLATFORM BEFORE ANYTHING IS CLONED OR CHANGED. provision-accounts
+    # and install-privileged both need root on either shape, and both are
+    # only rehearsed on the three platforms supported-setups.md lists;
+    # quietly falling back to the single-account shape on a machine that
+    # lacks either would hand the operator a boundary they did not choose.
+    # Neither item below has an install route, so this part of the list is
+    # the same on both calls to build_missing.
+    #
+    # SHAPE TWO SKIPS THE ensurepip/python3-venv CHECK: it has no reviewers'
+    # venv, which is the one thing `--shape three` builds under root's own
+    # interpreter. place-library, which both shapes run, builds the
+    # Library's venv as the Library's own account instead, with a Linux
+    # python3.11 that provision-backend's own proof already requires.
+    if [ "$ROLE" = server ] && { [ "$SHAPE" = three ] || [ "$SHAPE" = two ]; }; then
         if ! can_use_sudo; then
-            note_missing "administrator rights — this account cannot use sudo, and \`--shape three\` needs it to create the \`agents\` and \`reviewers\` accounts and the root-owned privileged half"
+            if [ "$SHAPE" = three ]; then
+                note_missing "administrator rights — this account cannot use sudo, and \`--shape three\` needs it to create an \`agents\`/\`reviewers\` account pair per entity and the root-owned privileged half"
+            else
+                note_missing "administrator rights — this account cannot use sudo, and \`--shape two\` needs it to create the \`agents\` account and the root-owned privileged half"
+            fi
         fi
-        THREE_PLATFORM_OK=no
+        SERVER_PLATFORM_OK=no
         OS_ID=""
         OS_VERSION_ID=""
         MACOS_VERSION=""
@@ -657,17 +1390,52 @@ build_missing() {
                 OS_ID=${ID:-}
                 OS_VERSION_ID=${VERSION_ID:-}
                 case "$OS_ID/$OS_VERSION_ID" in
-                    debian/12|ubuntu/22.04) THREE_PLATFORM_OK=yes ;;
+                    debian/12|ubuntu/24.04) SERVER_PLATFORM_OK=yes ;;
                 esac
             fi
         else
             MACOS_VERSION=$(sw_vers -productVersion 2>/dev/null) || MACOS_VERSION=""
             case "$MACOS_VERSION" in
-                26|26.*) THREE_PLATFORM_OK=yes ;;
+                26|26.*) SERVER_PLATFORM_OK=yes ;;
             esac
         fi
-        if [ "$THREE_PLATFORM_OK" != yes ]; then
-            note_missing "a supported server platform for \`--shape three\` — it installs on Debian 12, Ubuntu 22.04 or macOS 26 (see supported-setups.md), and this machine is ${OS_ID:-$PLATFORM}${OS_VERSION_ID:+ $OS_VERSION_ID}${MACOS_VERSION:+ $MACOS_VERSION}"
+        if [ "$PLATFORM" = linux ]; then
+            # Root's steps run under /usr/bin/python3, which install-privileged
+            # and stand-up-backend pin on both shapes; `--shape three` alone
+            # also builds the reviewers' venv with it.
+            ROOT_PYTHON3_FILE="${BUILDER_ROOT_PYTHON3_FILE:-/usr/bin/python3}"
+            if [ ! -x "$ROOT_PYTHON3_FILE" ]; then
+                if [ "$SHAPE" = three ]; then
+                    note_missing "python3 at $ROOT_PYTHON3_FILE, which \`--shape three\` runs every root step under — install it with \`sudo apt-get install python3 python3-venv\`"
+                else
+                    note_missing "python3 at $ROOT_PYTHON3_FILE, which \`--shape two\` runs every root step under — install it with \`sudo apt-get install python3\`"
+                fi
+            elif [ "$SHAPE" = three ] && ! "$ROOT_PYTHON3_FILE" -I -c 'import ensurepip' </dev/null >/dev/null 2>&1; then
+                note_missing "python3-venv, which \`--shape three\` builds the reviewers' venv with — install it with \`sudo apt-get install python3-venv\`"
+            fi
+        elif [ "$PLATFORM" = macos ]; then
+            # Root's steps run under Homebrew's python3.11, which
+            # install-privileged and stand-up-backend pin for root on a Mac,
+            # on either shape.
+            ROOT_PYTHON3_FILE="${BUILDER_ROOT_PYTHON3_FILE:-$MAC_ROOT_PYTHON3}"
+            if [ ! -x "$ROOT_PYTHON3_FILE" ]; then
+                note_missing "python3.11 at $ROOT_PYTHON3_FILE, which \`--shape $SHAPE\` runs every root step under — install it with \`brew install python@3.11\`"
+            fi
+        fi
+        if [ "$SERVER_PLATFORM_OK" != yes ]; then
+            note_missing "a supported server platform for \`--shape $SHAPE\` — it installs on Debian 12, Ubuntu 24.04 or macOS 26 (see supported-setups.md), and this machine is ${OS_ID:-$PLATFORM}${OS_VERSION_ID:+ $OS_VERSION_ID}${MACOS_VERSION:+ $MACOS_VERSION}"
+        fi
+        # `--shape two` AND `--shape three`, AND ONLY WHEN A GITHUB APP IS
+        # ACTUALLY GOING TO BE BUILT: install-individuator always builds the root Individuator
+        # from source, and refuses before any account is created, same as
+        # the two checks just above — no apt or brew route exists for a
+        # Swift toolchain, so this is a hard requirement.
+        if { [ "$SHAPE" = two ] || [ "$SHAPE" = three ]; } && [ "$NO_GITHUB_APP" != yes ] && ! have_dev_tool swift; then
+            if [ "$PLATFORM" = linux ]; then
+                note_missing "a Swift toolchain, which \`--shape $SHAPE\` needs to build the root Individuator — install one from https://www.swift.org/install, or ask whoever administers this machine to"
+            else
+                note_missing "a Swift toolchain, which \`--shape $SHAPE\` needs to build the root Individuator — install Apple's Command Line Tools with \`xcode-select --install\`"
+            fi
         fi
     fi
 }
@@ -683,6 +1451,12 @@ build_missing() {
 # the terminal. Overridable so this suite's tests can point it at a file they
 # control, since the machine running them may have no controlling terminal.
 INSTALL_TTY="${BUILDER_INSTALL_TTY:-/dev/tty}"
+
+# Where co reads which permission mode and remote control crew sessions start
+# with. Overridable the same way, so this suite's tests never write under the
+# real /usr/local.
+CO_LAUNCH_DIR="${BUILDER_CO_LAUNCH_DIR:-/usr/local/etc/convivy}"
+CO_LAUNCH_FILE="$CO_LAUNCH_DIR/co-launch.env"
 
 # In a subshell because a failed redirection on `:`, a special builtin, exits the
 # whole script under dash, which is /bin/sh on Debian and Ubuntu.
@@ -714,12 +1488,32 @@ linux_install_prereqs() {
     NEED_CACERTS=no
     CACERTS_FILE="${BUILDER_CACERTS_FILE:-/etc/ssl/certs/ca-certificates.crt}"
     [ -f "$CACERTS_FILE" ] || NEED_CACERTS=yes
+    # Both the two- and three-account installs run every root step under
+    # /usr/bin/python3, the interpreter install-privileged and stand-up-backend
+    # pin for root; `--shape three` alone also builds the reviewers' venv with
+    # it. Debian's python3.11 package, which this installs when 3.11 is
+    # missing, provides neither that path nor ensurepip; python3 and
+    # python3-venv do. Overridable so this suite's tests can point the check
+    # at a file they control.
+    NEED_ROOT_PY=no
+    NEED_ROOT_VENV=no
+    ROOT_PYTHON3_FILE="${BUILDER_ROOT_PYTHON3_FILE:-/usr/bin/python3}"
+    if [ "$SHAPE" = three ] || [ "$SHAPE" = two ]; then
+        if [ ! -x "$ROOT_PYTHON3_FILE" ]; then
+            NEED_ROOT_PY=yes
+            [ "$SHAPE" = three ] && NEED_ROOT_VENV=yes
+        elif [ "$SHAPE" = three ] && ! "$ROOT_PYTHON3_FILE" -I -c 'import ensurepip' </dev/null >/dev/null 2>&1; then
+            NEED_ROOT_VENV=yes
+        fi
+    fi
 
     APT_PKGS=""
     [ "$NEED_GIT" = yes ] && APT_PKGS="$APT_PKGS git"
     [ "$NEED_PY311" = yes ] && APT_PKGS="$APT_PKGS python3.11"
     [ "$NEED_CURL" = yes ] && APT_PKGS="$APT_PKGS curl"
     [ "$NEED_CACERTS" = yes ] && APT_PKGS="$APT_PKGS ca-certificates"
+    [ "$NEED_ROOT_PY" = yes ] && APT_PKGS="$APT_PKGS python3"
+    [ "$NEED_ROOT_VENV" = yes ] && APT_PKGS="$APT_PKGS python3-venv"
     APT_PKGS=${APT_PKGS# }
     [ -n "$APT_PKGS" ] || return 0
     command -v apt-get >/dev/null 2>&1 || return 0
@@ -764,10 +1558,24 @@ mac_install_prereqs() {
     NEED_PY311=no
     find_python311 || NEED_PY311=yes
     NEED_TMUX=no
+    NEED_GPG=no
     if [ "$ROLE" = server ]; then
         command -v tmux >/dev/null 2>&1 || NEED_TMUX=yes
+        command -v gpg >/dev/null 2>&1 || NEED_GPG=yes
     fi
-    if [ "$NEED_GIT" = no ] && [ "$NEED_PY311" = no ] && [ "$NEED_TMUX" = no ]; then
+    # Both the two- and three-account installs run every root step under
+    # Homebrew's python3.11, the interpreter install-privileged and
+    # stand-up-backend pin for root on a Mac, and stand-up-backend builds the
+    # agents account's venvs with it. A python3.11 found elsewhere, such as
+    # one uv installed, does not provide that path.
+    NEED_ROOT_PY=no
+    ROOT_PYTHON3_FILE="${BUILDER_ROOT_PYTHON3_FILE:-$HOMEBREW_PREFIX/bin/python3.11}"
+    if { [ "$SHAPE" = three ] || [ "$SHAPE" = two ]; } && [ "$ROLE" = server ] \
+            && [ ! -x "$ROOT_PYTHON3_FILE" ]; then
+        NEED_ROOT_PY=yes
+    fi
+    if [ "$NEED_GIT" = no ] && [ "$NEED_PY311" = no ] && [ "$NEED_TMUX" = no ] \
+            && [ "$NEED_GPG" = no ] && [ "$NEED_ROOT_PY" = no ]; then
         return 0
     fi
 
@@ -775,6 +1583,8 @@ mac_install_prereqs() {
     [ "$NEED_GIT" = yes ] && NAMES="$NAMES git"
     [ "$NEED_PY311" = yes ] && NAMES="$NAMES python3.11"
     [ "$NEED_TMUX" = yes ] && NAMES="$NAMES tmux"
+    [ "$NEED_GPG" = yes ] && NAMES="$NAMES gnupg"
+    [ "$NEED_ROOT_PY" = yes ] && NAMES="$NAMES python3.11"
     NAMES=${NAMES# }
 
     if ! command -v brew >/dev/null 2>&1; then
@@ -786,6 +1596,7 @@ mac_install_prereqs() {
             [ "$NEED_GIT" = yes ] && GIT_MISSING_NOTE="git — $NOTE"
             [ "$NEED_PY311" = yes ] && PY311_MISSING_NOTE="python3.11 — $NOTE"
             [ "$NEED_TMUX" = yes ] && TMUX_MISSING_NOTE="tmux — $NOTE"
+            [ "$NEED_GPG" = yes ] && GPG_MISSING_NOTE="gpg — $NOTE"
             return 0
         fi
         echo "$PROG: installing Homebrew to get $NAMES, which also brings Apple's Command Line Tools; this will ask for a password and confirmation"
@@ -799,9 +1610,12 @@ mac_install_prereqs() {
     if command -v brew >/dev/null 2>&1; then
         BREW_PKGS=""
         have_dev_tool git || BREW_PKGS="$BREW_PKGS git"
-        find_python311 || BREW_PKGS="$BREW_PKGS python@3.11"
+        if ! find_python311 || [ "$NEED_ROOT_PY" = yes ]; then
+            BREW_PKGS="$BREW_PKGS python@3.11"
+        fi
         if [ "$ROLE" = server ]; then
             command -v tmux >/dev/null 2>&1 || BREW_PKGS="$BREW_PKGS tmux"
+            command -v gpg >/dev/null 2>&1 || BREW_PKGS="$BREW_PKGS gnupg"
         fi
         BREW_PKGS=${BREW_PKGS# }
         if [ -n "$BREW_PKGS" ]; then
@@ -962,7 +1776,10 @@ clone_or_verify() {
     if [ "$KIND" = commit ]; then
         echo "$PROG: cloning $NAME at $REF into $DEST"
         git clone --no-checkout "$URL" "$DEST"
-        if ! git -C "$DEST" checkout --quiet --detach "$REF"; then
+        # On a local main placed at the pinned commit, not a detached HEAD:
+        # builder-update moves write-better by fast-forwarding main, and
+        # refuses a clone that is not on it.
+        if ! git -C "$DEST" checkout --quiet -B main "$REF"; then
             echo "$PROG: could not check: $NAME has no commit $REF, which the $TAG release manifest names. Fetch it there with \`git -C $DEST fetch origin\`, or move the clone aside, then run again." >&2
             exit 3
         fi
@@ -1002,6 +1819,16 @@ agents_clone_or_verify() {
     AC_KIND=${3:-tag}
     sudo -u "$AGENTS" -H sh -s -- "$AGENTS_SRC_DIR/$AC_NAME" "$REPOS_BASE/$AC_NAME" "$AC_REF" "$AC_KIND" <<'AGENTS_CLONE_SH' || die "could not clone or verify $AC_NAME as $AGENTS"
 set -eu
+# sudo's own PAM session resets the umask this process inherits (see the
+# umask comment above main's own set), so this clone sets its own rather
+# than trusting it: a clone made under the Ubuntu 24.04 default (0002)
+# comes out group-writable, which install-backend's source_problem refuses.
+umask 022
+# From /, which agents can enter: sudo keeps the operator's working
+# directory, which agents cannot, and on macOS git then fails with "Unable
+# to read current working directory" (getcwd needs access to every parent
+# there; Linux answers it regardless).
+cd /
 DEST=$1
 URL=$2
 REF=$3
@@ -1044,7 +1871,8 @@ mkdir -p "$(dirname "$DEST")"
 if [ "$KIND" = commit ]; then
     echo "cloning $URL at $REF into $DEST"
     git clone --no-checkout "$URL" "$DEST"
-    git -C "$DEST" checkout --quiet --detach "$REF"
+    # On main at the pinned commit, for builder-update's fast-forward of main.
+    git -C "$DEST" checkout --quiet -B main "$REF"
     exit 0
 fi
 echo "cloning $URL at $REF into $DEST"
@@ -1068,6 +1896,518 @@ fi
 SHIPWRIGHT="$SRC_DIR/shipwright"
 
 # ---------------------------------------------------------------------------
+# THE LIBRARY'S OWN INTERPRETER CHECK, BEFORE ANY BACKEND STEP. On a Mac
+# whose Homebrew prefix belongs to another account, the Library refuses to
+# start — serve.sh exits 78 (EX_CONFIG) on an ownership walk over the
+# interpreter its venv's `bin/python` resolves to — and before this ran,
+# that refusal only ever surfaced once stand-up-backend's knowledge-index
+# step gave up waiting for an answer, long after provision, place and every
+# other backend step had already changed the machine.
+# `bin/check-library-interpreter` repeats serve.sh's own walk exactly,
+# against the interpreter the Library's own job will use on this shape and
+# platform, and nothing stricter: it never asks whether the account running
+# this script owns that interpreter, since on the two- and three-account
+# shapes the Library runs as its own account instead, which may legitimately
+# differ.
+# ---------------------------------------------------------------------------
+if [ "$ROLE" = server ]; then
+    LIBRARY_RUN_AS_UID=""
+    LIBRARY_INTERPRETER=""
+    case "$SHAPE" in
+        single)
+            # **THE LIBRARY RUNS AS THE OPERATOR HERE**, placed by the ordinary
+            # `place` step with `--python` naming whatever `best_interpreter()`
+            # finds — the same interpreter this script already resolved as
+            # $PYTHON3 to run its own installers under.
+            LIBRARY_INTERPRETER=$(command -v "$PYTHON3" 2>/dev/null || true)
+            LIBRARY_RUN_AS_UID=$(id -u)
+            ;;
+        two|three)
+            if [ "$PLATFORM" = linux ]; then
+                # **THE LIBRARY'S VENV IS BUILT WITH ROOT'S OWN INTERPRETER
+                # HERE** (stand-up-backend's `place-library`, Linux branch:
+                # "best already passes serve.sh's walk there"), the same one
+                # this script already confirmed exists, at $ROOT_PYTHON3_FILE.
+                LIBRARY_INTERPRETER=$ROOT_PYTHON3_FILE
+                # `${BUILDER_ROOT_UID:-0}`, never a bare `0`, for the same
+                # reason `$ROOT_PYTHON3_FILE` itself is overridable: a test
+                # cannot make a fixture file genuinely root-owned without
+                # being root, so this suite's fixtures stand in a file
+                # root's own real uid owns, and need a way to tell this
+                # check that uid is the one to trust (`tools/test_builder_
+                # install.py`'s own `install_fixtures`, which overrides it
+                # to this process's own uid, the same way `su.ROOT_UID =
+                # os.getuid()` does for the Python-level suites).
+                LIBRARY_RUN_AS_UID=${BUILDER_ROOT_UID:-0}
+            fi
+            # **MAC, TWO OR THREE ACCOUNTS: NOTHING TO WALK YET.** The
+            # Library's own interpreter there is a pinned, checksum-verified
+            # standalone CPython install-privileged extracts under root's own
+            # prefix, decision 3's answer to this exact refusal — never
+            # Homebrew's, and not installed by the time this runs. Checking
+            # Homebrew here would be exactly the stricter, wrong check this
+            # exists to avoid.
+            ;;
+    esac
+    if [ -n "$LIBRARY_INTERPRETER" ]; then
+        LIBRARY_CHECK_OUTPUT=$("$PYTHON3" "$SHIPWRIGHT/bin/check-library-interpreter" \
+            "$LIBRARY_INTERPRETER" "$LIBRARY_RUN_AS_UID" "$PLATFORM" 2>&1) \
+            || die "$LIBRARY_CHECK_OUTPUT"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Which permission mode and remote control crew sessions start with, asked
+# and resolved against co-launch.env. Server role only; co_launch_step below
+# is called once, before the GitHub App step, on both the single-account and
+# the three-account paths.
+# ---------------------------------------------------------------------------
+
+co_launch_get() {
+    # $1: a key (CO_PERMISSION_MODE or CO_REMOTE_CONTROL). Prints its value
+    # from $CO_LAUNCH_FILE and returns 0 when the file holds that key, as co
+    # itself reads it: whitespace stripped, `#` lines ignored, later lines win
+    # over earlier ones. Returns 1, printing nothing, when the file or the
+    # key is absent.
+    CL_KEY=$1
+    CL_GET_FOUND=1
+    [ -f "$CO_LAUNCH_FILE" ] || return 1
+    while IFS= read -r CL_LINE || [ -n "$CL_LINE" ]; do
+        CL_TRIMMED=$(printf '%s' "$CL_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        case "$CL_TRIMMED" in
+            ''|'#'*) continue ;;
+        esac
+        case "$CL_TRIMMED" in
+            "$CL_KEY"=*)
+                CL_GET_VALUE=$(printf '%s' "${CL_TRIMMED#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+                CL_GET_FOUND=0
+                ;;
+        esac
+    done < "$CO_LAUNCH_FILE"
+    [ "$CL_GET_FOUND" -eq 0 ] && printf '%s\n' "$CL_GET_VALUE"
+    return "$CL_GET_FOUND"
+}
+
+# Each sets CO_LAUNCH_ANSWER, never echoes it: a `$(...)` capture would also
+# swallow the prompt text these print, which has to reach the terminal, not
+# this function's caller.
+co_launch_ask_permission_mode() {
+    CL_DEFAULT=$1
+    echo "$PROG: which permission mode do crew sessions run in? auto is recommended,"
+    echo "$PROG: and bypassPermissions is also offered; bypassPermissions runs every"
+    echo "$PROG: tool call without asking."
+    printf '%s: permission mode (auto, default, acceptEdits, bypassPermissions) [%s]: ' "$PROG" "$CL_DEFAULT"
+    IFS= read -r CL_ANSWER <&3 || CL_ANSWER=""
+    CL_ANSWER=$(printf '%s' "$CL_ANSWER" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ -z "$CL_ANSWER" ]; then
+        CO_LAUNCH_ANSWER=$CL_DEFAULT
+    else
+        CO_LAUNCH_ANSWER=$CL_ANSWER
+    fi
+}
+
+co_launch_ask_remote_control() {
+    CL_DEFAULT=$1
+    echo "$PROG: do crew sessions start with remote control on? it defaults to off."
+    printf '%s: remote control (on, off) [%s]: ' "$PROG" "$CL_DEFAULT"
+    IFS= read -r CL_ANSWER <&3 || CL_ANSWER=""
+    CL_ANSWER=$(printf '%s' "$CL_ANSWER" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    if [ -z "$CL_ANSWER" ]; then
+        CO_LAUNCH_ANSWER=$CL_DEFAULT
+    else
+        CO_LAUNCH_ANSWER=$CL_ANSWER
+    fi
+}
+
+co_launch_write() {
+    # $1, $2: the permission mode and remote control to write. $3, $4: yes or
+    # no, whether each actually changed. Rewrites only the line for a changed
+    # key, appends it when the file has no such line yet, and leaves every
+    # other line and comment byte-identical. Through a temp file and a
+    # rename, both made under sudo so the result is root-owned.
+    CL_NEW_MODE=$1
+    CL_NEW_REMOTE=$2
+    CL_MODE_CH=$3
+    CL_REMOTE_CH=$4
+
+    # Composed here, as the operator, into a temp file that already holds
+    # the exact bytes root will place: every line of the existing file,
+    # a changed key's line replaced in and an unwritten one appended.
+    CL_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-co-launch.XXXXXX")
+    : > "$CL_TMP"
+    CL_MODE_WRITTEN=no
+    CL_REMOTE_WRITTEN=no
+    if [ -f "$CO_LAUNCH_FILE" ]; then
+        while IFS= read -r CL_LINE || [ -n "$CL_LINE" ]; do
+            CL_TRIMMED=$(printf '%s' "$CL_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            case "$CL_TRIMMED" in
+                CO_PERMISSION_MODE=*)
+                    if [ "$CL_MODE_CH" = yes ]; then
+                        CL_LINE="CO_PERMISSION_MODE=$CL_NEW_MODE"
+                        CL_MODE_WRITTEN=yes
+                    fi
+                    ;;
+                CO_REMOTE_CONTROL=*)
+                    if [ "$CL_REMOTE_CH" = yes ]; then
+                        CL_LINE="CO_REMOTE_CONTROL=$CL_NEW_REMOTE"
+                        CL_REMOTE_WRITTEN=yes
+                    fi
+                    ;;
+            esac
+            printf '%s\n' "$CL_LINE" >> "$CL_TMP"
+        done < "$CO_LAUNCH_FILE"
+    fi
+    if [ "$CL_MODE_CH" = yes ] && [ "$CL_MODE_WRITTEN" = no ]; then
+        printf 'CO_PERMISSION_MODE=%s\n' "$CL_NEW_MODE" >> "$CL_TMP"
+    fi
+    if [ "$CL_REMOTE_CH" = yes ] && [ "$CL_REMOTE_WRITTEN" = no ]; then
+        printf 'CO_REMOTE_CONTROL=%s\n' "$CL_NEW_REMOTE" >> "$CL_TMP"
+    fi
+
+    sudo sh -s -- "$CO_LAUNCH_DIR" "$CO_LAUNCH_FILE" "$CL_TMP" <<'CO_LAUNCH_WRITE_SH' \
+        || { rm -f "$CL_TMP"; die "could not write $CO_LAUNCH_FILE as root"; }
+set -eu
+DIR=$1
+FILE=$2
+SRC=$3
+mkdir -p "$DIR"
+chown 0:0 "$DIR"
+chmod 0755 "$DIR"
+TMP="$FILE.tmp.$$"
+cp "$SRC" "$TMP"
+chown 0:0 "$TMP"
+chmod 0644 "$TMP"
+mv "$TMP" "$FILE"
+CO_LAUNCH_WRITE_SH
+    rm -f "$CL_TMP"
+}
+
+co_launch_step() {
+    CL_DEFAULT_MODE=auto
+    CL_DEFAULT_REMOTE=off
+
+    CL_FILE_MODE=""
+    CL_HAD_MODE=1
+    CL_FILE_MODE=$(co_launch_get CO_PERMISSION_MODE) && CL_HAD_MODE=0
+    CL_FILE_REMOTE=""
+    CL_HAD_REMOTE=1
+    CL_FILE_REMOTE=$(co_launch_get CO_REMOTE_CONTROL) && CL_HAD_REMOTE=0
+
+    CL_CURRENT_MODE=$CL_DEFAULT_MODE
+    [ "$CL_HAD_MODE" -eq 0 ] && CL_CURRENT_MODE=$CL_FILE_MODE
+    CL_CURRENT_REMOTE=$CL_DEFAULT_REMOTE
+    [ "$CL_HAD_REMOTE" -eq 0 ] && CL_CURRENT_REMOTE=$CL_FILE_REMOTE
+
+    CL_ASKED=no
+    if [ -z "$PERMISSION_MODE" ] || [ -z "$REMOTE_CONTROL" ]; then
+        if have_tty; then
+            CL_ASKED=yes
+            exec 3< "$INSTALL_TTY"
+        fi
+    fi
+
+    if [ -n "$PERMISSION_MODE" ]; then
+        CL_MODE=$PERMISSION_MODE
+    elif [ "$CL_ASKED" = yes ]; then
+        co_launch_ask_permission_mode "$CL_CURRENT_MODE"
+        CL_MODE=$CO_LAUNCH_ANSWER
+    else
+        CL_MODE=$CL_CURRENT_MODE
+    fi
+    case "$CL_MODE" in
+        auto|default|acceptEdits|bypassPermissions) ;;
+        *) die "--permission-mode must be 'auto', 'default', 'acceptEdits' or 'bypassPermissions', not '$CL_MODE'" ;;
+    esac
+
+    if [ -n "$REMOTE_CONTROL" ]; then
+        CL_REMOTE=$REMOTE_CONTROL
+    elif [ "$CL_ASKED" = yes ]; then
+        co_launch_ask_remote_control "$CL_CURRENT_REMOTE"
+        CL_REMOTE=$CO_LAUNCH_ANSWER
+    else
+        CL_REMOTE=$CL_CURRENT_REMOTE
+    fi
+    case "$CL_REMOTE" in
+        on|off) ;;
+        *) die "--remote-control must be 'on' or 'off', not '$CL_REMOTE'" ;;
+    esac
+
+    [ "$CL_ASKED" = yes ] && exec 3<&-
+
+    CL_MODE_CHANGED=no
+    [ "$CL_MODE" = "$CL_CURRENT_MODE" ] || CL_MODE_CHANGED=yes
+    CL_REMOTE_CHANGED=no
+    [ "$CL_REMOTE" = "$CL_CURRENT_REMOTE" ] || CL_REMOTE_CHANGED=yes
+
+    if [ "$CL_MODE_CHANGED" = no ] && [ "$CL_REMOTE_CHANGED" = no ]; then
+        if [ "$CL_HAD_MODE" -eq 0 ]; then
+            echo "$PROG: permission mode: kept $CL_MODE in $CO_LAUNCH_FILE"
+        else
+            echo "$PROG: permission mode: left at the default ($CL_MODE)"
+        fi
+        if [ "$CL_HAD_REMOTE" -eq 0 ]; then
+            echo "$PROG: remote control: kept $CL_REMOTE in $CO_LAUNCH_FILE"
+        else
+            echo "$PROG: remote control: left at the default ($CL_REMOTE)"
+        fi
+        return 0
+    fi
+
+    if ! can_use_sudo; then
+        if [ -f "$CO_LAUNCH_FILE" ]; then
+            # The file stays as it is, so whatever it already says stays in
+            # effect, not the defaults. Rewriting it from a pasted command
+            # would drop every other line, so this names the lines to set
+            # and leaves the edit to the operator.
+            echo "$PROG: crew sessions: could not write $CO_LAUNCH_FILE without sudo, so it is unchanged and crew sessions keep permission mode $CL_CURRENT_MODE and remote control $CL_CURRENT_REMOTE. To use permission mode $CL_MODE and remote control $CL_REMOTE, edit it as root so that it holds these two lines, keeping it owned by root with mode 0644:"
+            echo "    CO_PERMISSION_MODE=$CL_MODE"
+            echo "    CO_REMOTE_CONTROL=$CL_REMOTE"
+            return 0
+        fi
+        echo "$PROG: crew sessions: could not write $CO_LAUNCH_FILE without sudo; the defaults apply instead. Run these yourself to use permission mode $CL_MODE and remote control $CL_REMOTE:"
+        echo "    sudo mkdir -p $CO_LAUNCH_DIR"
+        echo "    sudo chown 0:0 $CO_LAUNCH_DIR"
+        echo "    sudo chmod 0755 $CO_LAUNCH_DIR"
+        # printf, never echo: dash's own echo expands a backslash escape in
+        # its argument, which would turn this line's \n into a real newline
+        # instead of the two characters the operator's own shell needs to see.
+        printf '    %s\n' "printf 'CO_PERMISSION_MODE=%s\\nCO_REMOTE_CONTROL=%s\\n' '$CL_MODE' '$CL_REMOTE' | sudo tee $CO_LAUNCH_FILE >/dev/null"
+        echo "    sudo chown 0:0 $CO_LAUNCH_FILE"
+        echo "    sudo chmod 0644 $CO_LAUNCH_FILE"
+        return 0
+    fi
+
+    co_launch_write "$CL_MODE" "$CL_REMOTE" "$CL_MODE_CHANGED" "$CL_REMOTE_CHANGED"
+    if [ "$CL_MODE_CHANGED" = yes ]; then
+        echo "$PROG: permission mode: wrote $CL_MODE to $CO_LAUNCH_FILE"
+    elif [ "$CL_HAD_MODE" -eq 0 ]; then
+        echo "$PROG: permission mode: kept $CL_MODE in $CO_LAUNCH_FILE"
+    else
+        echo "$PROG: permission mode: left at the default ($CL_MODE)"
+    fi
+    if [ "$CL_REMOTE_CHANGED" = yes ]; then
+        echo "$PROG: remote control: wrote $CL_REMOTE to $CO_LAUNCH_FILE"
+    elif [ "$CL_HAD_REMOTE" -eq 0 ]; then
+        echo "$PROG: remote control: kept $CL_REMOTE in $CO_LAUNCH_FILE"
+    else
+        echo "$PROG: remote control: left at the default ($CL_REMOTE)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# --knowledge-repo: cloning Builder's knowledge repository from GitHub before
+# install-payload runs, so a fresh install's Reference Room starts there
+# instead of the local one install-payload would otherwise create and push
+# nothing from. Called once per shape, right before that shape's own
+# install-payload step, as the account whose knowledge checkout this is: the
+# operator on the single-account shape (an empty $1), the primary entity's
+# own agents account on the two- and three-account shapes ($1 names it, $2
+# its own source clone directory) — the same account install-payload itself
+# runs as there. The operator's own account reads GitHub through whatever
+# credential helper it already has; the agents account holds no GitHub
+# credential of its own, so its clone goes through that account's own
+# `agentctl`, which mints a token from the root Individuator instead. A
+# checkout already there is left alone when its origin already names
+# --knowledge-repo, and refused, naming both, when it names a different
+# repository, a local path, or no origin at all. A clone that succeeds but
+# whose repository has no `main` branch is removed and refused too: every
+# later fetch of `main` would otherwise fail. Never reached with --update,
+# which refuses --knowledge-repo before this is ever defined.
+# ---------------------------------------------------------------------------
+clone_knowledge_repo() {
+    [ -n "$KNOWLEDGE_REPO" ] || return 0
+    # Every refusal below ends with this. On the two- and three-account shapes
+    # the accounts, the root-owned release tree and that account's release
+    # clones are already in place by the time this runs, so it must never
+    # claim that nothing was changed.
+    CKR_STOPPED="Builder's backend was not installed; the steps this install ran before this one are left as they are."
+    CKR_AS=$1
+    CKR_AGENTS_SRC_DIR=${2:-}
+    # Always the `.git` form: agentctl's token header is scoped to exactly
+    # this URL, and a request for the form without it gets no header and
+    # fails with "could not read Username". knowledge_origin.py's own
+    # github_repo_name() already strips a trailing `.git` before comparing,
+    # so an existing checkout cloned either way is still recognized below.
+    CKR_URL="https://github.com/$KNOWLEDGE_REPO.git"
+
+    # Written to a file rather than fed as a heredoc on a command this calls
+    # through `$(...)`: a heredoc nested inside a command substitution reads
+    # fine to the eye, but at least one shell's own parser loses track of the
+    # substitution's closing `)` at the first `)` the heredoc's body happens
+    # to contain — here, every `case` pattern's own closing paren — and
+    # refuses the whole script with a syntax error nowhere near this line.
+    # Removed right after this probe reads it; the account runs it once.
+    #
+    # Two lines out: the knowledge checkout's own path (so a message below can
+    # name it without recomputing it twice, once here and once as
+    # install-payload will), then one of `__none__` (nothing there yet),
+    # `__no-origin__` (a git repository with no `origin` remote — the same
+    # state install-payload itself refuses to leave alone) or the origin URL
+    # itself. Read the same way install-payload's own configured_root() reads
+    # CREWS_ROOT, so the two agree on where the checkout lives.
+    CKR_PROBE_SCRIPT=$(mktemp "${TMPDIR:-/tmp}/.builder-install-kb-probe.XXXXXX") \
+        || die "could not create a temporary file to look for an existing knowledge checkout"
+    cat > "$CKR_PROBE_SCRIPT" <<'CLONE_KB_PROBE_SH'
+set -eu
+cd /
+CONFIG_DIR="$HOME/.config/convivy"
+CONFIG="$CONFIG_DIR/session-agent.env"
+ROOT=""
+if [ -f "$CONFIG" ]; then
+    v=$(sed -n 's/^[[:space:]]*CREWS_ROOT[[:space:]]*=[[:space:]]*//p' "$CONFIG" | head -n 1 | sed 's/[[:space:]]*$//')
+    case "$v" in
+        \"*\") v=${v#\"}; v=${v%\"} ;;
+        \'*\') v=${v#\'}; v=${v%\'} ;;
+    esac
+    case "$v" in
+        "~") v=$HOME ;;
+        "~/"*) v="$HOME/${v#??}" ;;
+    esac
+    ROOT=$v
+fi
+[ -n "$ROOT" ] || ROOT="$HOME/builder"
+KB_DIR="$ROOT/knowledge"
+echo "$KB_DIR"
+if [ -d "$KB_DIR/.git" ] || [ -f "$KB_DIR/.git" ]; then
+    ORIGIN=$(git -C "$KB_DIR" remote get-url origin 2>/dev/null) || ORIGIN=""
+    if [ -z "$ORIGIN" ]; then
+        echo "__no-origin__"
+    else
+        printf '%s\n' "$ORIGIN"
+    fi
+else
+    echo "__none__"
+fi
+CLONE_KB_PROBE_SH
+    chmod 0644 "$CKR_PROBE_SCRIPT"
+    CKR_PROBE_RC=0
+    # On standard input, opened by this shell, never as a path for the
+    # account to open: on macOS `$TMPDIR` is the operator's own per-user
+    # folder, mode 700, so the agents account cannot read a file there, and a
+    # rehearsal of the two-account shape refused here on exactly that.
+    if [ -n "$CKR_AS" ]; then
+        CKR_PROBE=$(sudo -u "$CKR_AS" -H sh -s < "$CKR_PROBE_SCRIPT") || CKR_PROBE_RC=$?
+    else
+        CKR_PROBE=$(sh -s < "$CKR_PROBE_SCRIPT") || CKR_PROBE_RC=$?
+    fi
+    rm -f "$CKR_PROBE_SCRIPT"
+    [ "$CKR_PROBE_RC" -eq 0 ] \
+        || die "could not look for an existing knowledge checkout as ${CKR_AS:-the operator}"
+    CKR_DIR=$(printf '%s\n' "$CKR_PROBE" | sed -n '1p')
+    CKR_EXISTING=$(printf '%s\n' "$CKR_PROBE" | sed -n '2p')
+
+    CKR_REFUSAL=""
+    case "$CKR_EXISTING" in
+        __none__)
+            ;;
+        __no-origin__)
+            CKR_REFUSAL="the knowledge checkout at $CKR_DIR has no 'origin' remote, so it cannot be told apart from $KNOWLEDGE_REPO"
+            ;;
+        *)
+            # Classified here, as the operator, never by the account whose
+            # checkout it is: the origin crosses on standard input, never as
+            # an argument, so it never appears in a process listing, the
+            # same way the sibling multi-entity classification below reads
+            # one. knowledge_origin.py's own rule is that an origin — which
+            # can carry a token — is never written anywhere but this one
+            # comparison, which also checks the origin's own host: an
+            # origin naming the same owner/name path over a different host,
+            # scheme or with credentials embedded is never trusted as
+            # $KNOWLEDGE_REPO, whatever its path.
+            CKR_CLASSIFY=$(printf '%s\n' "$CKR_EXISTING" | "$PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import knowledge_origin as ko
+origin = sys.stdin.readline().rstrip("\n")
+want = sys.argv[2]
+print(ko.classify_existing_knowledge_origin(origin, want))
+' "$SHIPWRIGHT/bin" "$KNOWLEDGE_REPO") \
+                || die "could not tell whether the knowledge checkout at $CKR_DIR already names $KNOWLEDGE_REPO"
+            case "$CKR_CLASSIFY" in
+                match)
+                    echo "$PROG: the knowledge checkout at $CKR_DIR already names $KNOWLEDGE_REPO; leaving it alone"
+                    return 0
+                    ;;
+                local) CKR_REFUSAL="the knowledge checkout at $CKR_DIR has a local origin, not $KNOWLEDGE_REPO" ;;
+                ssh) CKR_REFUSAL="the knowledge checkout at $CKR_DIR's origin reaches it over ssh, not https, so it is not trusted as $KNOWLEDGE_REPO" ;;
+                credentials) CKR_REFUSAL="the knowledge checkout at $CKR_DIR's origin carries credentials, so it is not trusted as $KNOWLEDGE_REPO" ;;
+                host:*) CKR_REFUSAL="the knowledge checkout at $CKR_DIR names ${CKR_CLASSIFY#host:}, not github.com" ;;
+                name:*) CKR_REFUSAL="the knowledge checkout at $CKR_DIR names ${CKR_CLASSIFY#name:}, not $KNOWLEDGE_REPO" ;;
+                *) CKR_REFUSAL="the knowledge checkout at $CKR_DIR names an origin this cannot parse, not $KNOWLEDGE_REPO" ;;
+            esac
+            ;;
+    esac
+
+    if [ -n "$CKR_REFUSAL" ]; then
+        die "$CKR_REFUSAL; this will not move or overwrite it. $CKR_STOPPED"
+    fi
+
+    echo "$PROG: cloning $CKR_URL into $CKR_DIR"
+    CKR_MAIN_RC=0
+    if [ -n "$CKR_AS" ]; then
+        # umask 022, never the inherited login umask, the same reason
+        # agents_clone_or_verify's own comment gives: sudo's PAM session
+        # resets it for this account, so a directory this account creates
+        # must set it itself to come out 0755.
+        sudo -u "$CKR_AS" -H sh -c 'umask 022 && exec mkdir -p "$1"' sh "$(dirname "$CKR_DIR")" \
+            || die "could not create $(dirname "$CKR_DIR") as $CKR_AS"
+        # The agents account mints no GitHub token of its own: every
+        # agents-side GitHub read goes through that account's own agentctl,
+        # which reaches the root Individuator for one. Its argv names the
+        # plain https address; agentctl itself attaches the token, never
+        # printed and never passed as an argument here. Run from /, never
+        # the operator's own working directory, which this account cannot
+        # enter and which agentctl's own git would otherwise run against.
+        # umask 022 inside the sudo'd command, never the parent shell's:
+        # sudo's own PAM session resets the umask the sudo'd process
+        # inherits, the same reason the mkdir just above sets it the same
+        # way, so a clone this account makes comes out 0755 rather than
+        # whatever that account's own PAM session would otherwise default to.
+        CKR_CLONE_RC=0
+        (
+            cd /
+            # The interpreter crosses as a positional argument, never as text
+            # inside the script, the same way every other value here does.
+            sudo -u "$CKR_AS" -H sh -c 'umask 022 && exec "$1" "$2" git -R "$3" clone "$4" "$5"' \
+                sh /usr/bin/python3 "$CKR_AGENTS_SRC_DIR/agent-platform/bin/agentctl" \
+                "$KNOWLEDGE_REPO" "$CKR_URL" "$CKR_DIR"
+        ) || CKR_CLONE_RC=$?
+        if [ "$CKR_CLONE_RC" -ne 0 ]; then
+            die "could not clone $KNOWLEDGE_REPO as $CKR_AS through agentctl (exit $CKR_CLONE_RC); the Individuator must be installed and must admit $CKR_AS for the 'read' verb against $KNOWLEDGE_REPO. $CKR_STOPPED"
+        fi
+        sudo -u "$CKR_AS" -H sh -c '
+set -eu
+if git -C "$1" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+    exit 0
+fi
+rm -rf "$1"
+exit 3
+' sh "$CKR_DIR" || CKR_MAIN_RC=$?
+    else
+        sh -s -- "$CKR_URL" "$CKR_DIR" <<'CLONE_KB_SH' || CKR_MAIN_RC=$?
+set -eu
+umask 022
+cd /
+URL=$1
+DEST=$2
+mkdir -p "$(dirname "$DEST")"
+git clone "$URL" "$DEST" || exit 1
+if git -C "$DEST" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+    exit 0
+fi
+rm -rf "$DEST"
+exit 3
+CLONE_KB_SH
+    fi
+
+    case "$CKR_MAIN_RC" in
+        0) ;;
+        3) die "$KNOWLEDGE_REPO has no 'main' branch, so its clone at $CKR_DIR was not kept: create one on GitHub with an initial commit, using the \"Add a README file\" option, and run this again. $CKR_STOPPED" ;;
+        *) die "could not clone $CKR_URL into $CKR_DIR" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
 # Running the installers, in the order their own documentation gives them.
 # ---------------------------------------------------------------------------
 
@@ -1079,17 +2419,527 @@ run_step() {
     "$@" || STATUS=$?
     if [ "$STATUS" -ne 0 ]; then
         # install-deck's 3 means Deck is installed and something it printed
-        # still needs the operator, most often the crew ssh config on a first
-        # laptop install. That is not a refusal, so the done message below says
-        # what remains instead.
+        # still needs the operator — the crew ssh config on a first laptop
+        # install, or root-ca, the signing tool its approve, decline and
+        # set-model acts need, which it also builds and links. That is not a
+        # refusal, so the done message below says what remains instead.
         if [ "$STEP_NAME" = install-deck ] && [ "$STATUS" -eq 3 ]; then
             DECK_NEEDS_ATTENTION=1
             return 0
         fi
+        # install-merge-rule's 3 means the merge rule is not in place yet,
+        # for a reason it already printed (a Free organisation, the ruleset
+        # not imported yet, a mismatch, the confirmation read failing, or
+        # --no-github-app), never a reason to stop the rest of the install.
+        if [ "$STEP_NAME" = install-merge-rule ] && [ "$STATUS" -eq 3 ]; then
+            return 0
+        fi
         if [ "$STEP_NAME" = create-github-app ]; then
-            die "the backend is installed; only the GitHub App remains. Finish it with: $PYTHON3 $SHIPWRIGHT/bin/create-github-app (over SSH, where the redirect cannot reach this machine, add --code <code> with the value from the browser's address bar)."
+            die "the backend is installed; only the GitHub App remains. Finish it with: $PYTHON3 $SHIPWRIGHT/bin/create-github-app${GITHUB_APP_PORT:+ --port $GITHUB_APP_PORT} (over SSH, where the redirect cannot reach this machine, add --code <code> with the value from the browser's address bar)."
+        fi
+        if [ "$STEP_NAME" = create-library-github-app ]; then
+            die "the backend is installed; only the Library's GitHub App remains. Finish it with: $PYTHON3 $SHIPWRIGHT/bin/create-github-app --library --if-missing${GITHUB_APP_PORT:+ --port $GITHUB_APP_PORT} (over SSH, where the redirect cannot reach this machine, add --code <code> with the value from the browser's address bar). Running it again is safe: --if-missing never replaces a key."
         fi
         die "$STEP_NAME refused (exit $STATUS). See $SITE_BASE/installing.html#when-something-goes-wrong, or installing.md in this checkout, for what to do next."
+    fi
+}
+
+# Prepares /var/db/bosun (BOSUN_SERVER_LOCAL_LISTENER_DIR) for $1, bosun-server's
+# own account on this shape, through install-individuator's own
+# --bosun-listener-dir-only mode -- nothing else on the two- and three-account
+# shapes ever creates that directory outside a first install's full
+# install-individuator call, which a rerun or an update never repeats. Builds
+# nothing and writes no config; a refusal (a wrong flag, or anything else on
+# the line) stops the install through run_step, with install-individuator's
+# own message.
+#
+# bosun-server binds this directory's own client listener once, at start, and
+# never retries, so a bosun-server already running when the directory first
+# appears would otherwise keep serving without it. Restarted here through
+# launchd, but only when it is already loaded: on a fresh install it is not
+# loaded yet, since it starts only after its own certificate ceremony, and
+# install-jobs --start binds the socket when it first starts.
+prepare_bosun_listener_dir_and_restart() {
+    PBL_ACCOUNT=$1
+    ensure_agent_platform_tree
+    run_step install-individuator sudo "$AP_TREE/bin/install-individuator" \
+        --bosun-listener-dir-only --bosun-server-account="$PBL_ACCOUNT"
+    if command -v launchctl >/dev/null 2>&1 \
+            && launchctl print system/com.convivy.bosun-server >/dev/null 2>&1; then
+        sudo launchctl kickstart -k system/com.convivy.bosun-server
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# THE GITHUB APP ROUTE, shared by `--shape two` and `--shape three`: the
+# agents' App reaches an agents account only through the root Individuator,
+# and its key stays in neither account's home. Called after provision-
+# accounts and install-privileged have created every account it names
+# (install-individuator's own --account flags resolve each name to a uid,
+# which needs the account to already exist), and before anything runs as
+# an agents account: install-payload is the first such step that needs a
+# token the daemon mints.
+#
+# $1: this call's own entity --account flags, already built as a single
+# space-separated string of "--account=NAME" tokens (one pair per entity on
+# the three-account shape; the bare agents account on the two-account
+# shape). --account=_bosun is added here, never by the caller.
+# $2: this call's own --account-role flags the same way, or empty — the
+# three-account shape's own "<reviewers account>:reviewers" tokens, which
+# agent-platform's client Individuator uses to resolve a reviewers
+# client's Claude subscription token under reviewers/<entity>/ rather than
+# agents/<entity>/.
+# $3: the account named in the bosun entry's own "accounts" field.
+# $4: "yes" to admit the operator's own account to the root Individuator,
+# grant it the bosun entry's rulesets-read and installation-status verbs,
+# and admit its own client to start an operator session there, through
+# agent-platform's own --operator-account (the two-account shape); "no" to
+# do none of those (the three-account shape, which has no dedicated way to
+# grant the two verbs without admitting the operator generally, and so
+# passes no --operator-account either: that flag needs the same account
+# already admitted by this same call's own --account).
+# $5: "yes" to also create and register the Library's own App, when
+# --knowledge-repo names a GitHub repository (both the two- and
+# three-account shapes pass "yes"); "no" to never look at
+# --knowledge-repo at all.
+# $6: "yes" to also admit `_library` to the bosun entry's own `read` verb
+# (the three-account shape alone, whether or not --knowledge-repo names a
+# GitHub repository): merge admission there mirrors a code repository's
+# own clone through the bosun entry.
+# $7: the steward's own account (install.json's `steward.account`, read by
+# the caller), or empty when the install names no steward account (every
+# install until an administrator names one). On the three-account shape,
+# where $4 is always "no", this names some other account than the
+# operator's own, admitted by a bare --account (no `:<entity>` suffix: the
+# steward belongs to no entity) alongside its own --operator-account. On
+# the two-account shape, where $4 is always "yes", this is always the same
+# account $4 already admitted as the operator, tagged `:<entity>` and
+# carrying its own --operator-account already -- so this call adds neither
+# a second, untagged --account nor a second --operator-account for it,
+# only --dispatch-steward-account, which rides on either shape so its
+# client can dispatch to every entity's own account (platform decision
+# 0122 slice C6).
+# $8: the install's own entity (account_entities.py's reading of it, the
+# two-account shape's own single name after two_account_entities' collapse),
+# used only when $4 is "yes" to tag the operator's own --account token
+# `:<entity>` the same way $1's entity accounts are already tagged — its
+# operator sessions check out cards for that entity's crews. Required
+# whenever $4 is "yes"; never given on the three-account shape, which
+# passes "no" there and admits no operator account at all.
+# ---------------------------------------------------------------------------
+run_individuator_github_app_route() {
+    RIGAR_ENTITY_ACCOUNT_FLAGS=$1
+    RIGAR_ACCOUNT_ROLE_FLAGS=$2
+    RIGAR_CONFIG_AGENTS_ACCOUNT=$3
+    RIGAR_GRANT_OPERATOR=$4
+    RIGAR_HANDLE_LIBRARY=${5:-no}
+    RIGAR_ADMIT_LIBRARY_TO_BOSUN_READ=${6:-no}
+    RIGAR_STEWARD_ACCOUNT=${7:-}
+    RIGAR_OPERATOR_ENTITY=${8:-}
+
+    GITHUB_APP_DIR="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app"
+    GITHUB_APP_KEY="$GITHUB_APP_DIR/app.pem"
+    GITHUB_APP_ID_FILE="$GITHUB_APP_DIR/app-id"
+    GITHUB_APP_OWNER_FILE="$GITHUB_APP_DIR/app-owner"
+    # THE LIBRARY APP'S OWN FILES, beside the agents' App's, only read or
+    # written below when RIGAR_HANDLE_LIBRARY is yes and --knowledge-repo
+    # names a GitHub knowledge repository: with a local knowledge
+    # repository, nothing in this route's Library half ever runs.
+    LIBRARY_APP_DIR="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app-library"
+    LIBRARY_APP_KEY="$LIBRARY_APP_DIR/app.pem"
+    LIBRARY_APP_ID_FILE="$LIBRARY_APP_DIR/app-id"
+    INDIVIDUATOR_CONFIG_PATH="${BUILDER_INDIVIDUATOR_CONFIG_PATH:-/etc/individuator/config.json}"
+    OPERATOR_ACCOUNT=$(id -un)
+    if [ "$RIGAR_GRANT_OPERATOR" = yes ]; then
+        # The operator's own --account token carries `:<entity>` the same
+        # way $1's entity accounts already do: its own operator session
+        # checks out cards for that entity's crews, and the Library refuses
+        # a card whose entity the root Individuator did not send. --operator-account itself stays a bare name either way --
+        # install-individuator resolves an admitted account's entity from
+        # its own --account token, never from --operator-account.
+        RIGAR_ACCOUNT_FLAGS="--account=$OPERATOR_ACCOUNT:$RIGAR_OPERATOR_ENTITY $RIGAR_ENTITY_ACCOUNT_FLAGS --account=_bosun"
+        RIGAR_CONFIG_OPERATOR_ACCOUNT=$OPERATOR_ACCOUNT
+        # install-individuator refuses an --operator-account name that is
+        # not also admitted by one of this same run's own --account flags
+        # (never falling back to an existing config's admitted accounts
+        # once this run names any --account at all), so this flag rides
+        # only where RIGAR_ACCOUNT_FLAGS, just above, already admits
+        # OPERATOR_ACCOUNT.
+        RIGAR_OPERATOR_ACCOUNT_FLAG="--operator-account=$OPERATOR_ACCOUNT"
+    else
+        RIGAR_ACCOUNT_FLAGS="$RIGAR_ENTITY_ACCOUNT_FLAGS --account=_bosun"
+        RIGAR_CONFIG_OPERATOR_ACCOUNT=""
+        RIGAR_OPERATOR_ACCOUNT_FLAG=""
+    fi
+    # THE STEWARD'S OWN ACCOUNT. On the three-account shape
+    # (RIGAR_GRANT_OPERATOR no), this account has no other admission yet,
+    # so it is admitted here, with no `:<entity>` suffix (the steward
+    # belongs to no entity, platform decision 0121), alongside its own
+    # --operator-account. On the two-account shape, the steward is always
+    # the same account RIGAR_GRANT_OPERATOR yes just admitted as the
+    # operator, with its own `:<entity>` tag and --operator-account
+    # already in place, so admitting it again here would both repeat the
+    # --account flag with a conflicting tag and repeat --operator-account
+    # with the same value; only --dispatch-steward-account is still
+    # missing. --dispatch-steward-account itself rides on either shape, so
+    # the steward's client can dispatch to every entity's own account
+    # (platform decision 0122 slice C6).
+    RIGAR_STEWARD_ACCOUNT_FLAGS=""
+    if [ -n "$RIGAR_STEWARD_ACCOUNT" ]; then
+        if [ "$RIGAR_STEWARD_ACCOUNT" = "$OPERATOR_ACCOUNT" ] && [ "$RIGAR_GRANT_OPERATOR" = yes ]; then
+            RIGAR_STEWARD_ACCOUNT_FLAGS="--dispatch-steward-account=$RIGAR_STEWARD_ACCOUNT"
+        else
+            RIGAR_ACCOUNT_FLAGS="$RIGAR_ACCOUNT_FLAGS --account=$RIGAR_STEWARD_ACCOUNT"
+            RIGAR_STEWARD_ACCOUNT_FLAGS="--operator-account=$RIGAR_STEWARD_ACCOUNT --dispatch-steward-account=$RIGAR_STEWARD_ACCOUNT"
+        fi
+    fi
+    GITHUB_APP_EXISTED=no
+    GITHUB_APP_ALREADY_REGISTERED=no
+    LIBRARY_APP_CREATED_OR_REGISTERED=no
+    if [ "$NO_GITHUB_APP" != yes ]; then
+        OPERATOR_APP_ID=""
+        [ -f "$GITHUB_APP_ID_FILE" ] && OPERATOR_APP_ID=$(cat "$GITHUB_APP_ID_FILE")
+        DAEMON_BOSUN_APP_ID=$(individuator_app_id "$INDIVIDUATOR_CONFIG_PATH" bosun)
+
+        # THE LIBRARY APP'S OWN PRESENCE, computed up front so both
+        # branches below (bosun present, bosun not yet registered) can
+        # see whether the Library's App still needs creating or
+        # registering, on the same "present / lost daemon / not yet
+        # registered" rule as the bosun App's own, just below.
+        LIBRARY_APP_ID=""
+        LIBRARY_NEEDS_REGISTER=no
+        if [ "$RIGAR_HANDLE_LIBRARY" = yes ] && [ -n "$KNOWLEDGE_REPO" ]; then
+            [ -f "$LIBRARY_APP_ID_FILE" ] && LIBRARY_APP_ID=$(cat "$LIBRARY_APP_ID_FILE")
+            DAEMON_LIBRARY_APP_ID=$(individuator_app_id "$INDIVIDUATOR_CONFIG_PATH" library)
+            if [ -n "$LIBRARY_APP_ID" ] && [ -n "$DAEMON_LIBRARY_APP_ID" ] \
+                    && [ "$LIBRARY_APP_ID" = "$DAEMON_LIBRARY_APP_ID" ]; then
+                # PRESENT: skip the Library's own create, register and
+                # shred steps, finishing a pending shred if its key is
+                # still there, exactly as the bosun branch does below.
+                if [ -f "$LIBRARY_APP_KEY" ]; then
+                    ensure_agent_platform_tree
+                    shred_app_key_once_individuator_is_up "$AP_TREE" "$LIBRARY_APP_KEY"
+                fi
+            elif [ -n "$LIBRARY_APP_ID" ] && [ ! -f "$LIBRARY_APP_KEY" ]; then
+                # LOST DAEMON: refuse before creating anything, in the
+                # same words as the bosun refusal below, naming the
+                # Library's App and its own folder.
+                die "the Library's GitHub App $LIBRARY_APP_ID exists, but its private key is gone and the root Individuator holds no matching library entry for it, so its registration must have been lost. Generate a new private key for that App in GitHub's settings, save it as $LIBRARY_APP_KEY, and run this again; it will redo the Individuator and operator steps with that key. Nothing was changed."
+            else
+                LIBRARY_NEEDS_REGISTER=yes
+            fi
+        fi
+
+        # THE STEWARD'S OWN ADMISSION, computed up front the same way
+        # LIBRARY_NEEDS_REGISTER just above is: an install.json that has
+        # just started naming a steward account, on a machine whose root
+        # Individuator already admitted the agents' App before that
+        # (platform decision 0121). Checked against operator_accounts,
+        # not admitted_accounts: every full install call below admits the
+        # account by name, but whether THIS rerun still needs to say so is
+        # whether the daemon already granted it an operator session.
+        STEWARD_NEEDS_ADMISSION=no
+        if [ -n "$RIGAR_STEWARD_ACCOUNT" ]; then
+            if [ "$(individuator_admits_operator_account "$INDIVIDUATOR_CONFIG_PATH" "$RIGAR_STEWARD_ACCOUNT")" = no ]; then
+                STEWARD_NEEDS_ADMISSION=yes
+            fi
+        fi
+
+        if [ -n "$OPERATOR_APP_ID" ] && [ -n "$DAEMON_BOSUN_APP_ID" ] \
+                && [ "$OPERATOR_APP_ID" = "$DAEMON_BOSUN_APP_ID" ]; then
+            # PRESENT: skip the App, Individuator and shred steps.
+            GITHUB_APP_EXISTED=yes
+            GITHUB_APP_ALREADY_REGISTERED=yes
+            echo "$PROG: the GitHub App (id $OPERATOR_APP_ID) is already registered with the root Individuator"
+            # This rerun skips the full install-individuator call below,
+            # the one place that otherwise prepares /var/db/bosun for
+            # bosun-server's own local client listener.
+            prepare_bosun_listener_dir_and_restart _bosun
+            # A run whose wait for the daemon timed out after
+            # install-individuator succeeded leaves the key in place;
+            # this run finishes that shred once the daemon is up.
+            if [ -f "$GITHUB_APP_KEY" ]; then
+                ensure_agent_platform_tree
+                shred_app_key_once_individuator_is_up "$AP_TREE" "$GITHUB_APP_KEY"
+            fi
+            if [ "$LIBRARY_NEEDS_REGISTER" = yes ] || [ "$STEWARD_NEEDS_ADMISSION" = yes ]; then
+                # THE BOSUN-REGISTERED, LIBRARY-MISSING-OR-STEWARD-MISSING
+                # PATH: an install made --knowledge-repo, or install.json
+                # started naming a steward account, after it already had
+                # the agents' App registered. One install-individuator
+                # call does whichever of the two this rerun still needs
+                # -- never two calls, since each would otherwise replace
+                # the other's own --github-apps-config write. It still has
+                # to carry the bosun entry forward, read back from the
+                # daemon's own config (the PRESENT branch just above
+                # confirmed it still matches), since --github-apps-config
+                # replaces github_apps wholesale; the Library's own entry
+                # rides along the same way whenever one already exists,
+                # read back unchanged when this call is not the one
+                # registering it.
+                if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                    run_step create-library-github-app "$PYTHON3" "$SHIPWRIGHT/bin/create-github-app" \
+                        --library --if-missing --code-from-tty ${GITHUB_APP_PORT:+--port "$GITHUB_APP_PORT"}
+                    LIBRARY_APP_ID=$(cat "$LIBRARY_APP_ID_FILE") \
+                        || die "create-github-app --library finished but left no app-id at $LIBRARY_APP_ID_FILE"
+                fi
+                ensure_agent_platform_tree
+                BOSUN_ENTRY_JSON=$(individuator_entry_json "$INDIVIDUATOR_CONFIG_PATH" bosun)
+                [ -n "$BOSUN_ENTRY_JSON" ] \
+                    || die "the root Individuator's own config no longer holds a bosun entry, though the agents' App (id $OPERATOR_APP_ID) is already registered with it; something else must have changed it. Nothing was changed."
+                if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                    LIBRARY_ENTRY_JSON=$(library_entry_json "$LIBRARY_APP_ID" "$KR_OWNER" "$KR_NAME" "$RIGAR_CONFIG_AGENTS_ACCOUNT")
+                else
+                    LIBRARY_ENTRY_JSON=$(individuator_entry_json "$INDIVIDUATOR_CONFIG_PATH" library)
+                fi
+                GITHUB_APPS_CONFIG_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-github-apps.XXXXXX")
+                if [ -n "$LIBRARY_ENTRY_JSON" ]; then
+                    write_apps_config "$GITHUB_APPS_CONFIG_TMP" "$BOSUN_ENTRY_JSON" "$LIBRARY_ENTRY_JSON" \
+                        || die "could not build the GitHub Apps config for install-individuator"
+                else
+                    write_apps_config "$GITHUB_APPS_CONFIG_TMP" "$BOSUN_ENTRY_JSON" \
+                        || die "could not build the GitHub Apps config for install-individuator"
+                fi
+                RIGAR_CALL_ACCOUNT_FLAGS=$RIGAR_ACCOUNT_FLAGS
+                # The daemon refuses a connection from an account it does
+                # not admit before any verb check, and install-individuator
+                # refuses a config whose verb_accounts names an account the
+                # run does not admit -- so _library joins --account here
+                # whenever the config this call writes names it.
+                if config_names_account "$GITHUB_APPS_CONFIG_TMP" _library; then
+                    RIGAR_CALL_ACCOUNT_FLAGS="$RIGAR_CALL_ACCOUNT_FLAGS --account=_library"
+                fi
+                # The Library's own key, copied only when this call is
+                # the one creating or registering its App; carrying its
+                # entry forward unchanged, above, needs no key of its own.
+                RIGAR_LIBRARY_KEY_FLAG=""
+                [ "$LIBRARY_NEEDS_REGISTER" = yes ] \
+                    && RIGAR_LIBRARY_KEY_FLAG="--github-app-key=library:$LIBRARY_APP_KEY"
+                if [ "$LIBRARY_NEEDS_REGISTER" = yes ] && [ "$STEWARD_NEEDS_ADMISSION" = yes ]; then
+                    echo "$PROG: running install-individuator for the Library's App and the steward's account"
+                elif [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                    echo "$PROG: running install-individuator for the Library's App"
+                else
+                    echo "$PROG: running install-individuator for the steward's account"
+                fi
+                INDIVIDUATOR_RC=0
+                sudo "$AP_TREE/bin/install-individuator" \
+                    --repo=/opt/builder/src/agent-platform.git \
+                    --ref="$VERIFIED_AGENT_PLATFORM_COMMIT" --allow-non-main \
+                    $RIGAR_CALL_ACCOUNT_FLAGS $RIGAR_ACCOUNT_ROLE_FLAGS ${RIGAR_OPERATOR_ACCOUNT_FLAG} \
+                    ${RIGAR_STEWARD_ACCOUNT_FLAGS} \
+                    --bosun-server-account=_bosun --machine-name="$MACHINE_NAME" \
+                    ${RIGAR_LIBRARY_KEY_FLAG} \
+                    --github-apps-config="$GITHUB_APPS_CONFIG_TMP" || INDIVIDUATOR_RC=$?
+                rm -f "$GITHUB_APPS_CONFIG_TMP"
+                if [ "$INDIVIDUATOR_RC" -ne 0 ]; then
+                    if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                        die "install-individuator failed (exit $INDIVIDUATOR_RC); $LIBRARY_APP_KEY was not removed. See its output above, then run this again."
+                    else
+                        die "install-individuator failed (exit $INDIVIDUATOR_RC). See its output above, then run this again."
+                    fi
+                fi
+                if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                    shred_app_key_once_individuator_is_up "$AP_TREE" "$LIBRARY_APP_KEY"
+                    LIBRARY_APP_CREATED_OR_REGISTERED=yes
+                fi
+            fi
+        elif [ -n "$OPERATOR_APP_ID" ] && [ ! -f "$GITHUB_APP_KEY" ]; then
+            # LOST DAEMON: the App exists, but neither its key nor a
+            # matching Individuator registration does. Refuse before
+            # creating anything.
+            die "the GitHub App $OPERATOR_APP_ID exists, but its private key is gone and the root Individuator holds no matching bosun entry for it, so its registration must have been lost. Generate a new private key for that App in GitHub's settings, save it as $GITHUB_APP_KEY, and run this again; it will redo the Individuator and operator steps with that key. Nothing was changed."
+        else
+            GITHUB_APP_EXISTED=no
+            [ -f "$GITHUB_APP_KEY" ] && GITHUB_APP_EXISTED=yes
+            # --port only when the operator fixed one, so the default
+            # stays any free port. The value is digits only, checked
+            # above, so leaving the expansion unquoted splits it into
+            # exactly the two words.
+            run_step create-github-app "$PYTHON3" "$SHIPWRIGHT/bin/create-github-app" \
+                --if-missing --code-from-tty ${GITHUB_APP_PORT:+--port "$GITHUB_APP_PORT"}
+            OPERATOR_APP_ID=$(cat "$GITHUB_APP_ID_FILE") \
+                || die "create-github-app finished but left no app-id at $GITHUB_APP_ID_FILE"
+
+            # THE ACCOUNT THE BOSUN ENTRY TRUSTS. Never $ORG, the
+            # component organisation Builder's own repositories are
+            # cloned from: the root Individuator's GitHubTokenMint
+            # refuses any mint whose repository owner is not in this
+            # entry's `owners`, so this has to be the account that owns
+            # the agents' App and the crews' repositories instead.
+            GITHUB_APP_FILE_OWNER=""
+            [ -f "$GITHUB_APP_OWNER_FILE" ] && GITHUB_APP_FILE_OWNER=$(cat "$GITHUB_APP_OWNER_FILE")
+            if [ -n "$GITHUB_OWNER" ] && [ -n "$GITHUB_APP_FILE_OWNER" ] \
+                    && [ "$GITHUB_OWNER" != "$GITHUB_APP_FILE_OWNER" ]; then
+                die "--github-owner names '$GITHUB_OWNER', and $GITHUB_APP_OWNER_FILE names '$GITHUB_APP_FILE_OWNER'; they disagree about who owns the agents' App. Nothing was changed."
+            elif [ -n "$GITHUB_OWNER" ]; then
+                BOSUN_OWNER=$GITHUB_OWNER
+            elif [ -n "$GITHUB_APP_FILE_OWNER" ]; then
+                BOSUN_OWNER=$GITHUB_APP_FILE_OWNER
+            else
+                die "neither --github-owner nor $GITHUB_APP_OWNER_FILE names the account that owns the agents' App and the crews' repositories (an App created by hand before this install recorded it there has neither). Pass --github-owner LOGIN and run this again. Nothing was changed."
+            fi
+
+            # THE NOT-YET-REGISTERED PATH, FOR BOTH APPS AT ONCE: the
+            # Library's own App, created right after the agents' App's
+            # own create-github-app, when --knowledge-repo named one and
+            # it does not already exist.
+            if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                run_step create-library-github-app "$PYTHON3" "$SHIPWRIGHT/bin/create-github-app" \
+                    --library --if-missing --code-from-tty ${GITHUB_APP_PORT:+--port "$GITHUB_APP_PORT"}
+                LIBRARY_APP_ID=$(cat "$LIBRARY_APP_ID_FILE") \
+                    || die "create-github-app --library finished but left no app-id at $LIBRARY_APP_ID_FILE"
+                LIBRARY_APP_CREATED_OR_REGISTERED=yes
+            fi
+
+            # install-individuator always builds the daemon from
+            # source, from a git ref it reads with `git archive` —
+            # never the live working tree. Reusing install-privileged's
+            # own extracted tree, at the same path it already placed
+            # it, rather than extracting a second copy.
+            ensure_agent_platform_tree
+
+            # The one bosun entry install-individuator's own
+            # --github-apps-config takes, built through bosun_entry_json.
+            # The Library's own entry, built with the existing
+            # library_entry_json helper, rides along as a second array
+            # element in the SAME call when its App was just created
+            # above -- one install-individuator run registers both.
+            GITHUB_APPS_CONFIG_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-github-apps.XXXXXX")
+            RIGAR_BOSUN_ENTRY_FOR_CREATE=$(bosun_entry_json "$OPERATOR_APP_ID" "$BOSUN_OWNER" \
+                "$RIGAR_CONFIG_AGENTS_ACCOUNT" "$RIGAR_CONFIG_OPERATOR_ACCOUNT" \
+                "$RIGAR_ADMIT_LIBRARY_TO_BOSUN_READ")
+            if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                RIGAR_LIBRARY_ENTRY_FOR_CREATE=$(library_entry_json "$LIBRARY_APP_ID" "$KR_OWNER" "$KR_NAME" "$RIGAR_CONFIG_AGENTS_ACCOUNT")
+                write_apps_config "$GITHUB_APPS_CONFIG_TMP" "$RIGAR_BOSUN_ENTRY_FOR_CREATE" "$RIGAR_LIBRARY_ENTRY_FOR_CREATE" \
+                    || die "could not build the GitHub Apps config for install-individuator"
+            else
+                write_apps_config "$GITHUB_APPS_CONFIG_TMP" "$RIGAR_BOSUN_ENTRY_FOR_CREATE" \
+                    || die "could not build the GitHub Apps config for install-individuator"
+            fi
+
+            RIGAR_CALL_ACCOUNT_FLAGS=$RIGAR_ACCOUNT_FLAGS
+            # The daemon refuses a connection from an account it does not
+            # admit before any verb check, and install-individuator refuses
+            # a config whose verb_accounts names an account the run does
+            # not admit -- so _library joins --account here whenever the
+            # config this call writes names it.
+            if config_names_account "$GITHUB_APPS_CONFIG_TMP" _library; then
+                RIGAR_CALL_ACCOUNT_FLAGS="$RIGAR_CALL_ACCOUNT_FLAGS --account=_library"
+            fi
+
+            # Neither --bosun-host nor --root-ca: the daemon serves its
+            # GitHub socket without the Bosun channel, and no
+            # enrollment ceremony follows.
+            # Run directly rather than through run_step, which exits on
+            # a failure, so the temporary config is removed either way.
+            echo "$PROG: running install-individuator"
+            INDIVIDUATOR_RC=0
+            # The Library's own --github-app-key, as one word (its
+            # --flag=value form has no spaces to split on), left empty
+            # and so unquoted-expanded away entirely when its App was
+            # not just created.
+            RIGAR_LIBRARY_KEY_FLAG=""
+            [ "$LIBRARY_NEEDS_REGISTER" = yes ] \
+                && RIGAR_LIBRARY_KEY_FLAG="--github-app-key=library:$LIBRARY_APP_KEY"
+            # Every value as --flag=value, one word each: install-individuator's
+            # own parser takes no other form and refuses a bare --account as an
+            # unknown option.
+            # --repo names root's own bare copy of agent-platform, which
+            # install-privileged fetched by tag and checked against the
+            # commit the signed manifest names, and --ref names that
+            # commit. Never the operator's clone: root's git would read
+            # whatever a process running as the operator had planted
+            # there (a refs/replace entry swaps an object's content under
+            # its own hash), and build the root daemon from it. Left out,
+            # install-individuator reads ~/builder/agent-platform, which
+            # this shape never creates. --allow-non-main because that
+            # commit is a release, never `main`.
+            #
+            # --bosun-server-account names the account bosun-server runs
+            # as on this shape (the same _bosun named above), so install-
+            # individuator prepares /var/db/bosun for its local client
+            # listener. Left out, bosun-server serves without that
+            # listener, and no operator session can dispatch through it.
+            sudo "$AP_TREE/bin/install-individuator" \
+                --repo=/opt/builder/src/agent-platform.git \
+                --ref="$VERIFIED_AGENT_PLATFORM_COMMIT" --allow-non-main \
+                $RIGAR_CALL_ACCOUNT_FLAGS $RIGAR_ACCOUNT_ROLE_FLAGS ${RIGAR_OPERATOR_ACCOUNT_FLAG} \
+                ${RIGAR_STEWARD_ACCOUNT_FLAGS} \
+                --bosun-server-account=_bosun --machine-name="$MACHINE_NAME" \
+                --github-app-key="bosun:$GITHUB_APP_KEY" \
+                ${RIGAR_LIBRARY_KEY_FLAG} \
+                --github-apps-config="$GITHUB_APPS_CONFIG_TMP" || INDIVIDUATOR_RC=$?
+            rm -f "$GITHUB_APPS_CONFIG_TMP"
+            if [ "$INDIVIDUATOR_RC" -ne 0 ]; then
+                die "install-individuator failed (exit $INDIVIDUATOR_RC); $GITHUB_APP_KEY was not removed. See its output above, then run this again."
+            fi
+
+            # Wait for the daemon to actually report its register
+            # socket bound before trusting it with the only copy of
+            # this key that is not root-only — never shredded on a
+            # guess that install-individuator's own exit 0 was enough.
+            shred_app_key_once_individuator_is_up "$AP_TREE" "$GITHUB_APP_KEY"
+            if [ "$LIBRARY_NEEDS_REGISTER" = yes ]; then
+                shred_app_key_once_individuator_is_up "$AP_TREE" "$LIBRARY_APP_KEY"
+            fi
+        fi
+    fi
+}
+
+# Writes library-app.json into the agents account's own home: kept in step
+# with the Library's App on every run that names --knowledge-repo, whether
+# this run just created or registered it, found it already registered, or
+# is an ordinary rerun -- the same way write-bosun-app-identity always
+# runs, whether or not create-github-app did. $1: the agents account to
+# write it as.
+write_library_app_json() {
+    WLAJ_AGENTS=$1
+    LIBRARY_APP_DIR="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app-library"
+    LIBRARY_APP_ID_FILE="$LIBRARY_APP_DIR/app-id"
+    LIBRARY_BOT_IDENTITY_FILE="$LIBRARY_APP_DIR/bot-identity.json"
+    LIBRARY_APP_ID=$(cat "$LIBRARY_APP_ID_FILE") \
+        || die "no app-id at $LIBRARY_APP_ID_FILE; the Library App route above did not leave one"
+    LIBRARY_BOT_IDENTITY_OUT=$(library_bot_identity "$LIBRARY_BOT_IDENTITY_FILE") \
+        || die "create-github-app --library left no usable bot-identity.json at $LIBRARY_BOT_IDENTITY_FILE"
+    LIBRARY_BOT_LOGIN=$(printf '%s\n' "$LIBRARY_BOT_IDENTITY_OUT" | sed -n '1p')
+    LIBRARY_BOT_USER_ID=$(printf '%s\n' "$LIBRARY_BOT_IDENTITY_OUT" | sed -n '2p')
+    # Read back as the agents account itself, never by path from the
+    # operator: the file is mode 600 under that account's own home, the
+    # same reason the kb-probe script elsewhere reads on standard input
+    # rather than naming a path to open. The file name crosses as an
+    # argument, never joined with its folder into one path, so a quoting
+    # mistake in either half cannot turn into a path the agents account
+    # was not meant to read.
+    LIBRARY_APP_JSON_WANT=$("$PYTHON3" -I -c '
+import json
+import sys
+
+repo, app_id, bot_login, bot_user_id = sys.argv[1:5]
+print(json.dumps({
+    "repo": repo,
+    "app_id": app_id,
+    "bot_login": bot_login,
+    "bot_user_id": int(bot_user_id),
+}))
+' "$KNOWLEDGE_REPO" "$LIBRARY_APP_ID" "$LIBRARY_BOT_LOGIN" "$LIBRARY_BOT_USER_ID") \
+        || die "could not build library-app.json's content"
+    LIBRARY_APP_JSON_EXISTING=$(sudo -u "$WLAJ_AGENTS" -H sh -c \
+        'cd / && cat "$HOME/.config/convivy/$1" 2>/dev/null' sh library-app.json 2>/dev/null) \
+        || LIBRARY_APP_JSON_EXISTING=""
+    if [ "$LIBRARY_APP_JSON_EXISTING" != "$LIBRARY_APP_JSON_WANT" ]; then
+        sudo -u "$WLAJ_AGENTS" -H sh -c '
+set -eu
+cd /
+umask 0077
+DIR="$HOME/.config/convivy"
+mkdir -p "$DIR"
+FILE="$DIR/library-app.json"
+TMP="$FILE.tmp.$$"
+printf "%s\n" "$1" > "$TMP"
+chmod 0600 "$TMP"
+mv "$TMP" "$FILE"
+' sh "$LIBRARY_APP_JSON_WANT" || die "could not write library-app.json as $WLAJ_AGENTS"
     fi
 }
 
@@ -1118,8 +2968,100 @@ if [ "$ROLE" = server ]; then
         PRIVILEGED_TREE="/opt/builder/src/shipwright@$SW_SHA"
         case "$PLATFORM" in
             linux) ROOT_PYTHON3=/usr/bin/python3 ;;
-            macos) ROOT_PYTHON3=/opt/homebrew/bin/python3 ;;
+            macos) ROOT_PYTHON3=$MAC_ROOT_PYTHON3 ;;
         esac
+
+        # REFUSED BEFORE ANYTHING BELOW CHANGES THE MACHINE (the sudo mkdir
+        # just below, then provision-accounts): more than one entity already
+        # recorded in /opt/builder/install.json needs its primary entity's
+        # own knowledge checkout confirmed on GitHub first — install-payload
+        # asks the same question when a second entity is added to a running
+        # install, asked here too since this path can also reach a machine
+        # that already has one prepared (provision-accounts run by hand,
+        # then a GitHub checkout placed in the primary entity's account).
+        #
+        # /opt/builder/install.json is root-owned; only `cat` runs with
+        # that privilege, a plain system binary, never account_entities.py,
+        # which is read from $SHIPWRIGHT instead, by this process, as the
+        # operator — $PRIVILEGED_TREE carries no copy yet at this point, and
+        # root or `agents` reading $SHIPWRIGHT directly is exactly what
+        # placing a tree for root first (below) exists to avoid; the
+        # operator reading their own checkout as themselves is not that.
+        # `set -eu` is in force, so every fallible capture below is the
+        # condition of an `if`, never a bare assignment: a bare `VAR=$(cmd)`
+        # that fails would end this script right there, with `cmd`'s own
+        # exit code and no message, before any `die` below ever ran.
+        INSTALL_JSON_TMP=$(mktemp)
+        if sudo cat /opt/builder/install.json >"$INSTALL_JSON_TMP" 2>/dev/null; then
+            if ENTITY_INFO=$("$PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/bin")
+import account_entities as ae
+entities = ae.read_entities(sys.argv[2])
+print(len(entities))
+print(ae.account_pairs(entities)[0][0])
+' "$SHIPWRIGHT" "$INSTALL_JSON_TMP"); then
+                :
+            else
+                rm -f "$INSTALL_JSON_TMP"
+                die "could not read the entities in /opt/builder/install.json"
+            fi
+        else
+            # No file to read (the common case: a fresh install, or a
+            # single-entity one) is account_entities.read_entities' own
+            # "missing file" rule, a single entity named default — never a
+            # refusal by itself.
+            ENTITY_INFO="1
+agents"
+        fi
+        rm -f "$INSTALL_JSON_TMP"
+        ENTITY_COUNT=$(printf '%s\n' "$ENTITY_INFO" | sed -n '1p')
+        PRIMARY_AGENTS=$(printf '%s\n' "$ENTITY_INFO" | sed -n '2p')
+        if [ "$ENTITY_COUNT" -gt 1 ]; then
+            # The one copy of this sentence: bin/knowledge_origin.py's own
+            # multi_entity_local_refusal, also printed by bin/install-payload
+            # for the same rule.
+            if MULTI_ENTITY_REFUSAL=$("$PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/bin")
+import knowledge_origin as ko
+print(ko.multi_entity_local_refusal(int(sys.argv[2])))
+' "$SHIPWRIGHT" "$ENTITY_COUNT"); then
+                :
+            else
+                die "could not build the multi-entity refusal message"
+            fi
+            # Run only git here, as the primary entity's own agents account:
+            # that account cannot read $SHIPWRIGHT, so it cannot run
+            # knowledge_origin.py itself, only a plain system binary. A
+            # missing account, a missing CREWS_ROOT, or no knowledge
+            # checkout under it all exit nonzero here, the same way a
+            # missing account already makes a real `sudo -u` fail, and all
+            # three refuse with the one message above, never distinguished
+            # by name.
+            if KB_URL=$(sudo -u "$PRIMARY_AGENTS" -H sh -c '
+                CONFIG_DIR="$HOME/.config/convivy"
+                # Read as install-payload reads it (its configured_root):
+                # surrounding quotes tolerated, a leading ~ meaning home.
+                CREWS_ROOT=$(sed -n "s/^[[:space:]]*CREWS_ROOT[[:space:]]*=[[:space:]]*//p" "$CONFIG_DIR/session-agent.env" 2>/dev/null | head -n 1 | sed "s/[[:space:]]*\$//; s/^\"\(.*\)\"\$/\1/; s/^'"'"'\(.*\)'"'"'\$/\1/")
+                case "$CREWS_ROOT" in "~"|"~/"*) CREWS_ROOT="$HOME${CREWS_ROOT#?}" ;; esac
+                [ -n "$CREWS_ROOT" ] && [ -d "$CREWS_ROOT/knowledge/.git" ] || exit 3
+                exec git -C "$CREWS_ROOT/knowledge" remote get-url origin
+            ' 2>/dev/null); then
+                :
+            else
+                die "$MULTI_ENTITY_REFUSAL. Nothing was changed."
+            fi
+            # Classified here, in this process, never by the primary
+            # entity's own account: the URL crosses on standard input,
+            # never as an argument, so it never appears in a process
+            # listing.
+            KB_KIND=$(printf '%s\n' "$KB_URL" | "$PYTHON3" -I "$SHIPWRIGHT/bin/knowledge_origin.py" --classify-stdin) \
+                || die "could not tell whether $PRIMARY_AGENTS's knowledge checkout's origin is local or on GitHub"
+            if [ "$KB_KIND" = local ]; then
+                die "$MULTI_ENTITY_REFUSAL. Nothing was changed."
+            fi
+        fi
 
         # REFUSED BEFORE IT IS EVER ARCHIVED FOR ROOT: the same check
         # install-privileged's own extract() applies to every commit it
@@ -1133,7 +3075,10 @@ if [ "$ROLE" = server ]; then
 
         echo "$PROG: placing shipwright@$SW_SHA at $PRIVILEGED_TREE for install-privileged"
         sudo mkdir -p "$PRIVILEGED_TREE" || die "could not create $PRIVILEGED_TREE as root"
-        git -C "$SHIPWRIGHT" archive "$SW_SHA" | sudo tar -x -C "$PRIVILEGED_TREE" \
+        # tar.umask=0022: git archive writes 0775 by default, and tar run as
+        # root keeps archive modes, so the root group could write the tree
+        # and install-privileged refuses to run from it.
+        git -C "$SHIPWRIGHT" -c tar.umask=0022 archive "$SW_SHA" | sudo tar -x -C "$PRIVILEGED_TREE" \
             || die "could not extract shipwright@$SW_SHA into $PRIVILEGED_TREE"
         run_step provision-accounts sudo "$ROOT_PYTHON3" -I \
             "$PRIVILEGED_TREE/bin/provision-accounts" --shape three
@@ -1141,39 +3086,158 @@ if [ "$ROLE" = server ]; then
             "$PRIVILEGED_TREE/bin/install-privileged" --shape three --org "$ORG" \
             --release "$TAG" --commit "shipwright=$VERIFIED_SHIPWRIGHT_COMMIT" \
             --commit "agent-platform=$VERIFIED_AGENT_PLATFORM_COMMIT" \
-            --commit "library=$VERIFIED_LIBRARY_COMMIT"
+            --commit "library=$VERIFIED_LIBRARY_COMMIT" \
+            --commit "convivy-orient=$VERIFIED_CONVIVY_ORIENT_COMMIT"
+
+        # `$ACCOUNT_PAIR_LIST` NAMES EVERY ENTITY'S OWN agents:reviewers:entity
+        # ACCOUNT TRIPLE, IN account_entities ORDER, NEVER JUST THE FIRST: on
+        # an install whose /opt/builder/install.json already names more
+        # than one entity (prepared before this run, since nothing in this
+        # script itself ever writes more than one), provision-accounts
+        # just created one agents/reviewers pair per entity, never a bare
+        # `agents` account, and stand-up-backend's own per-entity `place`
+        # step (entity_scoped_args) expects a clone under every one of
+        # their homes, not only the first's. The loop below gives each its
+        # own, and also builds install-individuator's own --account and
+        # --account-role flags, one pair of accounts per entity, each
+        # --account token tagged `:<entity>` so the root Individuator sends
+        # the right entity at redemption.
+        #
+        # FALLS BACK TO THE BARE agents:reviewers:default TRIPLE ONLY WHEN
+        # THE MODULE ITSELF IS MISSING — a release from before
+        # account_entities.py existed has no such module in the tree just
+        # placed for root. Anything else that goes wrong reading it (a
+        # malformed install.json, say) is a real problem with this install,
+        # and is left to surface rather than masked into the single,
+        # default entity.
+        ACCOUNT_PAIR_LIST=$(sudo "$ROOT_PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/bin")
+try:
+    import account_entities as ae
+except (ImportError, ModuleNotFoundError):
+    print("agents:reviewers:default")
+else:
+    entities = ae.read_entities(sys.argv[2])
+    for entity, (name, reviewers) in zip(entities, ae.account_pairs(entities)):
+        print(name + ":" + reviewers + ":" + entity)
+' "$PRIVILEGED_TREE" "/opt/builder/install.json") \
+            || die "could not read the entities in /opt/builder/install.json to name each one's agents and reviewers accounts; fix or remove that file and run this again"
+
+        # THE STEWARD'S OWN ACCOUNT (install.json's `steward.account`,
+        # platform decision 0121), read back the same way ACCOUNT_PAIR_LIST
+        # just above is: empty on every install until an administrator
+        # names one with `install-privileged --steward-account`, which this
+        # script never runs itself.
+        STEWARD_ACCOUNT=$(sudo "$ROOT_PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/bin")
+try:
+    import account_entities as ae
+except (ImportError, ModuleNotFoundError):
+    pass
+else:
+    account = ae.read_steward_account(sys.argv[2])
+    if account:
+        print(account)
+' "$PRIVILEGED_TREE" "/opt/builder/install.json") \
+            || die "could not read the steward's account in /opt/builder/install.json"
+
+        AGENTS_LIST=""
+        INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS=""
+        INDIVIDUATOR_ACCOUNT_ROLE_FLAGS=""
+        for ENTITY_PAIR in $ACCOUNT_PAIR_LIST; do
+            ENTITY_PAIR_AGENTS=${ENTITY_PAIR%%:*}
+            ENTITY_PAIR_REST=${ENTITY_PAIR#*:}
+            ENTITY_PAIR_REVIEWERS=${ENTITY_PAIR_REST%%:*}
+            ENTITY_PAIR_ENTITY=${ENTITY_PAIR_REST#*:}
+            AGENTS_LIST="$AGENTS_LIST $ENTITY_PAIR_AGENTS"
+            INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS="$INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS --account=$ENTITY_PAIR_AGENTS:$ENTITY_PAIR_ENTITY --account=$ENTITY_PAIR_REVIEWERS:$ENTITY_PAIR_ENTITY"
+            INDIVIDUATOR_ACCOUNT_ROLE_FLAGS="$INDIVIDUATOR_ACCOUNT_ROLE_FLAGS --account-role=$ENTITY_PAIR_REVIEWERS:reviewers"
+        done
+        AGENTS_LIST=${AGENTS_LIST# }
+        INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS=${INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS# }
+        INDIVIDUATOR_ACCOUNT_ROLE_FLAGS=${INDIVIDUATOR_ACCOUNT_ROLE_FLAGS# }
+
+        # THE GITHUB APP ROUTE (see run_individuator_github_app_route's own
+        # comment): run here, in the same place and order as `--shape two`
+        # runs it, right after install-privileged and before anything below
+        # runs as an entity's own agents account. $PRIMARY_AGENTS, read by
+        # the multi-entity preflight above, names the bosun entry's own
+        # "accounts" field the same way `--shape two`'s bare $AGENTS does;
+        # the three-account shape admits no operator account to the root
+        # Individuator ("no" below — see the function's own $4). This
+        # shape handles the Library's own App the same way `--shape two`
+        # does (the first "yes"), and always admits `_library` to the
+        # bosun entry's own `read` verb (the second "yes" — see $6).
+        # $STEWARD_ACCOUNT (see $7) rides along whenever install.json
+        # already names one.
+        run_individuator_github_app_route "$INDIVIDUATOR_ENTITY_ACCOUNT_FLAGS" \
+            "$INDIVIDUATOR_ACCOUNT_ROLE_FLAGS" "$AGENTS_LIST" no yes yes "$STEWARD_ACCOUNT"
+
+        # LIBRARY-APP.JSON: kept in step with the Library's App, in every
+        # entity's own agents account, on every run that names
+        # --knowledge-repo -- the same reason and the same helper
+        # `--shape two`'s own call below uses.
+        if [ -n "$KNOWLEDGE_REPO" ]; then
+            for ENTITY_AGENTS in $AGENTS_LIST; do
+                write_library_app_json "$ENTITY_AGENTS"
+            done
+        fi
 
         # EVERY AGENTS OR ROOT STEP FROM HERE ON READS ITS OWN CLONES OF THE
-        # RELEASE, MADE AS `agents`, NEVER THE OPERATOR'S ($SHIPWRIGHT) AND
-        # NEVER THE ROOT-OWNED EXTRACTED TREE ($PRIVILEGED_TREE), which carries
-        # no `.git` for a tool that reads one (install-payload's own --ref
-        # resolution, install-backend's default source lookup) to resolve
-        # from. `agents` now exists, provisioned above, so it can hold a clone
-        # of its own for the first time.
-        AGENTS_HOME=$(sudo -u "$AGENTS" -H sh -c 'printf %s "$HOME"') \
-            || die "could not resolve the $AGENTS account's home to clone the release into"
-        case "$AGENTS_HOME" in
-            /*) ;;
-            *) die "the $AGENTS account's home is not an absolute path: $AGENTS_HOME" ;;
-        esac
-        AGENTS_SRC_DIR="$AGENTS_HOME/src"
-        echo "$PROG: cloning $TAG into $AGENTS_SRC_DIR as $AGENTS"
-        sudo -u "$AGENTS" -H mkdir -p "$AGENTS_SRC_DIR" || die "could not create $AGENTS_SRC_DIR as $AGENTS"
-        for REPO_NAME in $TAGGED_REPOS; do
-            agents_clone_or_verify "$REPO_NAME" "$TAG"
-        done
-        agents_clone_or_verify write-better "$WRITE_BETTER_COMMIT" commit
+        # RELEASE, MADE AS EACH ENTITY'S OWN agents ACCOUNT, NEVER THE
+        # OPERATOR'S ($SHIPWRIGHT) AND NEVER THE ROOT-OWNED EXTRACTED TREE
+        # ($PRIVILEGED_TREE), which carries no `.git` for a tool that reads
+        # one (install-payload's own --ref resolution, install-backend's
+        # default source lookup) to resolve from. Every name in
+        # $AGENTS_LIST now exists, provisioned above, so each can hold a
+        # clone of its own for the first time. $AGENTS, $AGENTS_HOME and
+        # $AGENTS_SRC_DIR are left naming the first (primary) entity once
+        # this loop ends, for the steps below that run once rather than per
+        # entity (install-payload, the agents-claude-code check, and
+        # stand-up-backend itself, which runs every other per-entity step).
+        PRIMARY_AGENTS=""
+        PRIMARY_AGENTS_HOME=""
+        for ENTITY_AGENTS in $AGENTS_LIST; do
+            ENTITY_AGENTS_HOME=$(sudo -u "$ENTITY_AGENTS" -H sh -c 'printf %s "$HOME"') \
+                || die "could not resolve the $ENTITY_AGENTS account's home to clone the release into"
+            case "$ENTITY_AGENTS_HOME" in
+                /*) ;;
+                *) die "the $ENTITY_AGENTS account's home is not an absolute path: $ENTITY_AGENTS_HOME" ;;
+            esac
+            ENTITY_AGENTS_SRC_DIR="$ENTITY_AGENTS_HOME/src"
+            echo "$PROG: cloning $TAG into $ENTITY_AGENTS_SRC_DIR as $ENTITY_AGENTS"
+            # umask 022, never the inherited login umask: sudo's own PAM session
+            # resets it for this account (see agents_clone_or_verify's own comment),
+            # so $ENTITY_AGENTS_SRC_DIR must set it itself to come out 0755.
+            sudo -u "$ENTITY_AGENTS" -H sh -c 'umask 022 && exec mkdir -p "$1"' sh "$ENTITY_AGENTS_SRC_DIR" \
+                || die "could not create $ENTITY_AGENTS_SRC_DIR as $ENTITY_AGENTS"
+            AGENTS=$ENTITY_AGENTS
+            AGENTS_SRC_DIR=$ENTITY_AGENTS_SRC_DIR
+            for REPO_NAME in $TAGGED_REPOS; do
+                agents_clone_or_verify "$REPO_NAME" "$TAG"
+            done
+            agents_clone_or_verify write-better "$WRITE_BETTER_COMMIT" commit
 
-        # THE SAME CHECK, AGAINST THE CLONES JUST MADE, never trusted merely
-        # because the operator's own clones already passed it: the two are
-        # separate trees made by separate commands, and only this confirms
-        # what `agents` is about to run is what was signed.
-        AGENTS_VERIFY_RC=0
-        verify_release "$TAG" "$AGENTS_SRC_DIR" || AGENTS_VERIFY_RC=$?
-        if [ "$AGENTS_VERIFY_RC" -ne 0 ]; then
-            echo "$PROG: refusing — $AGENTS's own clones of $TAG did not verify (exit $AGENTS_VERIFY_RC), so no installer was run." >&2
-            exit "$AGENTS_VERIFY_RC"
-        fi
+            # THE SAME CHECK, AGAINST THE CLONES JUST MADE, never trusted merely
+            # because the operator's own clones already passed it: the two are
+            # separate trees made by separate commands, and only this confirms
+            # what $ENTITY_AGENTS is about to run is what was signed.
+            AGENTS_VERIFY_RC=0
+            verify_release "$TAG" "$AGENTS_SRC_DIR" "$AGENTS" || AGENTS_VERIFY_RC=$?
+            if [ "$AGENTS_VERIFY_RC" -ne 0 ]; then
+                echo "$PROG: refusing — $AGENTS's own clones of $TAG did not verify (exit $AGENTS_VERIFY_RC), so no installer was run." >&2
+                exit "$AGENTS_VERIFY_RC"
+            fi
+            if [ -z "$PRIMARY_AGENTS" ]; then
+                PRIMARY_AGENTS=$ENTITY_AGENTS
+                PRIMARY_AGENTS_HOME=$ENTITY_AGENTS_HOME
+            fi
+        done
+        AGENTS=$PRIMARY_AGENTS
+        AGENTS_HOME=$PRIMARY_AGENTS_HOME
+        AGENTS_SRC_DIR="$AGENTS_HOME/src"
 
         # stand-up-backend leaves `provision` out of this shape because it runs
         # as `agents` and root's copy; this is the one place holding the
@@ -1184,7 +3248,22 @@ if [ "$ROLE" = server ]; then
         if [ "$PLATFORM" = linux ]; then
             run_step provision-backend sudo "$ROOT_PYTHON3" -I "$PRIVILEGED_TREE/bin/provision-backend"
         fi
-        run_step install-payload sudo -u "$AGENTS" -H sh "$AGENTS_SRC_DIR/shipwright/bin/install-payload"
+        # As the primary entity's own agents account, before install-payload
+        # ever reaches its own local-knowledge-repository path.
+        clone_knowledge_repo "$AGENTS" "$AGENTS_SRC_DIR"
+        # From /, not the operator's working directory, which agents cannot
+        # enter: GNU find in install-payload exits 1 when it cannot return to
+        # the directory it started in.
+        #
+        # --ref and --expect-commit pin this to the release verify_release
+        # just checked. Without them, install-payload defaults to `stable`
+        # whenever this clone carries refs/heads/stable or
+        # refs/remotes/origin/stable — which a plain `git clone --branch
+        # "$TAG"` leaves alongside the checked-out tag — so the deployed
+        # payload would come from stable, a ref the manifest never verified.
+        run_step install-payload sudo -u "$AGENTS" -H sh -c 'umask 022 && cd / && exec sh "$0" "$@"' \
+            "$AGENTS_SRC_DIR/shipwright/bin/install-payload" \
+            "--ref=$TAG" "--expect-commit=$VERIFIED_SHIPWRIGHT_COMMIT"
         # write-better ships no release tag, so the backend installer would
         # otherwise resolve it against its own origin/main, which can have
         # moved past the release since the manifest was signed. Pin it to the
@@ -1198,9 +3277,177 @@ if [ "$ROLE" = server ]; then
         # `--from` points its own `place` step at the agents clones above,
         # since this tree carries no `.git` for install-backend's default
         # source lookup to resolve from.
+        # Crews run as `agents`, and stand-up-backend's register step runs
+        # register-mcp as `agents`, which registers through that account's own
+        # `claude`. Installed the way the operator's is, from / since `agents`
+        # cannot enter the operator's directory. Signing in stays a person's
+        # act, so the done message names it.
+        if ! sudo -u "$AGENTS" -H sh -c 'test -x "$HOME/.local/bin/claude"' </dev/null; then
+            run_step agents-claude-code sudo -u "$AGENTS" -H sh -c \
+                'umask 022 && cd / && curl -fsSL https://claude.ai/install.sh | bash'
+            AGENTS_CLAUDE_INSTALLED_NOW=yes
+        fi
         run_step stand-up-backend sudo "$ROOT_PYTHON3" -I \
             "$PRIVILEGED_TREE/bin/stand-up-backend" \
-            --shape three --seed-registry --activate \
+            --shape three --seed-registry --activate --release "$TAG" \
+            --commit "write-better=$VERIFIED_WRITE_BETTER_COMMIT" \
+            --from "$AGENTS_SRC_DIR"
+    elif [ "$SHAPE" = two ]; then
+        # THE TWO-ACCOUNT SHAPE, ON THE SAME MODEL AS THREE ABOVE, MINUS
+        # EVERY REVIEWERS PIECE: no `reviewers` account, no review launcher,
+        # no approver key and no reviewers' tooling. Those are
+        # provision-accounts' and install-privileged's own `--shape three`
+        # steps, never reached here, so leaving this shape's steps at
+        # `--shape two` is what keeps them out.
+        SW_SHA=$VERIFIED_SHIPWRIGHT_COMMIT
+        PRIVILEGED_TREE="/opt/builder/src/shipwright@$SW_SHA"
+        case "$PLATFORM" in
+            linux) ROOT_PYTHON3=/usr/bin/python3 ;;
+            macos) ROOT_PYTHON3=$MAC_ROOT_PYTHON3 ;;
+        esac
+
+        # THE OPERATOR'S OWN ACCOUNT, the same name run_individuator_github_app_route
+        # computes for itself below (it always runs as the operator too):
+        # this shape's steward is always its own single human account, so
+        # install-privileged is told below to record it as install.json's
+        # own steward (platform decision 0121).
+        OPERATOR_ACCOUNT=$(id -un)
+
+        # REFUSED BEFORE IT IS EVER ARCHIVED FOR ROOT: the same check
+        # install-privileged's own extract() applies to every commit it
+        # extracts, so a tree with one is refused here too rather than
+        # placed as root first and only caught the next time install-
+        # privileged runs.
+        BAD_ENTRY=$(git -C "$SHIPWRIGHT" ls-tree -r "$SW_SHA" | first_link_or_gitlink)
+        if [ -n "$BAD_ENTRY" ]; then
+            die "shipwright@$SW_SHA holds a symbolic link or a submodule (gitlink), which is refused before it is ever placed for root: $BAD_ENTRY. Nothing was changed."
+        fi
+
+        echo "$PROG: placing shipwright@$SW_SHA at $PRIVILEGED_TREE for install-privileged"
+        sudo mkdir -p "$PRIVILEGED_TREE" || die "could not create $PRIVILEGED_TREE as root"
+        git -C "$SHIPWRIGHT" -c tar.umask=0022 archive "$SW_SHA" | sudo tar -x -C "$PRIVILEGED_TREE" \
+            || die "could not extract shipwright@$SW_SHA into $PRIVILEGED_TREE"
+        run_step provision-accounts sudo "$ROOT_PYTHON3" -I \
+            "$PRIVILEGED_TREE/bin/provision-accounts" --shape two
+        # --steward-account names this shape's own operator account on every
+        # run, never just the first: a rerun that already recorded the same
+        # account carries it forward unchanged (install-privileged's own
+        # steward_setting), and a rerun whose install.json names some other
+        # account as steward is refused here, by the same function, before
+        # anything else changes.
+        run_step install-privileged sudo "$ROOT_PYTHON3" -I \
+            "$PRIVILEGED_TREE/bin/install-privileged" --shape two --org "$ORG" \
+            --release "$TAG" --commit "shipwright=$VERIFIED_SHIPWRIGHT_COMMIT" \
+            --commit "agent-platform=$VERIFIED_AGENT_PLATFORM_COMMIT" \
+            --commit "library=$VERIFIED_LIBRARY_COMMIT" \
+            --commit "convivy-orient=$VERIFIED_CONVIVY_ORIENT_COMMIT" \
+            --steward-account="$OPERATOR_ACCOUNT"
+
+        # THE INSTALL'S OWN ENTITY, read the same way account_entities.py
+        # reads it everywhere else -- a missing install.json, or one with no
+        # `entities` key, names the single entity `default` -- then collapsed
+        # through two_account_entities exactly as install-privileged's own
+        # run-register code already does: this shape never provisions more
+        # than the bare `agents` account, so an install.json already naming
+        # more than one entity collapses to `default` rather than naming an
+        # account this shape has no second account for. Read as the
+        # operator, from $SHIPWRIGHT (never $PRIVILEGED_TREE, which carries
+        # no copy of account_entities.py until install-privileged's own
+        # archive below places one for root) -- the same split the shape-
+        # three preflight already draws between reading install.json's bytes
+        # (root-owned; sudo cat alone) and reading account_entities.py
+        # (the operator's own checkout, as themselves).
+        INSTALL_JSON_TMP=$(mktemp "${TMPDIR:-/tmp}/.builder-install-entity.XXXXXX")
+        if sudo cat /opt/builder/install.json >"$INSTALL_JSON_TMP" 2>/dev/null; then
+            ENTITY=$("$PYTHON3" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1] + "/bin")
+import account_entities as ae
+print(ae.two_account_entities(ae.read_entities(sys.argv[2]))[0])
+' "$SHIPWRIGHT" "$INSTALL_JSON_TMP") || { rm -f "$INSTALL_JSON_TMP"; die "could not read the entity in /opt/builder/install.json"; }
+        else
+            ENTITY=default
+        fi
+        rm -f "$INSTALL_JSON_TMP"
+
+        # THE GITHUB APP ROUTE (see run_individuator_github_app_route's own
+        # comment): run here, after provision-accounts and install-
+        # privileged have created `agents` and `_bosun`, and before
+        # anything below runs as `agents`: install-payload is the first
+        # such step that needs a token the daemon mints. The first "yes"
+        # below: the two-account shape admits its own operator account to
+        # the root Individuator and grants it rulesets-read and
+        # installation-status. The second "yes": this route also handles
+        # the Library's own App, when --knowledge-repo names a GitHub
+        # repository. The third "no": this shape never admits `_library`
+        # to the bosun entry's own `read` verb -- see the function's own
+        # $6. $OPERATOR_ACCOUNT rides as $7, the steward's own account: on
+        # this shape it is always the same account the first "yes" already
+        # admitted as the operator, so the function adds only
+        # --dispatch-steward-account for it, never a second --account or
+        # --operator-account. $ENTITY rides as $8, tagging both `$AGENTS`'
+        # own --account token and, inside the function, the operator's.
+        run_individuator_github_app_route "--account=$AGENTS:$ENTITY" "" "$AGENTS" yes yes no \
+            "$OPERATOR_ACCOUNT" "$ENTITY"
+
+        # LIBRARY-APP.JSON: kept in step with the Library's App on every
+        # run that names --knowledge-repo, whether this run just created or
+        # registered it (above), found it already registered, or is an
+        # ordinary rerun -- the same way write-bosun-app-identity always
+        # runs below, whether or not create-github-app did. Written as the
+        # agents account itself, into that account's own home, never by
+        # the operator with a chown afterward.
+        if [ -n "$KNOWLEDGE_REPO" ]; then
+            write_library_app_json "$AGENTS"
+        fi
+
+        # EVERY AGENTS OR ROOT STEP FROM HERE ON READS ITS OWN CLONES OF THE
+        # RELEASE, MADE AS `agents`, exactly as the three-account shape's own
+        # steps do, for the same reason.
+        AGENTS_HOME=$(sudo -u "$AGENTS" -H sh -c 'printf %s "$HOME"') \
+            || die "could not resolve the $AGENTS account's home to clone the release into"
+        case "$AGENTS_HOME" in
+            /*) ;;
+            *) die "the $AGENTS account's home is not an absolute path: $AGENTS_HOME" ;;
+        esac
+        AGENTS_SRC_DIR="$AGENTS_HOME/src"
+        echo "$PROG: cloning $TAG into $AGENTS_SRC_DIR as $AGENTS"
+        # umask 022, never the inherited login umask: sudo's own PAM session
+        # resets it for this account (see agents_clone_or_verify's own comment),
+        # so $AGENTS_SRC_DIR must set it itself to come out 0755.
+        sudo -u "$AGENTS" -H sh -c 'umask 022 && exec mkdir -p "$1"' sh "$AGENTS_SRC_DIR" \
+            || die "could not create $AGENTS_SRC_DIR as $AGENTS"
+        for REPO_NAME in $TAGGED_REPOS; do
+            agents_clone_or_verify "$REPO_NAME" "$TAG"
+        done
+        agents_clone_or_verify write-better "$WRITE_BETTER_COMMIT" commit
+
+        # THE SAME CHECK, AGAINST THE CLONES JUST MADE, never trusted merely
+        # because the operator's own clones already passed it.
+        AGENTS_VERIFY_RC=0
+        verify_release "$TAG" "$AGENTS_SRC_DIR" "$AGENTS" || AGENTS_VERIFY_RC=$?
+        if [ "$AGENTS_VERIFY_RC" -ne 0 ]; then
+            echo "$PROG: refusing — $AGENTS's own clones of $TAG did not verify (exit $AGENTS_VERIFY_RC), so no installer was run." >&2
+            exit "$AGENTS_VERIFY_RC"
+        fi
+
+        # Linux only, as in the three-account branch: Homebrew refuses root,
+        # and macOS needs neither sandbox package.
+        if [ "$PLATFORM" = linux ]; then
+            run_step provision-backend sudo "$ROOT_PYTHON3" -I "$PRIVILEGED_TREE/bin/provision-backend"
+        fi
+        clone_knowledge_repo "$AGENTS" "$AGENTS_SRC_DIR"
+        run_step install-payload sudo -u "$AGENTS" -H sh -c 'umask 022 && cd / && exec sh "$0" "$@"' \
+            "$AGENTS_SRC_DIR/shipwright/bin/install-payload" \
+            "--ref=$TAG" "--expect-commit=$VERIFIED_SHIPWRIGHT_COMMIT"
+        if ! sudo -u "$AGENTS" -H sh -c 'test -x "$HOME/.local/bin/claude"' </dev/null; then
+            run_step agents-claude-code sudo -u "$AGENTS" -H sh -c \
+                'umask 022 && cd / && curl -fsSL https://claude.ai/install.sh | bash'
+            AGENTS_CLAUDE_INSTALLED_NOW=yes
+        fi
+        run_step stand-up-backend sudo "$ROOT_PYTHON3" -I \
+            "$PRIVILEGED_TREE/bin/stand-up-backend" \
+            --shape two --seed-registry --activate --release "$TAG" \
             --commit "write-better=$VERIFIED_WRITE_BETTER_COMMIT" \
             --from "$AGENTS_SRC_DIR"
     else
@@ -1212,31 +3459,141 @@ if [ "$ROLE" = server ]; then
         else
             run_step provision-backend "$PYTHON3" "$SHIPWRIGHT/bin/provision-backend" --no-install
         fi
-        run_step install-payload sh "$SHIPWRIGHT/bin/install-payload"
+        clone_knowledge_repo ""
+        # --ref and --expect-commit pin this to the release verify_release
+        # just checked. Without them, install-payload defaults to `stable`
+        # whenever this clone carries refs/heads/stable or
+        # refs/remotes/origin/stable, so the deployed payload would come from
+        # stable, a ref the manifest never verified.
+        run_step install-payload sh "$SHIPWRIGHT/bin/install-payload" \
+            "--ref=$TAG" "--expect-commit=$VERIFIED_SHIPWRIGHT_COMMIT"
+        # Without --release the backend installer places agent-platform,
+        # library and convivy-orient from origin/stable, the newest release,
+        # so `--release 0.7.0` deployed 0.7.1's backend once 0.7.1 shipped.
         # write-better ships no release tag, so the backend installer would
         # otherwise resolve it against its own origin/main, which can have
         # moved past the release since the manifest was signed. Pin it to the
         # commit verify_release checked, as builder-update does.
         run_step stand-up-backend "$PYTHON3" "$SHIPWRIGHT/bin/stand-up-backend" \
-            --shape single --seed-registry --activate \
+            --shape single --seed-registry --activate --release "$TAG" \
             --commit "write-better=$VERIFIED_WRITE_BETTER_COMMIT"
     fi
-    if [ "$NO_GITHUB_APP" != yes ]; then
+    co_launch_step
+    # `--shape two` AND `--shape three` ALREADY RAN create-github-app
+    # ABOVE, through the root Individuator route: its own branch set
+    # GITHUB_APP_EXISTED (and GITHUB_APP_ALREADY_REGISTERED) already, and
+    # its App's key is gone by now (shredded) or was never created
+    # (--no-github-app) — never run create-github-app a second time here
+    # for either shape.
+    if [ "$NO_GITHUB_APP" != yes ] && [ "$SHAPE" != two ] && [ "$SHAPE" != three ]; then
         # Checked before the step runs, since --if-missing's own exit tells
         # us nothing: it exits 0 whether this run created the key or found
         # one already there, and the done message below needs to say which.
         GITHUB_APP_KEY="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app/app.pem"
         GITHUB_APP_EXISTED=no
         [ -f "$GITHUB_APP_KEY" ] && GITHUB_APP_EXISTED=yes
+        # --port only when the operator fixed one, so the default stays any
+        # free port. The value is digits only, checked above, so leaving the
+        # expansion unquoted splits it into exactly the two words.
         run_step create-github-app "$PYTHON3" "$SHIPWRIGHT/bin/create-github-app" \
-            --if-missing --code-from-tty
+            --if-missing --code-from-tty ${GITHUB_APP_PORT:+--port "$GITHUB_APP_PORT"}
+    fi
+    # RUN ON EVERY SHAPE, WHETHER OR NOT create-github-app RAN JUST NOW:
+    # `--shape two`'s own "already registered" rerun path above never calls
+    # create-github-app at all, so this is the one place that always checks
+    # for an app-slug and keeps the operator's own bosun-app.json in step
+    # with it — on a fresh install, right after the App above, and on a
+    # rerun or update of a machine that already had one.
+    if [ "$NO_GITHUB_APP" != yes ]; then
+        run_step write-bosun-app-identity "$PYTHON3" "$SHIPWRIGHT/bin/write-bosun-app-identity"
+    fi
+    if [ "$SHAPE" = two ] || [ "$SHAPE" = three ]; then
+        if [ "$NO_GITHUB_APP" = yes ]; then
+            run_step install-merge-rule "$PYTHON3" "$SHIPWRIGHT/bin/install-merge-rule" \
+                --shape "$SHAPE" --no-github-app
+        else
+            # THE ACCOUNT THE MERGE RULESET BELONGS ON: the same account
+            # the bosun entry trusts above (--github-owner, else the
+            # app-owner file create-github-app writes), resolved afresh
+            # here since the App route's own BOSUN_OWNER is set only when
+            # it actually creates the App, never on a rerun or under
+            # --no-github-app, for either shape.
+            # Never $ORG, the component organisation Builder's own
+            # repositories are cloned from: the crews' repositories and
+            # the agents' App live on a different account than that.
+            # Left out entirely (no --org-default) when neither source
+            # names one, so install-merge-rule asks with no default
+            # rather than offering $ORG.
+            MERGE_RULE_OWNER_FILE="${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/github-app/app-owner"
+            MERGE_RULE_OWNER=""
+            if [ -n "$GITHUB_OWNER" ]; then
+                MERGE_RULE_OWNER=$GITHUB_OWNER
+            elif [ -f "$MERGE_RULE_OWNER_FILE" ]; then
+                MERGE_RULE_OWNER=$(cat "$MERGE_RULE_OWNER_FILE")
+            fi
+            if [ -n "$MERGE_RULE_OWNER" ]; then
+                run_step install-merge-rule "$PYTHON3" "$SHIPWRIGHT/bin/install-merge-rule" \
+                    --shape "$SHAPE" --org-default "$MERGE_RULE_OWNER"
+            else
+                run_step install-merge-rule "$PYTHON3" "$SHIPWRIGHT/bin/install-merge-rule" \
+                    --shape "$SHAPE"
+            fi
+        fi
     fi
     echo
     if [ "${CLAUDE_INSTALLED_NOW:-no}" = yes ]; then
         echo "Claude Code was installed just now; run \`claude\` once to sign in before it runs a crew."
     fi
-    if [ "$SHAPE" = three ]; then
+    if [ "${AGENTS_CLAUDE_INSTALLED_NOW:-no}" = yes ]; then
+        echo "Claude Code was installed for the $AGENTS account just now. Sign it in once before it runs a crew:"
+        echo "    sudo -u $AGENTS -H sh -c 'cd && exec ~/.local/bin/claude'"
+    fi
+    if [ "$SHAPE" = three ] || [ "$SHAPE" = two ]; then
         echo "$PROG: done. stand-up-backend printed above how to pair Deck with this machine."
+        # bosun-server refuses to start, and the root Individuator cannot
+        # register with the Library, without the certificate ceremony
+        # enroll-machine-certificates runs the first half of here --
+        # ONLY WHEN THE ROOT INDIVIDUATOR WAS ACTUALLY BUILT, which
+        # --no-github-app skips entirely (see run_individuator_github_app_
+        # route's own guard), and only on macOS, which is the only
+        # platform the ceremony's own tooling (launchd, the Individuator's
+        # own libexec path) is built for today. A machine already enrolled
+        # (bosun-server.env in place and the Individuator reporting a
+        # certificate) skips this on a rerun.
+        if [ "$PLATFORM" = macos ] && [ "$NO_GITHUB_APP" != yes ]; then
+            # _bosun's home comes from its record in the local directory
+            # node, named through a variable rather than spelled out.
+            MN_BOSUN_ACCOUNT=_bosun
+            MN_BOSUN_HOME_LINE=$(dscl . -read "/Users/$MN_BOSUN_ACCOUNT" NFSHomeDirectory 2>/dev/null) || MN_BOSUN_HOME_LINE=""
+            MN_BOSUN_HOME=${MN_BOSUN_HOME_LINE#NFSHomeDirectory: }
+            MN_BOSUN_CONFIG_DIR="$MN_BOSUN_HOME/.config/convivy"
+            # The root Individuator's own binary, overridable so a test can
+            # point this at a stand-in rather than the real daemon.
+            MN_INDIVIDUATOR_BIN="${BUILDER_INDIVIDUATOR_BIN:-/usr/local/libexec/individuator/individuator}"
+            MN_ALREADY_ENROLLED=no
+            # `individuator status` prints exactly one `certificate:` line:
+            # `certificate: present, custody checks pass, at <path>, names
+            # <uris>` once an adopted certificate is valid, and
+            # `certificate: <error text>` otherwise, with `<error text>`
+            # never itself starting with `present, custody checks pass`.
+            # This anchors the match to that one line; the bare word
+            # `certificate` also appears when a certificate is reported
+            # missing.
+            if [ -n "$MN_BOSUN_HOME" ] \
+                    && sudo test -f "$MN_BOSUN_CONFIG_DIR/bosun-server.env" \
+                    && sudo "$MN_INDIVIDUATOR_BIN" status 2>/dev/null \
+                        | grep -q '^certificate: present, custody checks pass'; then
+                MN_ALREADY_ENROLLED=yes
+            fi
+            if [ "$MN_ALREADY_ENROLLED" = yes ]; then
+                echo "$PROG: this machine is already enrolled with the Library; its certificate ceremony needs nothing further."
+            else
+                run_step enroll-machine-certificates sudo "$ROOT_PYTHON3" -I \
+                    "$PRIVILEGED_TREE/bin/enroll-machine-certificates" --prepare --machine-name "$MACHINE_NAME"
+                echo "$PROG: before this machine can dispatch a run, carry the two certificate signing requests"
+                echo "it just printed to the signing Mac and finish the ceremony; see enrolling-machine-certificates.md."
+            fi
+        fi
     else
         echo "$PROG: done. Open a new login shell (or log out and back in), then check:"
         echo "    command -v co agentctl"
@@ -1246,7 +3603,23 @@ if [ "$ROLE" = server ]; then
     echo "    curl -fsSL $SITE_BASE/install.sh | sh -s -- --role laptop"
     echo "Open Deck and add this server; Deck opens the steward."
     if [ "$NO_GITHUB_APP" != yes ]; then
-        if [ "$GITHUB_APP_EXISTED" = yes ]; then
+        if [ "$SHAPE" = two ] || [ "$SHAPE" = three ]; then
+            # connecting-github.md and connect-github's own ruleset suggestion
+            # are for the single-account install; its rule does not fit a
+            # shape where an agents account's App is registered with the root
+            # Individuator instead. Never point the operator at either in a
+            # form that would apply the wrong shape's rule.
+            if [ "$GITHUB_APP_ALREADY_REGISTERED" = yes ]; then
+                echo "The GitHub App (id $OPERATOR_APP_ID) is already registered with the root"
+                echo "Individuator from an earlier run; nothing further to do for it."
+            elif [ "$GITHUB_APP_EXISTED" = yes ]; then
+                echo "The GitHub App was created on an earlier run; create-github-app printed above"
+                echo "where to manage its installations."
+            else
+                echo "One step remains on GitHub: install the App on the repositories Builder works in, at"
+                echo "the address create-github-app printed above."
+            fi
+        elif [ "$GITHUB_APP_EXISTED" = yes ]; then
             echo "The GitHub App was created on an earlier run; create-github-app printed above"
             echo "where to manage its installations. Connect it with step 2 in connecting-github.md,"
             echo "starting \`python3 $SHIPWRIGHT/bin/connect-github\`."
@@ -1256,18 +3629,57 @@ if [ "$ROLE" = server ]; then
             echo "connecting-github.md, starting \`python3 $SHIPWRIGHT/bin/connect-github\`."
         fi
     fi
+    if [ "${LIBRARY_APP_CREATED_OR_REGISTERED:-no}" = yes ]; then
+        # The Library's App stays off the knowledge repository's
+        # merge-ruleset bypass list: on this shape the operator merges
+        # kb/ pull requests, and a bypass entry would let any process
+        # running as the agents account merge one with the Library's
+        # daemon-minted tokens.
+        echo "One more step remains on GitHub for the Library's own App:"
+        echo "install it on $KNOWLEDGE_REPO alone. Leave it off that repository's"
+        echo "merge-ruleset bypass list; you merge its kb/ pull requests yourself."
+    fi
+    if [ ! -f "${BUILDER_CONFIG_DIR:-${HOME:-}/.config/convivy}/bosun-app.json" ]; then
+        echo "Dispatching a run and \`kb propose\` need the agents' GitHub App's identity first;"
+        echo "finish the App above, then run this installer again."
+    fi
+    if [ -z "$KNOWLEDGE_REPO" ]; then
+        echo "The knowledge repository is local. Builder 1.0 expects it on GitHub, which a fresh"
+        echo "install starts with --knowledge-repo OWNER/NAME; \"Putting the knowledge repository on"
+        echo "GitHub\" in installing.md says how, and on which shapes that works today."
+    else
+        echo "The knowledge repository is on GitHub. If install-payload printed a line above starting"
+        echo "\"opened a pull request\", \"updated the pull request\" or \"found the pull request\","
+        echo "merge it before dispatching any crew: no agent resolves a persona on this knowledge"
+        echo "repository until you do. If it printed that main \"already holds this release's starter"
+        echo "set\", there is nothing to merge. If it printed \"could not open a pull request\" instead,"
+        echo "add or update the files it named yourself, through an ordinary branch, pull request and"
+        echo "review on GitHub."
+    fi
     echo "Check items off as you go: $SITE_BASE/install-checklist.html"
 else
     DECK_NEEDS_ATTENTION=0
-    run_step install-deck "$PYTHON3" "$SHIPWRIGHT/bin/install-deck" --ref "$TAG"
+    # --manifest, never --ref: install-deck downloads the deck-archive this
+    # manifest names and checks its sha256 against it, rather than building
+    # from a sibling checkout, so no Swift toolchain is needed here. The
+    # manifest handed over is the one verify_release above already
+    # signature-checked against this machine's own trust list — a verifier
+    # OUTSIDE install-deck's own clone, since a verifier is never read from the
+    # clone it checks — never a
+    # second, untrusted fetch install-deck would make itself.
+    run_step install-deck "$PYTHON3" "$SHIPWRIGHT/bin/install-deck" --manifest "$VERIFIED_MANIFEST_PATH"
     echo
     echo "$PROG: done. Deck is in ~/Applications; open it and add this server. Deck opens the steward."
     if [ "$DECK_NEEDS_ATTENTION" -eq 1 ]; then
         echo "install-deck reported something above that still needs you, such as the ssh config"
-        echo "Deck's crew sidebar reads. Fix it and rerun \`python3 $SHIPWRIGHT/bin/install-deck\`; a rerun is safe."
+        echo "Deck's crew sidebar reads. Fix it and rerun this installer (\`sh $0 --role laptop\`),"
+        echo "which fetches a fresh verified manifest and is safe to rerun."
     fi
     echo "Check items off as you go: $SITE_BASE/install-checklist.html"
 fi
+# No longer needed by either role once we reach here: role=laptop has
+# already handed it to install-deck, and role=server never reads it at all.
+rm -f "$VERIFIED_MANIFEST_PATH"
 }
 
 main "$@"

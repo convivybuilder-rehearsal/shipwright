@@ -1,0 +1,47 @@
+name = "operator-offsite-backup"
+description = "Wakes every five minutes and sends the operator account's own off-site sets, such as a project database that stays in that account, to the operator's own encrypted, versioned bucket once a day has passed since the last attempt. Off in every install until the operator turns it on; does nothing until a set is configured."
+label = "com.convivy.operator-offsite-backup"
+# THE ROOT-OWNED PYTHON UNDER /opt/builder/python AND THE ROOT-OWNED COPY AT
+# /opt/builder/libexec/builder-backup, NEVER {python} OR A PATH UNDER THE
+# OPERATOR'S HOME: this job runs as the operator's own account, which can
+# write its own home, and -I keeps the interpreter from loading anything from
+# there. The versioned path is the pinned standalone CPython
+# bin/install-privileged places under {prefix}/python/<version>/.
+command = [
+  "/opt/builder/python/3.11.18/bin/python3.11",
+  "-I",
+  "/opt/builder/libexec/builder-backup",
+  "offsite-wake",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# `account = "operator"` IS THE FORMAT'S ONE VALUE THAT MEANS THE OPERATOR'S
+# OWN ACCOUNT. bin/install-jobs resolves it from the account `install.json`
+# records under `operator_offsite_backup` (FORMAT.md, "account"), and leaves
+# this job out entirely when no account is recorded, so it is off on every
+# install until `bin/stand-up-backend --operator-offsite-backup <account>`
+# turns it on. It is a root-owned LaunchDaemon/system unit that names that
+# account, so it runs even with the operator logged out.
+account = "operator"
+# THE SINGLE-ACCOUNT SHAPE ALREADY SENDS EVERY SET THE OPERATOR OWNS in the
+# pass jobs/offsite-backup.toml runs as the operator; this job exists only
+# because the split leaves a project's database in the operator's account. See
+# tools/jobs/FORMAT.md, "account-only".
+account-only = true
+enabled-by-default = true
+
+[log]
+stdout = "{state}/operator-offsite-backup.log"
+stderr = "{state}/operator-offsite-backup.log"
+
+[environment]
+HOME = "{home}"
+# No directory this account can write is on PATH: every program this job runs
+# is named by absolute path (the root-owned interpreter, builder-backup, and
+# gpg at Homebrew's fixed path), so nothing the operator could place is run
+# by accident.
+PATH = "/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 300

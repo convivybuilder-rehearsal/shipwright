@@ -1,0 +1,53 @@
+name = "kb-document-api"
+description = "Serves the document service Orient's restart turns document saves onto, over a Unix socket only Orient's own account may connect to."
+label = "com.convivy.kb-document-api"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/kb-document-api",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# The Bosun's own shared-service account (platform decision 0113): the
+# document service writes the one knowledge base every entity shares, so it
+# runs under the account that owns the shared deploy area rather than any
+# one entity's agents account. `_bosun` on macOS, `bosun` on Linux — see
+# jobs/bosun-server.toml's own account-macos comment.
+account = "bosun"
+account-macos = "_bosun"
+# The shared index database this account's watcher also reads, created
+# writable by this account before the service first starts.
+directories = ["{home}/.knowledge-index"]
+enabled-by-default = true
+working-directory = "{deploy}/agent-platform-shared"
+# THE SINGLE SHAPE NEVER RAN A DOCUMENT SERVICE. Before this job existed,
+# `bin/stand-up-backend`'s own retired `document-service` step ran only on
+# the two- and three-account shapes, the ones that give Orient its own
+# account; a single-account install has never had one to save a document
+# onto, and nothing on that shape needs this job converted. `--single-account`
+# leaves it out entirely rather than installing it as the operator.
+account-only = true
+
+[log]
+stdout = "{state}/kb-document-api.log"
+stderr = "{state}/kb-document-api.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+# THE SAME INDEX DATABASE THE WATCHER READS, and the schema deployed beside
+# this account's own agent-platform-shared library.
+KB_INDEX_DB = "{home}/.knowledge-index/index.db"
+KB_INDEX_SCHEMA = "{deploy}/agent-platform-shared/lib/knowledge/schema.sql"
+# THE SOCKET ORIENT'S ACCOUNT CONNECTS TO, unchanged by this move — the same
+# literal path jobs/orient.toml's own ORIENT_KB_DOCUMENT_SOCKET names, since
+# the two must agree. Its directory is root-made and group-owned by
+# Orient's own account's group, never this account's; only Orient's account
+# may connect.
+KB_DOCUMENT_API_SOCKET = "/var/db/convivy-kb-documents/kb-documents.sock"
+
+[schedule]
+at-load = true
+
+[restart]
+policy = "always"
+delay-seconds = 10

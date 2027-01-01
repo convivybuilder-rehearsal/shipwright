@@ -114,8 +114,8 @@ activity, so an abandoned session blocks nobody for long.
 
 This section explains how Builder makes sure a change was reviewed before it is accepted, and where
 that protection is weaker. The protection depends on the install's shape. The next two paragraphs
-describe the three-account install, which comes in a later release; the single-account install, the
-only shape built today, comes after them and has the weaker protection.
+describe the three-account install; the two-account install and the single-account install, the
+default, come after them and have weaker protection.
 
 A change to code becomes a pull request, and two agents review it: a **reviewer**, who reads it for
 mistakes, and a **security reviewer**, who reads it for what an attacker could do with it. Each
@@ -132,10 +132,17 @@ review program can read, so a green check means a review ran on exactly that com
 is an identity on GitHub that belongs to a program, and a commit is one recorded change. A crew
 that rewrote Builder's own code still could not produce a green check.
 
-That is the three-account install. The single-account install runs Builder as your own account and has
-no approver: the reviewers post their findings on the pull request, and the rule on `main` that you
-set on GitHub can require a pull request and the repository's own automated checks. Its agents reach
-GitHub as an App you create, through the mode called Instruction only, which [Connecting
+That is the three-account install. The two-account install runs Builder as `agents` too, but the
+reviews also run as `agents`, and there is no approver. The account that writes a change runs its
+review, so a coder can change what the reviewer sees, and the findings are called advice rather
+than a review check. You merge every pull request until you add your agents' GitHub App to a
+repository's merge ruleset bypass list, and [One account vs. multiple accounts on the
+server](accounts-on-the-server.md#the-two-account-install) says what that gives up.
+
+The single-account install runs Builder as your own account and has no approver: the reviewers
+post their findings on the pull request, and the rule on `main` that you set on GitHub can require
+a pull request and the repository's own automated checks. Its agents reach GitHub as an App you
+create, through the mode called Instruction only, which [Connecting
 GitHub](connecting-github.md) sets up. Nothing on GitHub stops an agent from merging, so the rule
 that you merge is held by the machine-wide instruction every session reads, `~/.claude/CLAUDE.md`.
 The install writes that file only when you have none, and [One account vs. multiple accounts on the
@@ -143,7 +150,7 @@ server](accounts-on-the-server.md#the-single-account-install) says what to do if
 Deterministic, the other mode that page describes, GitHub itself lets only you merge.
 
 The decision to merge is yours. On the three-account install the review checks say a change may merge;
-on either install you decide that it does, unless your agent policy names that kind of change. The
+on every install you decide that it does, unless your agent policy names that kind of change. The
 agent policy is a file you own that lists what agents may do without you. Your knowledge repository,
 the git repository that holds the Reference Room, is the one place the Library merges for itself.
 `agentctl kb merge`, the command the Library merges through, and `agentctl docs merge`, which merges
@@ -151,7 +158,7 @@ reviewed documentation, each read the policy and refuse anything it does not per
 single-account install that refusal covers only merges made through those commands; an agent could
 merge another way, and the `~/.claude/CLAUDE.md` instruction above is the rule against it. A merge
 you start from Deck or Orient takes a separate path, through a merge check in the Library, and that
-check approves every merge it is asked about for now, as [What works and what does not yet](install-status.md) says.
+check approves every merge it is asked about for now, as [What does not work yet](install-status.md) says.
 
 ## The Bosun: how an agent is put to work
 
@@ -197,8 +204,9 @@ material and carries a card from one visit to the next.
 Two applications show the system. **Deck** is where you pilot each project hands-on. It shows the
 state of everything in that project as it happens, and it makes it easy to move from one project to
 another whenever you want. **Orient** is a view of the whole system, less for doing things than for
-understanding them. You can narrow it to one crew when you want to, and the global view is always
-one step away.
+understanding them, and it doubles as your crew's team site: it is where you write and publish a
+blog, as [Writing a blog](writing-a-blog.md) covers. You can narrow it to one crew when you want to,
+and the global view is always one step away.
 
 ## Where to go next
 

@@ -1,0 +1,39 @@
+name = "library-depository"
+description = "Seals the Library's archived signals onto its Depository volume, once a day. Off until the Library account is handed that volume, because not every adopter has one."
+label = "com.convivy.library.depository"
+command = [
+  "{deploy}/library/.venv/bin/python3",
+  "{deploy}/library/depository_tier.py",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "library"
+# `_library` on macOS: see jobs/library.toml's own account-macos comment.
+account-macos = "_library"
+enabled-by-default = false
+working-directory = "{deploy}/library"
+
+[log]
+stdout = "{state}/library-depository.log"
+stderr = "{state}/library-depository.log"
+
+# THE SAME DATABASE PATHS library.toml GIVES THE SERVER, because this job
+# opens them directly. The three LIBRARY_DEPOSITORY_* variables name the
+# volume this seals signals onto, and where it keeps the key that unseals
+# them again; the Library's own service reads the same three.
+# `tools/test_install_jobs.py` pins all of these to library.toml's own.
+[environment]
+HOME = "{home}"
+LIBRARY_DB = "{state}/library/library.db"
+LIBRARY_COLD_DB = "{state}/library/cold.db"
+LIBRARY_VECTORS_DB = "{state}/library/vectors.db"
+LIBRARY_BLOB_DIR = "{state}/library/blobs"
+LIBRARY_WRITES_ENABLED = "1"
+LIBRARY_DEPOSITORY_DIR_FILE = "{state}/library/depository-dir"
+LIBRARY_DEPOSITORY_KEY_FILE = "{state}/library/depository.key"
+LIBRARY_DEPOSITORY_CACHE_DIR = "{state}/library/depository-cache"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 86400

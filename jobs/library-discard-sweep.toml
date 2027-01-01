@@ -1,0 +1,36 @@
+name = "library-discard-sweep"
+description = "Removes the Library's signals and blobs past their discard window, once a day. Without it discarded material stays on disk after its holder withdrew it."
+label = "com.convivy.library.discard-sweep"
+command = [
+  "{deploy}/library/.venv/bin/python3",
+  "{deploy}/library/discard_sweep.py",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "library"
+# `_library` on macOS: see jobs/library.toml's own account-macos comment.
+account-macos = "_library"
+enabled-by-default = true
+working-directory = "{deploy}/library"
+
+[log]
+stdout = "{state}/library-discard-sweep.log"
+stderr = "{state}/library-discard-sweep.log"
+
+# THE SAME DATABASE PATHS library.toml GIVES THE SERVER, because the sweep
+# opens them directly. No LIBRARY_DEPOSITORY_* variables: this sweep never
+# opens the Depository volume, unlike library-depository.toml and
+# library-depository-check.toml. `tools/test_install_jobs.py` pins all of
+# these to library.toml's own.
+[environment]
+HOME = "{home}"
+LIBRARY_DB = "{state}/library/library.db"
+LIBRARY_COLD_DB = "{state}/library/cold.db"
+LIBRARY_VECTORS_DB = "{state}/library/vectors.db"
+LIBRARY_BLOB_DIR = "{state}/library/blobs"
+LIBRARY_WRITES_ENABLED = "1"
+PATH = "{bin}:/usr/bin:/bin"
+
+[[schedule.calendar]]
+hour = 3
+minute = 20

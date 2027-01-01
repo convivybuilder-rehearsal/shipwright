@@ -1,0 +1,1011 @@
+#!/usr/bin/env python3
+"""seed-read-scopes — give every registered crew a stored read scope, so the
+Library has something to answer a session's read with.
+
+    sudo bin/seed-read-scopes --shape two|three          mint and place what is missing, then seed
+    bin/seed-read-scopes --shape single                  the same, as the operator, never as root
+    bin/seed-read-scopes --shape ... --dry-run            say what would happen, change nothing
+    bin/seed-read-scopes --shape ... --check              report only; 1 if anything is still missing
+    bin/seed-read-scopes --shape ... --status             the same report, changing nothing
+    bin/seed-read-scopes --shape single --set <crew> --projects a,b | --all | --clear
+
+**WHAT A SCOPE IS WORTH DEPENDS ON THE SHAPE.** On every shape this gives
+each crew that has no scope its own knowledge-base projects plus the shared
+ones every crew reads, never the whole corpus for an ordinary crew. On two
+and three accounts the scope is a barrier: the credential that changes it is
+root's, and no agent can read it. On a single account it is a default and
+not a barrier between crews, because every session runs as the operator and
+can read the credential. `payload/docs/accounts-on-the-server.md` says so on
+the single-account install's own page.
+
+**THE PROBLEM THIS CLOSES.** The Library gives a crew with no stored
+`reference_scope` no documents at all, and `agentctl crew-scope
+--seed-defaults` is what stores one, for every crew that still lacks it. That
+command itself needs a credential nothing on a fresh or updated install ever
+creates. On the two- and three-account shapes that credential is root-owned,
+at a fixed path (`crew_scope.SCOPE_TOKEN_PATH`, in agent-platform) no agent
+process can read; on the single-account shape, where the operator is the
+only account there is, it is the operator's own, held in `~/.orient-control`
+beside every other credential that account already holds.
+
+**`--shape` IS REQUIRED, ON EVERY CALLER.** Earlier this guessed single
+account from whether a Library account existed on the machine; that guess is
+gone. A missing Library account is now an error on `--shape two`/`--shape
+three` — the install has not reached `provision-accounts` yet, which is
+something to fix, not something to read as "this must be a single account".
+
+## THE TWO- AND THREE-ACCOUNT SHAPES
+
+**THE CREDENTIAL IS MINTED ONLY WHILE THE ROOT FILE IS ABSENT.** Minted
+through the Library's own `mint_credential.py`, under that account's own
+venv, as the Library's own account — never as root, whose plain Python
+cannot import that account's modules, and which should not run code another
+account owns. The mint writes the plain secret to a 0600 file under the
+Library's own state (`REGISTRY_SCOPE_OUT_NAME`); root reads that file,
+places its bytes at the root path (root, 0600), and the Library's own copy
+is then removed. **A run stopped between the mint and the placing** leaves
+that copy in place with the root file still missing: the next run finds the
+copy, places it and removes it, rather than minting again. A run stopped
+after the root file is placed but before the Library's own copy is removed
+leaves a stray copy holding the exact bytes already at the root path; this
+removes it as a pure cleanup, never a mint. Should the Library's own copy
+itself be gone with the root file still missing — nothing else deletes it —
+a fresh mint of that name is refused by the store that already holds it;
+`mint_credential.py`'s own `--replace` is what recovers that, by minting a
+fresh secret under the same name.
+
+**`agentctl crew-scope --seed-defaults` RUNS AS ROOT, FROM THE ROOT-OWNED
+agent-platform TREE `/opt/builder/src/installed` NAMES**, under root's own
+interpreter with `-E -s`. `SUDO_USER` is set to one entity's own agents
+account, because that command resolves the registry-reader credential it
+needs to read the crew registry from `SUDO_USER`'s own home
+(`cmd_crew_scope_seed_defaults`, in agent-platform). On an install with more
+than one entity, the account chosen is whichever one actually holds
+`agent-platform-registry-reader-token` under its own `.orient-control` —
+every entity's own agents account should, once `deliver-library-credentials`
+has run, but this never guesses at one that does not.
+
+**A REFUSAL FROM THE LIBRARY IS REPORTED, NEVER WORKED AROUND.** The Library
+answers 422 for a scope naming a project it does not know, and a Library from
+before it accepted the shared projects and a registered crew's own project on
+an empty index answers 422 for those too. This prints the refusal as
+`agentctl` printed it and never computes a narrower scope.
+
+**`--check`/`--status`/`--dry-run` NEVER ASK THE LIBRARY ANYTHING.**
+`agentctl crew-scope --seed-defaults` has no reporting mode of its own: a
+real call is the only way it answers which crew still lacks a scope, and
+calling it would seed one. So these three report only the credential's own
+presence; a crew still unscoped is found only by a real run, which is safe
+to repeat, since a crew that already holds a scope is left untouched.
+
+**`--set` IS REFUSED HERE, NAMING THE SUDO COMMAND TO RUN INSTEAD.** The
+scope credential on these two shapes lives in a root-owned file no agent
+process can read and no agent session can `sudo` to reach — that credential
+is the fence, and `agentctl crew-scope <crew> --projects|--all|--clear`,
+run with `sudo`, is the one way through it. This tool's own job on these
+shapes is seeding every crew's default, not setting one by hand.
+
+## THE SINGLE-ACCOUNT SHAPE
+
+**NEVER RUNS AS ROOT.** There is no administrator on this shape; the
+operator is the only account, and the credential that sets scopes is held
+in that account's own `~/.orient-control`, never a root-owned file.
+
+**THE CREDENTIAL IS MINTED THE SAME WAY, DIRECTLY, WITH NO PRIVILEGE
+DROP.** The Library's own `mint_credential.py` runs under the Library's own
+deploy area — which on this shape is the operator's own
+`~/.local/deploy/library`, since the operator IS the Library's account here
+— and this process already has every right it would otherwise fork a child
+to get. The minted secret is placed at `~/.orient-control/registry-scope-
+token`, mode 0600, and the Library's own copy is removed the same way the
+two- and three-account shapes clean theirs up.
+
+**SEEDING RUNS IN A SMALL CHILD PROCESS, UNDER THE DEPLOYED agent-platform'S
+OWN VENV, NEVER THROUGH `agentctl`.** `agentctl crew-scope` itself refuses
+anything but root (`cmd_crew_scope`'s own `os.geteuid()` check) — a fence
+built for the two- and three-account shapes, where the credential really is
+root-owned, and wrong for this one, where it is the operator's own and
+reading it needs no escalation at all. So this imports `crew_scope` and
+`projects` directly from the deployed tree (`~/.local/deploy/agent-platform`
+by default, `--deploy`/`BUILDER_DEPLOY_ROOT` otherwise) under that tree's
+own venv interpreter, reads the registry with the registry-reader credential
+already at `~/.orient-control/agent-platform-registry-reader-token`, and
+calls `crew_scope.seed_defaults` itself. **The child receives every secret
+by file path alone** — on its own argv and in the code it is given, never a
+secret itself, which it reads from disk once it is running. Nothing is
+printed, logged or placed in the environment.
+
+**`--set <crew> --projects ... | --all | --clear` CHANGES ONE CREW'S SCOPE
+DIRECTLY.** The same credential, the same deployed tree, the same child
+process — calling `crew_scope.set_projects_scope`/`set_all_scope`/
+`clear_scope` instead of `seed_defaults`. Only on this shape: the two- and
+three-account shapes already have a way to do this, under `sudo`, and it is
+refused here with that exact command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# The same sibling every other installer tool loads, so none of them can
+# disagree about where the entities list comes from.
+ae = _load_sibling("account_entities", "account_entities.py")
+
+PROG = "seed-read-scopes"
+
+# Duplicated from `bin/provision-accounts`' own `LIBRARY_ACCOUNT_NAMES`, the
+# same way `bin/deliver-library-credentials` and `bin/place-backup-token`
+# already duplicate it.
+LIBRARY_ACCOUNT_NAMES = {"macos": "_library", "linux": "library"}
+ORIENT_CONTROL = ".orient-control"
+# `bin/deliver-library-credentials`'s own `REGISTRY_READER_CREDENTIAL`,
+# duplicated here for the same reason every other name shared between
+# installer tools already is.
+REGISTRY_READER_CREDENTIAL = "agent-platform-registry-reader-token"
+
+# `crew_scope.SCOPE_TOKEN_PATH`, in agent-platform — duplicated here rather
+# than imported, since this tool reaches agentctl only as a subprocess, from
+# whichever tree `/opt/builder/src/installed` names, never by importing its
+# modules into this one.
+SCOPE_TOKEN_DIR = Path("/var/db/convivy")
+SCOPE_TOKEN_NAME = "registry-scope-token"
+# The name `mint_credential.py` stores the credential under in the Library's
+# own token store, and the kind it is minted as.
+SCOPE_CREDENTIAL_NAME = "registry-scope-operator"
+SCOPE_CREDENTIAL_KIND = "scope_operator"
+# Where the Library's own account keeps the plain secret between the mint
+# and it being placed: under its own state, never `.orient-control`: this
+# credential is never delivered to any other account, so it does not belong
+# beside the ones `deliver-library-credentials` copies out.
+REGISTRY_SCOPE_OUT_NAME = "registry-scope-operator-token"
+
+PRIVILEGED_PREFIX = Path("/opt/builder")
+INSTALLED_RECORD = PRIVILEGED_PREFIX / "src" / "installed"
+# Root's files belong to uid 0, and every component above a root-run file is
+# checked up to `/` — duplicated from `bin/stand-up-backend`'s own
+# `ROOT_UID`/`ROOT_TOP`/`ancestry_problem`. Both `ROOT_UID` and `ROOT_GID`
+# are overridable the same way `bin/deliver-library-credentials`' own are:
+# a test cannot really own a file as uid 0, so it points these at its own.
+ROOT_UID = 0
+ROOT_GID = 0
+ROOT_TOP = Path("/")
+# `bin/stand-up-backend`'s own `ROOT_INTERPRETERS`, duplicated for the same
+# reason every other constant shared between installer tools already is.
+ROOT_INTERPRETERS = {"darwin": "/opt/homebrew/bin/python3.11", "linux": "/usr/bin/python3"}
+SHA = re.compile(r"[0-9a-f]{40}")
+
+SHAPES = ("single", "two", "three")
+
+
+class Refused(Exception):
+    """Something the operator has to decide about. Never a stack trace."""
+
+
+def platform_name() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def library_account_name() -> str:
+    return LIBRARY_ACCOUNT_NAMES[platform_name()]
+
+
+def account_home(name: str) -> str | None:
+    try:
+        return pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return None
+
+
+def account_ids(name: str) -> tuple[int, int]:
+    info = pwd.getpwnam(name)
+    return info.pw_uid, info.pw_gid
+
+
+# --- dropping from root to the Library's own account, on --shape two|three -
+
+def _drop_privileges(uid: int, gid: int) -> None:
+    """Become `(uid, gid)` in THIS process, with no supplementary groups
+    carried over. Called only in a child that is about to do nothing else
+    but read and write into the Library account's own home. Duplicated from
+    `bin/deliver-library-credentials`' own version of this function."""
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def run_as_account(uid: int, gid: int, action, *, drop=None):
+    """Run `action()` — a zero-argument callable returning a JSON-able
+    value — in a child dropped to `(uid, gid)` first, and return what it
+    returns, or raise `Refused` with what it raised. Duplicated from
+    `bin/deliver-library-credentials`' own `run_as_account`, for the same
+    reason every privilege-dropping child runner shared between installer
+    tools already is. `drop` is looked up dynamically (`drop or
+    _drop_privileges`) so a test that monkeypatches the module-level
+    `_drop_privileges` reaches every caller that did not pass `drop=`.
+
+    **ONLY ON `--shape two`/`--shape three`.** The single-account shape is
+    already the account every credential below belongs to, so it calls the
+    same mint/read/remove functions directly, with no fork.
+    """
+    if drop is None:
+        drop = _drop_privileges
+    read_fd, write_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            drop(uid, gid)
+            result = action()
+            payload = json.dumps({"ok": True, "result": result}).encode("utf-8")
+        except BaseException as exc:
+            payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                out.write(len(payload).to_bytes(8, "big"))
+                out.write(payload)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as inp:
+        header = inp.read(8)
+        size = int.from_bytes(header, "big") if header else 0
+        data = inp.read(size) if size else b""
+    os.waitpid(pid, 0)
+    decoded = json.loads(data.decode("utf-8")) if data else {
+        "ok": False, "error": "the child reported nothing"}
+    if not decoded.get("ok"):
+        raise Refused(decoded.get("error") or "the child failed silently")
+    return decoded.get("result")
+
+
+# --- the credential: mint, place, clean up — shared by every shape ---------
+
+def library_paths(library_home: Path) -> tuple[Path, Path, Path]:
+    """`(deploy, tokens_file, out_path)` for the Library's own mint — the
+    same layout `bin/deliver-library-credentials`' own
+    `mint_missing_crew_credentials` already reads. `library_home` is the
+    Library account's own home on `--shape two`/`--shape three`, and the
+    operator's own home on `--shape single`, where the operator IS that
+    account."""
+    deploy = library_home / ".local" / "deploy" / "library"
+    state = library_home / ".local" / "state" / "library"
+    tokens_file = state / "api-tokens.json"
+    out_path = state / REGISTRY_SCOPE_OUT_NAME
+    return deploy, tokens_file, out_path
+
+
+def _read_out_in_child(out_path: Path) -> str | None:
+    try:
+        return out_path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _remove_out_in_child(out_path: Path) -> bool:
+    try:
+        out_path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _mint_in_child(deploy: Path, tokens_file: Path, out_path: Path, *, replace: bool,
+                    runner) -> tuple[bool, str]:
+    """Mint `SCOPE_CREDENTIAL_NAME`, writing its plain secret to `out_path`
+    — run only as the Library's own account, dropped to on `--shape two`/
+    `--shape three`, or directly on `--shape single`, where this process
+    already is that account. Returns `(ok, detail)`; `detail` is the
+    command's own stdout and stderr, empty on success."""
+    argv = [str(deploy / ".venv" / "bin" / "python"), str(deploy / "mint_credential.py"),
+            "--file", "agents", "--tokens-file", str(tokens_file),
+            "--name", SCOPE_CREDENTIAL_NAME, "--kind", SCOPE_CREDENTIAL_KIND,
+            "--hashed", "--out", str(out_path)]
+    if replace:
+        argv.append("--replace")
+    result = runner(argv, cwd=str(deploy), capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return False, ((result.stdout or "") + (result.stderr or "")).strip()
+    return True, ""
+
+
+def ensure_credential(library_home: Path, uid: int, gid: int, *,
+                       run_as=run_as_account, runner=subprocess.run) -> tuple[str, str]:
+    """`(secret, action)`: the credential's own plain value, now placed at
+    the root path, and what this did to get there — `"present"` (nothing to
+    do), `"recovered"` (the Library's own copy from an interrupted earlier
+    run, never a fresh mint) or `"minted"`. **`--shape two`/`--shape three`
+    only** — `ensure_credential_single` is the single-account counterpart.
+
+    **MINTS ONLY WHILE THE ROOT FILE IS ABSENT**, and reads the Library's
+    own copy before minting a fresh one — see the module docstring's "A run
+    stopped between the mint and the placing".
+    """
+    token_path = SCOPE_TOKEN_DIR / SCOPE_TOKEN_NAME
+    try:
+        existing = token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        existing = ""
+    if existing:
+        return existing, "present"
+    deploy, tokens_file, out_path = library_paths(library_home)
+    found = run_as(uid, gid, lambda: _read_out_in_child(out_path))
+    if found:
+        return found, "recovered"
+    ok, detail = run_as(uid, gid, lambda: _mint_in_child(
+        deploy, tokens_file, out_path, replace=False, runner=runner))
+    if not ok:
+        # The store may already hold this name from an earlier mint whose
+        # own out file is gone — nothing else deletes it (module docstring).
+        # `--replace` is `mint_credential.py`'s own recovery for exactly
+        # that: a fresh secret, replacing an entry this can no longer read.
+        ok, detail2 = run_as(uid, gid, lambda: _mint_in_child(
+            deploy, tokens_file, out_path, replace=True, runner=runner))
+        if not ok:
+            raise Refused(
+                f"mint_credential.py could not mint {SCOPE_CREDENTIAL_NAME!r}: {detail}; "
+                f"retried with --replace: {detail2}. Nothing was placed.")
+    found = run_as(uid, gid, lambda: _read_out_in_child(out_path))
+    if not found:
+        raise Refused(f"mint_credential.py exited 0, and the Library's own copy at {out_path} "
+                      f"still holds nothing readable. Nothing was placed.")
+    return found, "minted"
+
+
+def ensure_scope_dir(path: Path | None = None) -> None:
+    """`path` (default `SCOPE_TOKEN_DIR`, read at call time rather than
+    bound as a default — a test points the module-level name at its own
+    fixture) exists at exactly mode 0700, owned root (gid 0 — wheel on
+    macOS, root on Linux, the same numeric group either way). Never widens
+    or re-chowns a directory already there with a different owner or mode:
+    that is not one this installed, and placing into it blind would trust
+    whatever made it instead. **`--shape two`/`--shape three` only.**"""
+    path = path if path is not None else SCOPE_TOKEN_DIR
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        path.mkdir(mode=0o700)
+        os.chown(path, ROOT_UID, ROOT_GID)
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"{path} is not a plain directory. Nothing was done.")
+    if info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Refused(
+            f"{path} is owned by uid {info.st_uid} mode {oct(stat.S_IMODE(info.st_mode))}, "
+            f"not root-owned 0700. Nothing was done.")
+
+
+def place_root_file(secret: str) -> None:
+    """Write `secret` to the root path, mode 0600, by write-then-rename, so
+    a reader never sees a partial file. **`--shape two`/`--shape three`
+    only** — `place_operator_file` is the single-account counterpart."""
+    token_path = SCOPE_TOKEN_DIR / SCOPE_TOKEN_NAME
+    tmp = token_path.with_name(f".{token_path.name}.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(secret + "\n")
+        os.chmod(tmp, 0o600)
+        os.chown(tmp, ROOT_UID, ROOT_GID)
+        os.replace(tmp, token_path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def remove_library_copy(library_home: Path, uid: int, gid: int, *, run_as=run_as_account) -> bool:
+    """Remove the Library account's own copy of the secret, as that
+    account. Returns whether anything was removed. **`--shape two`/`--shape
+    three` only.**"""
+    _deploy, _tokens, out_path = library_paths(library_home)
+    return run_as(uid, gid, lambda: _remove_out_in_child(out_path))
+
+
+# --- running agentctl as root, on --shape two|three -------------------------
+
+def _read_record(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def installed_sha(record_text: str | None, name: str) -> str | None:
+    """The commit `install-privileged` recorded for `name`, or `None`.
+    Duplicated from `bin/stand-up-backend`'s own `installed_sha`."""
+    if record_text is None:
+        return None
+    for line in record_text.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == name and SHA.fullmatch(fields[1]):
+            return fields[1]
+    return None
+
+
+def _owned_by(path: Path, owner: int) -> str | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return f"{path} is missing"
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+        return f"{path} is not owned by uid {owner} alone, or another account can write it"
+    return None
+
+
+def ancestry_problem(path: Path, owner: int, top: Path) -> str | None:
+    """Why `path` is not trusted as `owner`'s alone, or `None` when it is.
+    Duplicated from `bin/stand-up-backend`'s own `ancestry_problem`."""
+    for part in [path, *path.parents]:
+        if part == top or top in part.parents:
+            problem = _owned_by(part, owner)
+            if problem:
+                return problem
+    return None
+
+
+def agentctl_tool() -> Path:
+    """The root-owned `bin/agentctl` in the agent-platform tree
+    `install-privileged` extracted and recorded — never `agents`' own
+    checkout, which that account can rewrite. **`--shape two`/`--shape
+    three` only.**"""
+    sha = installed_sha(_read_record(INSTALLED_RECORD), "agent-platform")
+    if sha is None:
+        raise Refused(f"{INSTALLED_RECORD} names no agent-platform commit, so there is no "
+                      f"agentctl to run crew-scope with. Nothing was seeded.")
+    tool = PRIVILEGED_PREFIX / "src" / f"agent-platform@{sha}" / "bin" / "agentctl"
+    if not tool.is_file():
+        raise Refused(f"{tool} is missing, so root has no copy of agentctl to run. Re-run "
+                      f"install-privileged. Nothing was seeded.")
+    problem = ancestry_problem(tool, ROOT_UID, ROOT_TOP)
+    if problem:
+        raise Refused(f"{tool} is not a copy root may run: {problem}. Re-run install-privileged. "
+                      f"Nothing was seeded.")
+    return tool
+
+
+def root_interpreter() -> str:
+    return ROOT_INTERPRETERS["darwin" if sys.platform == "darwin" else "linux"]
+
+
+def find_scope_operator_account(install_json: str) -> str:
+    """The agents account to run `agentctl crew-scope --seed-defaults` as
+    `SUDO_USER`: whichever entity's own agents account actually holds
+    `REGISTRY_READER_CREDENTIAL` under its own `.orient-control`, read from
+    `install_json`'s own entities the same way `deliver-library-credentials`
+    reads its destinations. **`--shape two`/`--shape three` only.**
+    """
+    try:
+        entities = ae.read_entities(install_json)
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc)) from exc
+    pairs = ae.account_pairs(entities)
+    tried = []
+    for agents_name, _reviewers in pairs:
+        home = account_home(agents_name)
+        if home is not None and (Path(home) / ORIENT_CONTROL / REGISTRY_READER_CREDENTIAL).is_file():
+            return agents_name
+        tried.append(agents_name)
+    raise Refused(
+        f"no agents account — tried {', '.join(tried)} — holds {REGISTRY_READER_CREDENTIAL!r} "
+        f"under its own {ORIENT_CONTROL}. Run deliver-library-credentials first, which is what "
+        f"places it there. Nothing was seeded.")
+
+
+def run_seed_defaults(install_json: str, *, runner=subprocess.run) -> tuple[int, str, str]:
+    """Run `agentctl crew-scope --seed-defaults` as root, `SUDO_USER` set to
+    `find_scope_operator_account`'s own answer. Returns `(code, stdout,
+    stderr)`, never raising for anything `agentctl` itself reports.
+    **`--shape two`/`--shape three` only** — `run_seed_defaults_single` is
+    the single-account counterpart."""
+    tool = agentctl_tool()
+    account = find_scope_operator_account(install_json)
+    env = {**os.environ, "SUDO_USER": account}
+    result = runner([root_interpreter(), "-E", "-s", str(tool), "crew-scope", "--seed-defaults"],
+                     capture_output=True, text=True, env=env, check=False)
+    return result.returncode, result.stdout, result.stderr
+
+
+# --- reporting, on --shape two|three -----------------------------------------
+
+def report() -> tuple[bool, str]:
+    """`(credential_present, detail)`, read-only — never mints, never
+    places, never asks the Library anything (module docstring). **`--shape
+    two`/`--shape three` only.**"""
+    token_path = SCOPE_TOKEN_DIR / SCOPE_TOKEN_NAME
+    present = False
+    try:
+        present = bool(token_path.read_text(encoding="utf-8").strip())
+    except OSError:
+        pass
+    return present, f"the scope credential at {token_path} {'exists' if present else 'is missing'}"
+
+
+# =============================================================================
+# THE SINGLE-ACCOUNT SHAPE
+# =============================================================================
+
+def operator_scope_token_path(home: Path) -> Path:
+    return home / ORIENT_CONTROL / SCOPE_TOKEN_NAME
+
+
+def ensure_operator_dir(path: Path) -> None:
+    """`path` (the operator's own `~/.orient-control`) exists at exactly
+    mode 0700, owned by this process's own uid — the single-account
+    counterpart of `ensure_scope_dir`. Never widens or re-chowns a directory
+    already there with a different owner or mode."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        path.mkdir(mode=0o700)
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"{path} is not a plain directory. Nothing was done.")
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Refused(
+            f"{path} is owned by uid {info.st_uid} mode {oct(stat.S_IMODE(info.st_mode))}, "
+            f"not this account's own 0700. Nothing was done.")
+
+
+def ensure_credential_single(home: Path, *, runner=subprocess.run) -> tuple[str, str]:
+    """`ensure_credential`'s own single-account counterpart: no fork, no
+    privilege drop — this process already is the account every path below
+    belongs to."""
+    token_path = operator_scope_token_path(home)
+    try:
+        existing = token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        existing = ""
+    if existing:
+        return existing, "present"
+    deploy, tokens_file, out_path = library_paths(home)
+    found = _read_out_in_child(out_path)
+    if found:
+        return found, "recovered"
+    ok, detail = _mint_in_child(deploy, tokens_file, out_path, replace=False, runner=runner)
+    if not ok:
+        ok, detail2 = _mint_in_child(deploy, tokens_file, out_path, replace=True, runner=runner)
+        if not ok:
+            raise Refused(
+                f"mint_credential.py could not mint {SCOPE_CREDENTIAL_NAME!r}: {detail}; "
+                f"retried with --replace: {detail2}. Nothing was placed.")
+    found = _read_out_in_child(out_path)
+    if not found:
+        raise Refused(f"mint_credential.py exited 0, and the Library's own copy at {out_path} "
+                      f"still holds nothing readable. Nothing was placed.")
+    return found, "minted"
+
+
+def place_operator_file(home: Path, secret: str) -> None:
+    """`place_root_file`'s own single-account counterpart: the operator's
+    own `~/.orient-control/registry-scope-token`, mode 0600, by
+    write-then-rename."""
+    token_path = operator_scope_token_path(home)
+    tmp = token_path.with_name(f".{token_path.name}.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(secret + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, token_path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def remove_library_copy_single(home: Path) -> bool:
+    """`remove_library_copy`'s own single-account counterpart: no fork."""
+    _deploy, _tokens, out_path = library_paths(home)
+    return _remove_out_in_child(out_path)
+
+
+def ensure_scope_credential_single(home: Path, *, runner=subprocess.run) -> tuple[str, str]:
+    """Ensure the operator's own scope credential exists, minting and
+    placing it if it does not — the one path the default seed-everyone run
+    and `--set` both share. Returns `(secret, action)`, as
+    `ensure_credential_single`."""
+    ensure_operator_dir(home / ORIENT_CONTROL)
+    secret, action = ensure_credential_single(home, runner=runner)
+    if action != "present":
+        place_operator_file(home, secret)
+        remove_library_copy_single(home)
+    else:
+        # Opportunistic cleanup of a stray copy an earlier, interrupted run
+        # left after placing but before removing it.
+        _deploy, _tokens, out_path = library_paths(home)
+        if _read_out_in_child(out_path) == secret:
+            remove_library_copy_single(home)
+    return secret, action
+
+
+def report_single(home: Path) -> tuple[bool, str]:
+    """`report`'s own single-account counterpart, read-only."""
+    token_path = operator_scope_token_path(home)
+    present = False
+    try:
+        present = bool(token_path.read_text(encoding="utf-8").strip())
+    except OSError:
+        pass
+    return present, f"the scope credential at {token_path} {'exists' if present else 'is missing'}"
+
+
+def default_deploy_root() -> Path:
+    """The same default `bin/install-backend`, `bin/sync-knowledge-index`
+    and `payload/bin/builder-update` use."""
+    from_env = os.environ.get("BUILDER_DEPLOY_ROOT")
+    root = Path(from_env) if from_env else (Path.home() / ".local" / "deploy")
+    return root.expanduser()
+
+
+def deployed_agent_platform_python(agent_platform_dir: Path) -> Path:
+    return agent_platform_dir / ".venv" / "bin" / "python"
+
+
+def deployed_agent_platform_lib(agent_platform_dir: Path) -> Path:
+    return agent_platform_dir / "lib" / "agent-platform"
+
+
+# The small child's own program, run under the deployed agent-platform's own
+# venv interpreter. It receives every secret by file path alone, on argv,
+# and reads it from disk itself — never a secret itself on the command line,
+# never printed, never in the environment. `sys.argv[1:4]` are the lib
+# directory to import `crew_scope`/`projects` from, the registry-reader
+# token's own path and the scope credential's own path.
+CHILD_SEED_DEFAULTS_SCRIPT = """\
+import sys
+from pathlib import Path
+lib_dir, registry_token_path, scope_token_path = sys.argv[1:4]
+sys.path.insert(0, lib_dir)
+import crew_scope as CS
+import projects
+
+projects.REGISTRY_TOKEN_PATH_OVERRIDE = Path(registry_token_path)
+
+try:
+    scope_token = Path(scope_token_path).read_text(encoding="utf-8").strip()
+except OSError as exc:
+    print(f"no scope credential at {scope_token_path}: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+if not scope_token:
+    print(f"the scope credential at {scope_token_path} is empty", file=sys.stderr)
+    raise SystemExit(2)
+
+try:
+    raw_registry = projects._fetch_registry_from_library(protocol_version=CS.PROTOCOL_VERSION)
+except projects.RegistryUnavailable as exc:
+    if exc.status is not None and CS.is_unversioned_library(exc.status, exc.body):
+        print("this Library does not serve scopes yet", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"could not read the registry: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+refused = False
+for result in CS.seed_defaults(raw_registry, token=scope_token):
+    if result.status == CS.REFUSED:
+        refused = True
+        print(f"{result.slug}: refused — {result.detail}", file=sys.stderr)
+    else:
+        print(f"{result.slug}: {result.status} — {result.detail}")
+raise SystemExit(1 if refused else 0)
+"""
+
+
+def run_seed_defaults_single(agent_platform_dir: Path, home: Path, *,
+                              runner=subprocess.run) -> tuple[int, str, str]:
+    """`run_seed_defaults`'s own single-account counterpart: no `agentctl`
+    (which refuses anything but root), no `sudo` — a small child, under the
+    deployed agent-platform's own venv, calling `crew_scope.seed_defaults`
+    directly. Returns `(code, stdout, stderr)`, never raising for anything
+    the Library itself reports."""
+    python = deployed_agent_platform_python(agent_platform_dir)
+    if not python.is_file():
+        raise Refused(
+            f"{python} is missing, so there is no deployed agent-platform to read crew_scope "
+            f"from. Run bin/stand-up-backend's own place step first. Nothing was seeded.")
+    lib_dir = deployed_agent_platform_lib(agent_platform_dir)
+    registry_token_path = home / ORIENT_CONTROL / REGISTRY_READER_CREDENTIAL
+    scope_token_path = operator_scope_token_path(home)
+    argv = [str(python), "-c", CHILD_SEED_DEFAULTS_SCRIPT,
+            str(lib_dir), str(registry_token_path), str(scope_token_path)]
+    result = runner(argv, capture_output=True, text=True, check=False)
+    return result.returncode, result.stdout, result.stderr
+
+
+# The `--set` child's own program. `sys.argv[1:5]` are the lib directory, the
+# scope credential's own path, the action and the crew's own slug; a fifth,
+# `sys.argv[5]`, carries the comma-separated project list for `set-projects`
+# alone. The same no-secrets-but-by-path discipline as the seed-defaults
+# child above.
+CHILD_SET_SCOPE_SCRIPT = """\
+import json
+import sys
+from pathlib import Path
+lib_dir, scope_token_path, action, crew = sys.argv[1:5]
+extra = sys.argv[5:]
+sys.path.insert(0, lib_dir)
+import crew_scope as CS
+
+try:
+    token = Path(scope_token_path).read_text(encoding="utf-8").strip()
+except OSError as exc:
+    print(f"no scope credential at {scope_token_path}: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+if not token:
+    print(f"the scope credential at {scope_token_path} is empty", file=sys.stderr)
+    raise SystemExit(2)
+
+try:
+    if action == "set-all":
+        status, body = CS.set_all_scope(crew, token=token)
+    elif action == "clear":
+        status, body = CS.clear_scope(crew, token=token)
+    elif action == "set-projects":
+        try:
+            names = CS.parse_projects_arg(extra[0])
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(2)
+        status, body = CS.set_projects_scope(crew, names, token=token)
+    else:
+        print(f"unknown action {action!r}", file=sys.stderr)
+        raise SystemExit(2)
+except CS.ScopeUnreachable as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+
+if CS.is_unversioned_library(status, body):
+    print("this Library does not serve scopes yet", file=sys.stderr)
+    raise SystemExit(1)
+if status == 200:
+    print(json.dumps(body, indent=2, ensure_ascii=False))
+    raise SystemExit(0)
+print(f"the Library refused — {CS.describe_refusal(status, body)}", file=sys.stderr)
+raise SystemExit(1)
+"""
+
+
+def run_set_scope_single(agent_platform_dir: Path, home: Path, crew: str, *,
+                          projects_csv: str | None, all_scope: bool, clear: bool,
+                          runner=subprocess.run) -> tuple[int, str, str]:
+    """Run the `--set` child for `crew`, under the deployed agent-platform's
+    own venv. Returns `(code, stdout, stderr)`."""
+    python = deployed_agent_platform_python(agent_platform_dir)
+    if not python.is_file():
+        raise Refused(
+            f"{python} is missing, so there is no deployed agent-platform to set a scope "
+            f"with. Run bin/stand-up-backend's own place step first. Nothing was done.")
+    lib_dir = deployed_agent_platform_lib(agent_platform_dir)
+    scope_token_path = operator_scope_token_path(home)
+    if all_scope:
+        action_argv = ["set-all", crew]
+    elif clear:
+        action_argv = ["clear", crew]
+    else:
+        action_argv = ["set-projects", crew, projects_csv or ""]
+    argv = [str(python), "-c", CHILD_SET_SCOPE_SCRIPT,
+            str(lib_dir), str(scope_token_path), *action_argv]
+    result = runner(argv, capture_output=True, text=True, check=False)
+    return result.returncode, result.stdout, result.stderr
+
+
+def sudo_set_command(shape: str, crew: str, *, projects_csv: str | None,
+                      all_scope: bool, clear: bool) -> str:
+    """The command named when `--set` is refused on `--shape two`/`--shape
+    three`: the one way through the root-owned credential on those shapes."""
+    if all_scope:
+        tail = "--all"
+    elif clear:
+        tail = "--clear"
+    else:
+        tail = f"--projects {projects_csv or '...'}"
+    return f"sudo agentctl crew-scope {crew} {tail}"
+
+
+def main_single(args: argparse.Namespace) -> int:
+    if os.geteuid() == 0:
+        print(f"{PROG}: refusing — --shape single runs as the operator; there is no "
+              f"administrator on this shape, so it never runs as root. Nothing was done.",
+              file=sys.stderr)
+        return 2
+
+    home = Path.home()
+    deploy_root = args.deploy if args.deploy is not None else default_deploy_root()
+    agent_platform_dir = deploy_root / "agent-platform"
+
+    if args.set is not None:
+        try:
+            ensure_scope_credential_single(home)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        try:
+            code, out, err = run_set_scope_single(
+                agent_platform_dir, home, args.set, projects_csv=args.projects,
+                all_scope=args.all, clear=args.clear)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        if out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        if err:
+            print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+        return code if code in (0, 1, 2) else 1
+
+    if args.check or args.status:
+        present, detail = report_single(home)
+        print(f"{PROG}: {detail}")
+        return 0 if present else 1
+
+    if args.dry_run:
+        present, detail = report_single(home)
+        if present:
+            print(f"{PROG}: nothing to do for the credential — {detail}")
+        else:
+            print(f"{PROG}: would mint and place the scope credential — {detail}")
+        print(f"{PROG}: seeding every crew's default scope has no dry-run of its own; only a "
+              f"real run asks the Library which crew still has no stored scope.")
+        return 0
+
+    try:
+        secret, action = ensure_scope_credential_single(home)
+        print(f"{PROG}: the scope credential is {action}")
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        code, out, err = run_seed_defaults_single(agent_platform_dir, home)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    if err:
+        print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+    if code == 0:
+        print(f"{PROG}: every registered crew now has a stored read scope")
+        return 0
+    if code == 2:
+        return 2
+    return 1
+
+
+def main_multi(args: argparse.Namespace) -> int:
+    library_name = library_account_name()
+    library_home_str = account_home(library_name)
+    if library_home_str is None:
+        print(f"{PROG}: refusing — no {library_name} account on this machine. Run "
+              f"sudo bin/provision-accounts --shape {args.shape} first. Nothing was seeded.",
+              file=sys.stderr)
+        return 2
+
+    if args.check or args.status:
+        present, detail = report()
+        print(f"{PROG}: {detail}")
+        return 0 if present else 1
+
+    if args.dry_run:
+        present, detail = report()
+        if present:
+            print(f"{PROG}: nothing to do for the credential — {detail}")
+        else:
+            print(f"{PROG}: would mint and place the scope credential — {detail}")
+        print(f"{PROG}: agentctl crew-scope --seed-defaults has no dry-run of its own; only a "
+              f"real run asks the Library which crew still has no stored scope.")
+        return 0
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to place the scope credential and to drop "
+              f"into the Library's own account. Nothing was done.", file=sys.stderr)
+        return 2
+
+    try:
+        ensure_scope_dir()
+        library_home = Path(library_home_str)
+        uid, gid = account_ids(library_name)
+        secret, action = ensure_credential(library_home, uid, gid)
+        if action != "present":
+            place_root_file(secret)
+            remove_library_copy(library_home, uid, gid)
+        else:
+            # Opportunistic cleanup of a stray copy an earlier, interrupted
+            # run left after placing but before removing it.
+            _deploy, _tokens, out_path = library_paths(library_home)
+            found = run_as_account(uid, gid, lambda: _read_out_in_child(out_path))
+            if found == secret:
+                remove_library_copy(library_home, uid, gid)
+        print(f"{PROG}: the scope credential is {action}")
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        code, out, err = run_seed_defaults(args.install_json)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    if err:
+        print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+    if code == 0:
+        print(f"{PROG}: every registered crew now has a stored read scope")
+        return 0
+    if code == 2:
+        return 2
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--shape", required=True, choices=SHAPES,
+                         help="which install shape this is seeding scopes for")
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON,
+                         help=f"the install's record, read for its entities on --shape two/three "
+                              f"(default {ae.DEFAULT_INSTALL_JSON})")
+    parser.add_argument("--deploy", type=Path, default=None,
+                         help="deploy root for the single-account shape's own deployed "
+                              "agent-platform (default: $BUILDER_DEPLOY_ROOT or ~/.local/deploy)")
+    parser.add_argument("--set", metavar="CREW", default=None,
+                         help="set CREW's scope directly, instead of seeding every crew's "
+                              "default — only on --shape single; refused elsewhere, naming the "
+                              "sudo agentctl command to run instead")
+    set_mode = parser.add_mutually_exclusive_group()
+    set_mode.add_argument("--projects", default=None,
+                           help="with --set: comma-separated, distinct knowledge-base project "
+                                "slugs CREW may read")
+    set_mode.add_argument("--all", action="store_true",
+                           help="with --set: CREW reads the whole knowledge-base corpus")
+    set_mode.add_argument("--clear", action="store_true",
+                           help="with --set: remove CREW's reference_scope")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode.add_argument("--check", action="store_true", help="report only; 1 if anything is still missing")
+    mode.add_argument("--status", action="store_true", help="the same report, changing nothing")
+    args = parser.parse_args(argv)
+
+    if args.set is not None and args.shape != "single":
+        print(f"{PROG}: --set is only for --shape single. On --shape {args.shape}, run instead: "
+              f"{sudo_set_command(args.shape, args.set, projects_csv=args.projects, all_scope=args.all, clear=args.clear)}",
+              file=sys.stderr)
+        return 2
+    if args.set is None and (args.projects is not None or args.all or args.clear):
+        print(f"{PROG}: --projects, --all and --clear need --set CREW", file=sys.stderr)
+        return 2
+    if args.set is not None and not (args.projects is not None or args.all or args.clear):
+        print(f"{PROG}: --set needs one of --projects, --all or --clear", file=sys.stderr)
+        return 2
+    if args.set is not None and (args.dry_run or args.check or args.status):
+        print(f"{PROG}: --set does not take --dry-run, --check or --status", file=sys.stderr)
+        return 2
+
+    if args.shape == "single":
+        return main_single(args)
+    return main_multi(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

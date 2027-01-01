@@ -1,0 +1,35 @@
+name = "follow-shipwright-main"
+description = "On an install that opts in to following shipwright's main, fetches origin/main every ten minutes, checks that every commit since the checkout's is a merge GitHub signed, fast-forwards the checkout when it is clean and on main, and reinstalls the deployed payload at the new commit; a refusal or failure opens one Slate alert card."
+label = "com.convivy.follow-shipwright-main"
+command = [
+  "{python}",
+  "{deploy}/builder-payload/bin/follow-shipwright-main",
+  "--checkout", "{home}/src/shipwright",
+  "--deploy", "{deploy}/builder-payload",
+  "--state", "{state}/follow-shipwright-main",
+]
+platforms = ["macos", "linux"]
+# IN ITS OWN DIRECTORY, NOT `jobs/` ITSELF, BECAUSE ONLY AN INSTALL WHOSE
+# `install.json` HOLDS `"follow_shipwright_main": true` INSTALLS IT.
+# `install-jobs` reads `*.toml` in the directory it is given and adds this
+# directory only when that key is true.
+scope = "system"
+# Runs as the install's own operator account: `agents` on the two- and
+# three-account shapes, and `--single-account` converts it to the operator.
+# That account owns the shipwright checkout and the deployed payload it
+# reinstalls.
+account = "agents"
+enabled-by-default = true
+working-directory = "{deploy}/builder-payload"
+
+[log]
+stdout = "{state}/follow-shipwright-main.log"
+stderr = "{state}/follow-shipwright-main.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 600

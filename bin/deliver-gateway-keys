@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""deliver-gateway-keys — hand each entity its own model-gateway key to its
+own agents account.
+
+    sudo bin/deliver-gateway-keys               deliver what is missing
+    sudo bin/deliver-gateway-keys --dry-run     say what would happen, change nothing
+    sudo bin/deliver-gateway-keys --check       report only; 1 if a minted key is undelivered
+
+**THE PROBLEM THIS CLOSES.** Every entity's model-gateway key is minted into
+the Bosun's own account's home (`_bosun` on macOS, `bosun` on Linux) —
+platform decision 0113's own shared-service account, the one that already
+runs every entity's `gateway-spend-api` daemon (CQ-173, point 1) — at
+`litellm-keys.<entity>.json` in `~/.config/convivy`. That account's home is not
+readable by any other account, so a key minted there reaches nobody until
+something copies it out. This is that copy, the same shape
+`bin/deliver-library-credentials` already gives the Library's own mints.
+
+**WHAT IT DOES.** For each entity `--install-json` (default
+`/opt/builder/install.json`) names — read with `account_entities.read_entities`,
+a single entity named `default` when the file or its `entities` key is
+absent, exactly as `provision-accounts` and `install-privileged` already
+read it — the source is `litellm-keys.<entity>.json` in
+`~/.config/convivy` in the Bosun's own home, and the destination is
+`litellm-keys.json` in the same directory of that entity's own agents account's home: the bare `agents` account with
+one entity, `<entity>-agents` with several (`account_entities.account_pairs`).
+Copied byte for byte, mode 600, owned by that agents account, UNLESS it
+already holds a copy with the exact same bytes, in which case nothing is
+written — a content comparison, not an existence check, so a re-mint
+overwrites a stale copy the same way `deliver-library-credentials`'s own
+comparison does. `~/.config/convivy` is created, mode 700, when it is not
+already there.
+
+**ONE ENTITY'S KEYS NEVER REACH ANOTHER ENTITY'S ACCOUNT.** Each entity's
+own source is read and delivered to that entity's own destination alone;
+nothing here broadcasts a key or guesses a destination.
+
+**A MISSING SOURCE MEANS THAT ENTITY'S KEY HAS NOT BEEN MINTED YET**, never
+a refusal: reported by entity name, and every other entity's own key is
+still delivered. Minting the key itself is a separate, later tool; this
+never mints anything.
+
+**THE SOURCE MUST BE A PLAIN REGULAR FILE, OWNED BY THE BOSUN'S OWN
+ACCOUNT, REACHED WITHOUT FOLLOWING A SYMLINK.** Anything else at that name —
+a symlink, a FIFO, a file some other account planted — is refused for that
+entity alone, reported by name, and every other entity's own key is still
+delivered. The run then exits 2, so a caller sees that one was not.
+
+**WHY THIS RUNS AS ROOT, AND WHY IT NEVER OPENS, CREATES, RENAMES OR CHOWNS
+A PATH UNDER AN AGENTS ACCOUNT'S HOME.** The Bosun's home is unreadable to
+every other account, and an entity's own agents home is not writable by the
+Bosun's own account either, so root is the only account that can read one
+side and reach the other at all. Root reads the Bosun's own source
+directly, with `os.O_NOFOLLOW`, the same guard
+`deliver-library-credentials`'s own `_read_dest`/`_read_no_follow` already
+make. The agents account controls its own home, so every read or write on
+that side — reading what is already there to compare, and writing what
+differs — happens in a forked child that has already dropped to that
+account's own uid and gid: `run_as_account`, `_drop_privileges`,
+`_plan_in_child` and `_deliver_in_child`, loaded from
+`bin/deliver-library-credentials` as a sibling rather than reimplemented.
+
+**ONLY ON THE SHAPES WHERE THE BOSUN HAS ITS OWN ACCOUNT.** The
+single-account shape runs every job as the operator, with no Bosun account
+to mint a key into, so this reports that and changes nothing.
+
+**NEVER PRINTS A KEY, OR ANY OTHER FILE CONTENT.** Every message below
+names an entity, an account or a path, never what either file holds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import importlib.machinery
+import importlib.util
+import os
+import stat
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# `deliver-library-credentials`'s own account lookups, privilege-drop and
+# destination-side read/compare/write helpers, reused rather than
+# reimplemented: `bosun_account_name`, `account_home`, `account_ids`,
+# `owned_by`, `Refused`, `run_as_account`, `_drop_privileges`,
+# `_plan_in_child`, `_deliver_in_child`. `.ae` is `account_entities.py`, which
+# that module already loads as its own sibling, so this never loads it twice.
+dlc = _load_sibling("deliver_gateway_keys_dlc", "deliver-library-credentials")
+ae = dlc.ae
+
+PROG = "deliver-gateway-keys"
+
+# Where every entity's own key lives, relative to an account's home: the
+# Bosun's own source, named for the entity, and the destination every
+# recipient agents account holds it at instead — never named for the entity,
+# since each agents account only ever holds its own.
+CONFIG_SUBDIR = Path(".config") / "convivy"
+DEST_NAME = "litellm-keys.json"
+
+
+def source_name(entity: str) -> str:
+    return f"litellm-keys.{entity}.json"
+
+
+def source_path(bosun_home: str, entity: str) -> Path:
+    return Path(bosun_home) / CONFIG_SUBDIR / source_name(entity)
+
+
+def dest_dir(home: Path) -> Path:
+    return Path(home) / CONFIG_SUBDIR
+
+
+def read_source(path: Path, bosun_uid: int) -> tuple[bytes | None, str | None]:
+    """The bytes at `path` — one entity's own key, in the Bosun's own home —
+    or `(None, None)` when nothing has been minted there yet, or `(None,
+    reason)` when something is there this will not trust: a symlink, not a
+    regular file, or not owned by the Bosun's own account.
+
+    Opened with `os.O_NOFOLLOW` and `os.O_NONBLOCK` — the same guard
+    `deliver-library-credentials`'s own `_read_dest`/`_read_no_follow` make
+    on every file they read — through the SAME open file descriptor every
+    check below runs against, never a second, separate lookup of `path`'s
+    own name, which would leave a gap between the check and the read for the
+    Bosun's own account to swap what is there.
+    """
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "it is a symlink; refusing to follow it"
+        return None, f"could not be opened ({exc.strerror or exc})"
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        return None, f"could not be read ({exc.strerror or exc})"
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None, "is not a plain regular file reached without a symlink"
+    if info.st_uid != bosun_uid:
+        os.close(fd)
+        return None, f"is owned by uid {info.st_uid}, not the Bosun's own account"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read(), None
+    except OSError as exc:
+        return None, f"could not be read ({exc.strerror or exc})"
+
+
+def _deliver_in_child(home: Path, data: bytes, dry: bool) -> list[str]:
+    """Runs inside a child `run_as_account` has already dropped to the
+    entity's own agents account. A `.config` that is a symlink or anything
+    but a plain directory is refused in every mode, so `--dry-run` and
+    `--check` report the refusal a real run would make. Past that, those two
+    create nothing and return what `deliver-library-credentials`'s own
+    `_plan_in_child` finds missing; a real delivery creates `.config`, mode
+    700, when it is not there.
+    """
+    target = dest_dir(home)
+    config = home / ".config"
+    if config.is_symlink():
+        raise dlc.Refused(f"refusing to use {config}: it is a symlink. Nothing was delivered.")
+    if config.exists() and not config.is_dir():
+        raise dlc.Refused(f"refusing to use {config}: it is not a plain directory. Nothing was delivered.")
+    if dry:
+        return dlc._plan_in_child(target, [(DEST_NAME, data)])
+    if not config.is_dir():
+        config.mkdir(mode=0o700)
+    return dlc._deliver_in_child(target, [(DEST_NAME, data)])
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Deliver each entity's model-gateway key to its own agents account.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode.add_argument("--check", action="store_true",
+                      help="report only; 1 if a minted key is undelivered")
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON,
+                        help="the install's record, read for the entities each destination "
+                        f"account is named after (default: {ae.DEFAULT_INSTALL_JSON})")
+    args = parser.parse_args(argv)
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to read the Bosun's account home and "
+              f"reach its destinations. Nothing was delivered.", file=sys.stderr)
+        return 2
+
+    bosun_name = dlc.bosun_account_name()
+    bosun_home_str = dlc.account_home(bosun_name)
+    if bosun_home_str is None:
+        print(f"{PROG}: no {bosun_name} account on this machine — nothing to deliver. Either "
+              f"this is the single-account shape, where there is no separate Bosun account, "
+              f"or it has not been provisioned yet.")
+        return 0
+
+    bosun_ids = dlc.account_ids(bosun_name)
+    assert bosun_ids is not None  # just resolved by name above
+    if not dlc.owned_by(bosun_home_str, bosun_ids[0]):
+        owner = os.lstat(bosun_home_str).st_uid
+        print(f"{PROG}: refusing — {bosun_home_str} (home of {bosun_name}) is owned by uid "
+              f"{owner}, not its own account. Something else made it; this will not read "
+              f"from it. Nothing was delivered.", file=sys.stderr)
+        return 2
+
+    try:
+        entities = ae.read_entities(args.install_json)
+    except ae.EntitiesInvalid as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    if dlc.read_install_shape(args.install_json) == "two":
+        # The name install-privileged and gateway-spend-api use on this shape.
+        entities = ae.two_account_entities(entities)
+    pairs = ae.account_pairs(entities)
+
+    missing = [name for name, _reviewers in pairs if dlc.account_home(name) is None]
+    if missing:
+        print(f"{PROG}: refusing — {bosun_name} exists but {', '.join(missing)} does not. "
+              f"Run provision-accounts with this shape first. Nothing was delivered.",
+              file=sys.stderr)
+        return 2
+
+    dest_infos: list[tuple[str, str, Path, int, int]] = []
+    for entity, (agents_name, _reviewers) in zip(entities, pairs):
+        home_str = dlc.account_home(agents_name)
+        assert home_str is not None  # just checked by `missing` above
+        uid, gid = dlc.account_ids(agents_name)
+        if not dlc.owned_by(home_str, uid):
+            owner = os.lstat(home_str).st_uid
+            print(f"{PROG}: refusing — {home_str} (home of {agents_name}) is owned by uid "
+                  f"{owner}, not its own account. Something else made it; this will not write "
+                  f"into it. Nothing was delivered.", file=sys.stderr)
+            return 2
+        dest_infos.append((entity, agents_name, Path(home_str), uid, gid))
+
+    unminted: list[str] = []
+    refused: list[str] = []
+    pending: list[str] = []
+    any_delivered = False
+    verb = "would deliver" if args.dry_run else "delivered"
+
+    for entity, _agents_name, home, uid, gid in dest_infos:
+        src = source_path(bosun_home_str, entity)
+        data, reason = read_source(src, bosun_ids[0])
+        if data is None and reason is None:
+            unminted.append(entity)
+            print(f"{PROG}: {entity}: no key minted yet; nothing to deliver")
+            continue
+        if data is None:
+            refused.append(entity)
+            print(f"{PROG}: refusing {entity}'s own key — source {src}: {reason}. Nothing "
+                  f"delivered for {entity}.", file=sys.stderr)
+            continue
+        dry = args.check or args.dry_run
+        try:
+            names = dlc.run_as_account(
+                uid, gid, lambda home=home, data=data, dry=dry: _deliver_in_child(home, data, dry))
+        except dlc.Refused as exc:
+            refused.append(entity)
+            print(f"{PROG}: refusing {entity}'s own key — destination: {exc}", file=sys.stderr)
+            continue
+        if not names:
+            if not args.check:
+                print(f"{PROG}: {entity}: already delivered")
+            continue
+        if args.check:
+            pending.append(entity)
+            continue
+        any_delivered = True
+        print(f"{PROG}: {verb} {entity}'s key to {dest_dir(home) / DEST_NAME}")
+
+    if args.check:
+        names = sorted(set(pending) | set(refused))
+        if names:
+            print(f"{PROG}: {len(names)} entit{'y' if len(names) == 1 else 'ies'} not "
+                  f"delivered: {', '.join(names)}")
+            return 1
+        print(f"{PROG}: every minted key is delivered")
+        return 0
+
+    if not any_delivered and not unminted and not refused:
+        print(f"{PROG}: nothing to deliver — every entity's own agents account already has "
+              f"its key")
+    return 2 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

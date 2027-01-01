@@ -1,0 +1,32 @@
+name = "code-health"
+description = "Builds Orient's daily code-health report once each morning. Reads and writes only the Library, through the token at .orient-control/library-token, and writes its page under Orient's own state root — it no longer reads any crew's own checkout."
+label = "com.convivy.code-health"
+command = [
+  "{deploy}/convivy-orient/.venv/bin/python",
+  "{deploy}/convivy-orient/code_health_report.py",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "orient"
+# `_orient` on macOS: see jobs/orient.toml's own account-macos comment.
+account-macos = "_orient"
+# ONLY ONCE ORIENT HAS ITS OWN ACCOUNT: the single-account shape's own
+# operator-run report is not this job's to start or stop (see tools/jobs/
+# FORMAT.md, "account-only").
+account-only = true
+enabled-by-default = false
+working-directory = "{deploy}/convivy-orient"
+
+[log]
+stdout = "{state}/code-health.log"
+stderr = "{state}/code-health.err.log"
+
+[environment]
+HOME = "{home}"
+ORIENT_CONFIG_ROOT = "{state}/orient"
+ORIENT_STATE_ROOT = "{state}/orient"
+PATH = "{bin}:/usr/bin:/bin"
+
+[[schedule.calendar]]
+hour = 7
+minute = 45

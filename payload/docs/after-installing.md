@@ -12,20 +12,21 @@ want to read, edit or back up something Builder made.
 |---|---|
 | `~/builder` | everything Builder owns: one folder per crew |
 | `~/builder/steward/CLAUDE.md` | the steward's charter, which is its instructions and yours to edit |
-| `~/builder/knowledge` | your knowledge repository, which holds the Reference Room, starting with Builder's starter set: four agents, their instructions, a default profile and the agent policy |
+| `~/builder/knowledge` | your knowledge repository, which holds the Reference Room, starting with Builder's starter set: five agents, their instructions, a default profile and the agent policy |
 | `~/.claude/CLAUDE.md` | the machine-wide instructions every session reads at start, placed only when you have none, since an existing one is never replaced |
 | `~/.claude/skills` | the skills: `new-crew`, `new-subcrew`, `take-upstream`, `write-bead`, `rollover`, `handoff-pickup` and `handoff-leave`, and the writing passes `write-better` and `talk-better` |
 | `~/.claude/settings.json` | your Claude Code settings, to which the install adds one hook that tells a starting session when the backup is stale, and changes nothing else |
 | `~/.local/deploy` | the installed copy of each repository, which is what runs |
-| `~/.local/bin` | thirteen commands, including `co`, which starts a crew's session, `builder-backup`, `builder-update` and `mint-crew-ops-credentials` |
+| `~/.local/bin` | holds Builder's commands, including `co`, which starts a crew's session, `builder-backup`, `builder-update` and `mint-crew-ops-credentials` |
 | `~/.local/state/builder-backup` | your backups: the latest, the one before it, and every blob either has held |
-| `~/.config/systemd/user` on Linux, `~/Library/LaunchAgents` on a Mac | the background services |
+| `~/Library/LaunchAgents` | the background services |
 | `~/.local/state` | the services' logs |
 | `~/.local/state/library` | the Library's database, and the two files listing the credentials it accepts |
-| `~/.orient-control` | Orient's database, its two Library credentials, `library-token` and `library-client-token`, the credential reviewers post their records with, `agent-platform-token`, the credential agent-platform code reads the crew registry with, `agent-platform-registry-reader-token`, the credential `agentctl crew register` adds a crew with, `agent-platform-registry-writer-token`, the credential Deck approves, declines and sets a model with, `deck-library-token`, `ops-mcp-token`, which only `agentctl crew doctor` still falls back to, and two more files per registered crew, `ops-<crew>-token` and `ops-co-<crew>-token`, which a dispatched run and that crew's own session present to the work queue |
+| `~/.orient-control` | Orient's database, its two Library credentials, `library-token` and `library-client-token`, the credential reviewers post their records with, `agent-platform-token`, the credential agent-platform code reads the crew registry with, `agent-platform-registry-reader-token`, the credential `agentctl crew register` adds a crew with, `agent-platform-registry-writer-token`, the credential Deck approves, declines and sets a model with, `deck-library-token`, and three more files per registered crew, `ops-<crew>-token`, `ops-co-<crew>-token` and `ops-run-<crew>-token`, which that crew's own session and its dispatched runs present to the work queue |
+| `~/.config/convivy/bosun-app.json` | the agents' GitHub App's own bot login and user id, which `agentctl spawn` and `kb propose` read to know which account a dispatched run or a knowledge proposal commits under. Holds no secret; absent until the GitHub App step finishes |
 
-The seven fixed credential files are secrets, as are each crew's `ops-<crew>-token` and
-`ops-co-<crew>-token`, and `api-tokens.json`, `client-tokens.json` and `bosun-client-token` in
+The six fixed credential files are secrets, as are each crew's `ops-<crew>-token`,
+`ops-co-<crew>-token` and `ops-run-<crew>-token`, and `api-tokens.json`, `client-tokens.json` and `bosun-client-token` in
 `~/.local/state/library`. Only your account and anyone with administrator rights on the machine can
 read them; on a test Mac each was mode 600, a permission setting that keeps other ordinary accounts
 out, in a folder other ordinary accounts cannot open. Check yours with
@@ -34,13 +35,12 @@ Each token in `~/.orient-control` is one the install, or `mint-crew-ops-credenti
 this machine, and the Library accepts it because the same run also recorded it in
 `~/.local/state/library`. Nothing copied a credential from anywhere else.
 
-To check that the Library accepts each one, run the seven lines below. Each reads one credential
+To check that the Library accepts each one, run the six lines below. Each reads one credential
 file and asks the Library, at an address on this machine, whose credential it is:
 
 ```
 printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/library-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
 printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/library-client-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
-printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/ops-mcp-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
 printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/agent-platform-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
 printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/agent-platform-registry-reader-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
 printf 'Authorization: Bearer %s\n' "$(cat ~/.orient-control/agent-platform-registry-writer-token)" | curl -s -H "Library-Protocol: 1" -H @- http://127.0.0.1:8100/whoami
@@ -51,7 +51,7 @@ The token goes to `curl` on its input rather than as an argument, so it never ap
 process list another account on the machine can read.
 
 They answer with `"actor":"orient","kind":"agent"`, `"actor":"orient","kind":"approved_client"`,
-`"actor":"ops-mcp","kind":"agent"`, `"actor":"agent-platform","kind":"agent"`,
+`"actor":"agent-platform","kind":"agent"`,
 `"actor":"agent-platform-registry-reader","kind":"agent"`,
 `"actor":"agent-platform-registry-writer","kind":"registrar"` and
 `"actor":"deck","kind":"approved_client"`, each followed by what that credential
@@ -62,11 +62,10 @@ resolvable identity` means the Library does not know that token; [a missing cred
 file](installing.md#the-install-stops-at-mint_credentialpy-saying-already-has-a-credential) shows how
 to replace one.
 
-**`ops-mcp-token` answering here does not mean a crew's ops tools work.** No session presents it any
-more; `bin/co` passes a crew's own `ops-co-<crew>-token` and a dispatched run its own
-`ops-<crew>-token`, and only `agentctl crew doctor` still reads the shared one. [Your ops tools
+**A crew's ops tools use that crew's own token.** `bin/co` passes a crew's own
+`ops-co-<crew>-token` and a dispatched run its own `ops-<crew>-token`. [Your ops tools
 fail](installing.md#claude-mcp-list-shows-kb-and-ops-as-connected-and-their-tools-fail) covers the
-per-crew file instead.
+per-crew file.
 
 **Your clones in `~/src` are separate from what runs.** The install copies each repository from its
 `stable` branch into `~/.local/deploy`, since that is what you cloned, so you can edit or switch
@@ -80,38 +79,122 @@ python3 ~/src/shipwright/bin/stand-up-backend --shape single --status
 
 ## Moving to a later release
 
-`builder-update --shape single` is how you move a single-account install to a later release:
+Move an install to a later release with the one command that installs Builder, adding `--update`
+and naming your install's shape:
+
+```
+curl -fsSL https://convivybuilder.org/install.sh | sh -s -- --update --shape single
+brew upgrade builder && builder-install --update --shape single          # on a Mac with Homebrew
+```
+
+Name the shape the way [One account vs. multiple accounts on the
+server](accounts-on-the-server.md) names it: `--shape single`, `--shape two` or `--shape three`.
+
+On a two- or three-account install, run the command from the administrator's own account, never
+from `agents`, and expect the administrator password once.
+
+**A single-account install on 0.8.0, 0.8.1 or 0.8.2 needs one extra step first.** The
+`builder-update` those releases installed asks for a GitHub App token to download Builder's public
+repositories, which your install does not have, so it refuses with `cannot mint a read-only GitHub
+token for convivybuilder/shipwright` and changes nothing. Point the clones at GitHub's `www` address,
+which that `builder-update` downloads from without a token, then run the update as above:
+
+```
+for r in shipwright agent-platform library convivy-orient convivy-deck write-better; do
+  git -C ~/src/$r remote set-url origin https://www.github.com/convivybuilder/$r
+done
+```
+
+A two- or three-account install does not need this step. There the update runs in the administrator's
+account, which has no `agentctl`, the command that asks for the token, so it already downloads
+without one.
+
+`--update` installs nothing itself: it finds your install's own `builder-update` and hands off to
+it, passing `--release` and `--plan` along when you give them. An install whose release already
+carries `builder-update` can also run it directly:
 
 ```
 builder-update --shape single
 ```
 
-It reports what moving would do, asks you to confirm, then moves every clone, stops every job,
-snapshots the database, places the new release (running `install-payload`, `install-backend`,
-`link-commands` and `register-mcp` for you), re-renders and starts the jobs again, and checks
-itself, putting everything back if a step fails. `--plan` reports without asking or changing
-anything, `--release vX.Y.Z` names a release instead of the latest one, and `--rollback` finishes
-an update that stopped partway.
+It reports the installed release, the release it will move to, every step it will take and which
+account runs each one, warns that the Library and Orient will be down until it finishes, and asks
+you to confirm. `--plan` prints the same report and stops there without asking anything;
+`--release vX.Y.Z` names a release other than the latest one.
+
+Once you confirm, it moves every clone, stops every job, takes a snapshot of the database, places
+the new release — running `install-payload`, `install-backend`, `link-commands` and
+`register-mcp` for you, and, on the three-account install, the root-owned half as well —
+re-renders and starts the jobs again, and checks itself, putting everything back if a step fails.
+`--rollback` finishes an update that stopped partway.
+
+A later release can need a system package your install never had. On a single-account install, from
+the release after 0.8.2, the update checks for that before it stops any job: it names each missing
+program and how to install it, then refuses, and you install the program and run the update again. An
+update to 0.8.0, 0.8.1 or 0.8.2 fails its last check instead and puts the old release back. If your
+single-account install was made by 0.7.0 or 0.7.1, install `gnupg` before you update, with
+`brew install gnupg`.
 
 Before it moves anything, it checks the target release the same way `builder-install --verify`
 does, using the INSTALLED release's own copy of `release-signers`. It fetches the target's signed
 manifest and checks the manifest's signature against that trust list, and each clone's commit
 against what the manifest names. An install made before 0.7.0 carries no `release-signers` of its
-own, so it refuses at that check; only an install already on a signed release can move past it.
-`--shape two` refuses before it reads anything, and `--shape three` fetches the target release,
-verifies it, and prints the full plan, then refuses, because the root half and the `sudo -u
-agents` steps are not built for either shape yet; only `--shape single` moves anything. Nobody
-has yet run an update end to end on a real machine.
+own, so it refuses at that check; only an install already on a signed release can move past it. A
+two- or three-account install also needs a release carrying `--restore-previous` (0.8.0) before it
+can update; an install on an earlier release refuses.
 
-Moving an install from before 0.7.0 needs the manual route below once, to reach a signed release;
-`builder-update` works from there on.
+Moving a single-account install from before 0.7.0 needs the manual route below once, to reach a
+signed release; `builder-update` works from there on.
 
 Running `install-payload`, which the step above does for you, also brings the starter set in your
-knowledge repository up to the new release, when the repository's remote is a folder on this
-machine, as the one the install made is. A knowledge repository whose remote is hosted, on GitHub
-or elsewhere, is left alone, and the install says so. The update leaves any document you changed as
-you have it and hands Builder's version to the steward. [Customizing
-Builder](customizing.md#when-you-install-a-newer-release) says what it does to each document.
+knowledge repository up to the new release. When the repository's remote is a folder on this
+machine, as the one the install made is, it commits the change there directly. When the remote is
+on GitHub, it opens a pull request holding the files the release adds or changes, naming its
+address once it has; no agent resolves a persona on that repository until you merge it. Updating to
+a later release before you merge that pull request closes it and opens a new one for the later
+release instead, with a comment on the closed pull request naming the one that replaces it, so an
+unmerged pull request from an earlier release is never left open beside it. The update
+leaves any document you changed as you have it, and any workflow file under `.github/workflows/`,
+which GitHub refuses to let the install's own App write, out of that pull request, naming each one
+there and, with the path of its copy on this machine, in the install's output, and hands Builder's version of a changed document to the
+steward. [Customizing Builder](customizing.md#when-you-install-a-newer-release) says what it does to
+each document.
+
+### Following main
+
+Adding `"follow_shipwright_main": true` to your install's settings file turns on
+a job that checks `origin/main` of the shipwright checkout every ten minutes.
+Where that file lives depends on the install shape: on a single-account install
+it is `~/.config/convivy/install.json`, owned by your account, so create or edit
+it as yourself; on a two- or three-account install it is
+`/opt/builder/install.json`, owned by root, so edit it with `sudo`. The job is
+written the next time the installer installs Builder's jobs, on an update or
+when you rerun the install. When `main` has moved and the checkout is on `main`,
+clean and behind it, the job fast-forwards the checkout and reinstalls the
+deployed payload from that commit. A checkout on another branch, a dirty tree, a
+diverged `main`, or a failed install changes nothing deployed and opens one
+alert card on the Slate; the next successful check resolves it. The backup
+watcher also opens a card when the job's heartbeat is missing or more than an
+hour old. Without this key an install moves only by release through
+`builder-update`.
+
+A commit on `main` that GitHub did not sign as a merge is refused the same way,
+and a person can accept that one commit by its full 40-character commit id with
+`--accept <sha>`. On a single-account install, run the job's script as yourself;
+it records the commit in `~/.local/state/follow-shipwright-main/accepted`. On a
+two- or three-account install, run the root-extracted tree's own copy as root:
+
+```
+sudo python3 <prefix>/src/<shipwright_repo>@<commit>/payload/bin/follow-shipwright-main --accept <sha>
+```
+
+Replace `<shipwright_repo>` and `<commit>` with what `/opt/builder/src/installed`
+records for shipwright, and `<prefix>` with `/opt/builder`, for example
+`/opt/builder/src/shipwright@<commit>`. Never run the deployed copy with `sudo`,
+because the `agents` account can write it. Root writes the acceptance to
+`/opt/builder/var/follow-shipwright-main/accepted`, owned by root, and later
+checks on those installs ignore an accept file in the `agents` account's own
+state directory.
 
 ### Moving by hand
 
@@ -124,11 +207,12 @@ git -C ~/src/library pull --ff-only origin stable
 git -C ~/src/convivy-orient pull --ff-only origin stable
 git -C ~/src/convivy-deck pull --ff-only origin stable
 git -C ~/src/write-better fetch origin
-git -C ~/src/write-better checkout --detach "$(curl -fsSL https://convivybuilder.org/releases/X.Y.Z/release-manifest | awk '$1 == "write-better" {print $2}')"
+git -C ~/src/write-better checkout -B main "$(curl -fsSL https://convivybuilder.org/releases/X.Y.Z/release-manifest | awk '$1 == "write-better" {print $2}')"
 ```
 
 `write-better` has no `stable` branch; each release names the commit of it that belongs to the
-release, and the last line checks that commit out. What these commands pull is unverified until you
+release, and the last line puts the clone's `main` at that commit, where `builder-update` expects
+it. What these commands pull is unverified until you
 check it yourself. Run `curl -fsSL https://convivybuilder.org/install.sh | sh -s -- --verify
 vX.Y.Z`, naming the release you just pulled, before running `install-payload` and
 `stand-up-backend`. Use the site's copy rather than `bin/builder-install` from your clone: a copy
@@ -140,18 +224,33 @@ line per item; a release before 0.7.0 has no signed manifest to fetch, so there 
 this check to confirm. Once that check passes, run `install-payload` and `stand-up-backend` again,
 as your install page gives them; `install-payload --dry-run` shows what it would change first.
 
+## Enrolling this machine's certificates
+
+**On the two- and three-account install, do this before you dispatch anything.** The install's
+last step already started it, printing the first command this needs; [Enrolling this machine's
+certificates](enrolling-machine-certificates.md) carries you through the rest, a short exchange
+with your signing Mac. Skip it and the first `agentctl spawn` on this machine refuses with
+`registration_refused: certificate_missing`. The single-account install has no such step; nothing
+here applies to it.
+
 ## Meet the steward
 
-With the server installed, open Deck on your Mac laptop and add the server to it. Install Deck with
-the same command, run on the laptop instead, if you have not already:
+With the backend installed, open Deck and add that Mac to it. On the two-Mac layout, open Deck on
+your laptop; on the one-Mac layout, open it on the same Mac. If Deck is not installed yet,
+run the install command again with `--role laptop`: on your laptop for the two-Mac layout, or on
+the backend Mac itself for the one-Mac layout.
 
 ```
 curl -fsSL https://convivybuilder.org/install.sh | sh -s -- --role laptop
 ```
 
 In Deck, press **⌘,** to open Settings, click the **Hosts** tab, then the **+** button. Fill in the
-server's **Name:**, **User:** and **Address:** — or pick it from Deck's list of machines on your
-Tailnet, if it offers one — then click **Pair this Mac…**.
+server's **Name:**, **User:** and **Address:** (its own address, such as `localhost`, when Deck is
+on the same Mac, or picked from Deck's list of machines on your Tailnet if it offers one), then
+click **Pair this Mac…**. Deck reaches the server over SSH even when the server is the Mac Deck is
+running on, so Remote Login must already be on for your account there before you pair. If you are
+not that Mac's administrator, ask whoever is to turn it on; [Installing on a
+Mac](install-mac.md#what-the-macs-administrator-does-once) covers what they do.
 
 Deck shows the server's host key fingerprint, a line starting `SHA256:`. The server's install
 printed the one to expect as it finished, after "When Deck asks you to trust the machine, check
@@ -166,12 +265,12 @@ Click **Trust** once the two match.
 
 On a Mac server, the file is the same. A fingerprint that does not match means Deck reached some
 other machine, so do not trust it. Click **Cancel**, check the server's **Address:** for a typo and
-that the laptop is on the network you expect, and pair again; cancelling and retrying is always safe.
-If the fingerprints still differ, stop and find out why before going further.
+that Deck is on the network you expect, and pair again; cancelling and retrying is always safe. If
+the fingerprints still differ, stop and find out why before going further.
 
 Once you click **Trust**, Deck asks for the account's password once, in a **Password** field, and
-sends it over the connection you just checked. Deck uses it to install the laptop's own key on the
-server's account, so a later connection needs no password. Enter it and click **Install Key**.
+sends it over the connection you just checked. Deck uses it to install its own key on the server's
+account, so a later connection needs no password. Enter it and click **Install Key**.
 
 Back in the Add Host sheet, click **Add**. Once the server is reachable and holds no crew yet, Deck
 creates the steward and shows it on the rail, with a note reading "Steward crew created on
@@ -179,8 +278,8 @@ creates the steward and shows it on the rail, with a note reading "Steward crew 
 meet; tell it what you want to build, in plain language. It asks what it needs to know and then
 creates a crew for the project.
 
-**These steps have not been rehearsed end to end** — see [What works and what does not
-yet](install-status.md).
+**These steps have not been rehearsed end to end**, as [What does not work
+yet](install-status.md) says.
 
 **If Deck cannot reach the server**, meet the steward by hand instead. On the server:
 
@@ -192,6 +291,102 @@ claude
 The first line moves into the steward's folder, and the second starts Claude there; the conversation
 that opens is the steward.
 
+## Approving from Deck with a Touch ID press
+
+Deck's **Approve**, **Decline** and model-choice buttons work without any of this, carrying your
+account's own credential the way every other call to the server does. What this section adds is a
+proof, signed on your Mac with a Touch ID press, that the server checks before it accepts one of
+those three acts — so the act is tied to a key only your Mac's Secure Enclave holds, rather than to
+whichever process on the server happens to hold Deck's credential. Skip this section and those three
+buttons keep working exactly as they do today; add it and they start asking for a Touch ID press,
+and the server starts refusing an approve, a decline or a model choice that arrives without one.
+
+**Do this once per Mac that runs Deck, and once per server.** On the one-Mac layout the Mac and the
+server are the same machine, so the steps below marked "On the Mac" and "On the server" both run
+there. The root below is made once, ever, on whichever Mac makes it first. Each Mac that runs Deck
+then gets its own signing certificate, under that same root; a second Mac never makes a second
+root. The server gets the root certificate once, and gets one more signing certificate enrolled for
+every Mac you add after the first.
+
+### On the Mac: make the root, once
+
+`root-ca` is linked into `~/.local/bin` by the laptop install, alongside Deck itself, so it is already
+on your PATH once Deck is installed. Making the root asks for Touch ID (or your account's password, on
+a Mac with no Touch ID), because the key it protects is generated inside the Secure Enclave and never
+leaves it:
+
+```
+root-ca generate-root --out ~/root-ca.crt
+```
+
+Keep `~/root-ca.crt`; you will copy it to the server below, and to every other Mac's own copy of this
+step is unnecessary — only the FIRST Mac runs `generate-root`. A second Mac goes straight to the next
+section, using this same root certificate, carried over from the first.
+
+### On the Mac: make this Mac's own signing key, in Deck
+
+Open Deck's signing-key settings and create this Mac's own Secure Enclave key and a certificate
+request from it; Deck exports the request as a file. This is also behind Touch ID, since the key it
+makes is a second Secure Enclave key, never the root's.
+
+### On the Mac: sign this Mac's request
+
+```
+root-ca sign-signer --email <your email> --machine your-mac-name \
+  --csr ~/Downloads/deck-signing-request.csr --root-cert ~/root-ca.crt --out ~/deck-signer.crt
+```
+
+`--email` is your own email, lower case; `--machine` is a short name for this Mac (lowercase letters,
+digits and hyphens only), which is what the server's refusal message below names when this Mac's
+signature does not verify. This asks for Touch ID again, to use the root's key, and prints the
+request's own public-key fingerprint before it signs — compare that against the fingerprint Deck's
+settings show for the request it made, and stop if they differ; signing the wrong request would hand
+a certificate naming this Mac to a key that is not this Mac's own. It then prints the issued
+certificate's fingerprint and expiry, which is what the server will report back once you enroll it.
+
+### On the Mac: give the certificate back to Deck
+
+Back in Deck's signing-key settings, import `~/deck-signer.crt`. Deck now holds, behind the Secure
+Enclave, the one key it needs to sign an approve, a decline or a model choice.
+
+### On the server: enroll this Mac's signing certificate
+
+Copy both files to the server (`scp` or any other way you already trust, or nothing at all when
+the Mac and the server are the same machine), then run the one command that places the root (the
+first time) and enrolls this Mac's signer (every time):
+
+```
+python3 ~/src/shipwright/bin/enroll-signer --root-cert root-ca.crt --signer-cert deck-signer.crt
+```
+
+It checks the signing certificate against every rule the Library's protocol states for one — signed
+directly by the root, with the right purpose, key usage and subject names — before it changes
+anything, and refuses naming which rule failed if the certificate does not meet them. On a two- or
+three-account install, run it with `sudo`; the Library's own account holds the root certificate and
+the registry this enrolls into, and only root can reach that account without opening its home
+directly. `--check` reports whether the root is placed and whether a given signer is enrolled,
+without changing anything:
+
+```
+python3 ~/src/shipwright/bin/enroll-signer --check --root-cert root-ca.crt --signer-cert deck-signer.crt
+```
+
+**If you skip this, or enroll the wrong certificate, Deck's Approve, Decline and model-choice acts
+still work for everyone else**, and for this Mac too, carried by your account's own credential as
+they were before. The one thing that changes once ANY Mac has been enrolled is that an act carrying a
+signature the server cannot verify — a certificate it has never seen, one signed by a different root,
+or one whose Touch ID proof has expired — is refused rather than quietly falling back; Deck shows that
+as a failed approve or decline, and re-pressing it asks for Touch ID again.
+
+### Adding a second Mac
+
+Repeat "make this Mac's own signing key, in Deck", "sign this Mac's request" and "give the
+certificate back to Deck" on the new Mac, using the SAME `root-ca.crt` the first Mac made — copy that
+one file over, rather than running `root-ca generate-root` again. Then run `bin/enroll-signer` on the
+server again, with that new Mac's own `--signer-cert` and the same `--root-cert`; the server already
+holds the root, so this only enrolls the new signer. Making a second root would strand every
+certificate the first one signed, and `bin/enroll-signer` refuses before it would let that happen.
+
 ## Your first crew
 
 When the steward creates a crew, three things appear:
@@ -199,8 +394,7 @@ When the steward creates a crew, three things appear:
 - a folder, `~/builder/<crew>`, where the crew's work lives, set up with the starter agents;
 - a `tmux` session with the crew's name, where the crew's own Claude session runs as its crew
   orchestrator, started by `co`;
-- a file under `~/.config/convivy/deck/crews.d/` that Deck reads. Deck is a Mac app, so on a Linux
-  machine the file waits for a Mac to read it.
+- a file under `~/.config/convivy/deck/crews.d/` that Deck reads.
 
 To watch or talk to the crew, attach to its session, putting the crew's name in place of `<crew>`:
 
@@ -240,6 +434,14 @@ none would work after a restore: a new install makes its own notification key.
 The backups stay on this machine, in `~/.local/state/builder-backup`. Your machine's own backups,
 such as a VM snapshot, are what carry them off it.
 
+**This covers the single-account install this page describes.** On the two- and three-account
+shapes, the `agents` account that takes this backup must never get a readable copy of the
+Library's database, cold store or blobs, so those three are backed up separately, every six hours,
+by a job that runs as the Library's own service account, into `.local/state/builder-backup` under
+that account's own home. On those shapes, `agents`' own `~/.local/state/builder-backup` holds only
+Orient's database and the knowledge repository. The stale-backup notice at the start of a session
+reports `agents`' backup alone, so nothing warns you if the Library account's backup stops. Restoring either shape is not written up here yet; nobody has rehearsed it end to end.
+
 To take one now, before a reboot for instance:
 
 ```
@@ -276,15 +478,30 @@ on GitHub, anything pushed there since the backup is gone too.
 `~/builder/.remotes/knowledge.git`, and if it names anything else, stop and decide whether you mean
 to replace that remote's `main` before you run the push.
 
-These steps have been run on Linux only; on a Mac the services are launchd jobs, and `systemctl`
-does not exist. Install Builder on the new machine as [Installing Builder](installing.md) describes, then copy the backup's
-`latest` folder to it, here as `~/restore`. Copy the backup's `blobs` folder too: it sits beside
-`latest` in `~/.local/state/builder-backup`, not inside it, and holds the files the Library's
-records point at. Then:
+These steps have not been rehearsed end to end. Install Builder on the new machine as [Installing
+Builder](installing.md) describes, then copy the backup's `latest` folder to it, here as
+`~/restore`. Copy the backup's `blobs` folder too: it sits beside `latest` in
+`~/.local/state/builder-backup`, not inside it, and holds the files the Library's records point at.
+Then:
 
 ```
-systemctl --user stop com.convivy.library.service com.convivy.orient.service com.convivy.knowledge-watcher.service
-systemctl --user stop com.convivy.library.cold-tier.timer com.convivy.knowledge-autopull.timer com.convivy.builder-backup.timer
+for job in com.convivy.library com.convivy.orient com.convivy.knowledge-watcher \
+           com.convivy.library.cold-tier com.convivy.knowledge-autopull com.convivy.builder-backup; do
+  launchctl bootout "gui/$(id -u)/$job" 2>/dev/null
+done
+for job in com.convivy.library com.convivy.orient com.convivy.knowledge-watcher \
+           com.convivy.library.cold-tier com.convivy.knowledge-autopull com.convivy.builder-backup; do
+  launchctl print "gui/$(id -u)/$job" >/dev/null 2>&1 && echo "still running: $job"
+done
+```
+
+The first loop stops the three services and the three timed jobs that would otherwise open the
+database, pull into the knowledge repository or start a backup partway through the restore. The
+second prints a line for any job still running. If it prints anything, stop here and stop that job
+before you go on, because the next commands overwrite the databases it may have open. Once it prints
+nothing, restore:
+
+```
 install -m 600 ~/restore/library.db ~/.local/state/library/library.db
 rm -f ~/.local/state/library/library.db-wal ~/.local/state/library/library.db-shm
 install -m 600 ~/restore/cold.db ~/.local/state/library/cold.db
@@ -298,9 +515,7 @@ python3 ~/src/shipwright/bin/stand-up-backend --shape single --seed-registry --a
 agentctl kb sync
 ```
 
-The second line stops the three timed jobs that would otherwise open the database, pull into the
-knowledge repository or start a backup partway through the restore. `stand-up-backend` starts them
-again.
+`stand-up-backend` starts all six jobs again.
 
 `install -m 600` copies each database readable by your account alone, which `cp` does not
 guarantee for a file it creates.
@@ -312,43 +527,133 @@ carries it as one of its tables, so restoring the database restores your crews w
 
 The restore brings back the knowledge repository's `main` branch, which is what the Reference Room
 serves. `stand-up-backend` brings the restored database up to the installed Library's version and
-starts the services again. `agentctl kb sync` ends with `up to date at <commit>`, naming the last commit in the
-backup. In a rehearsal on two Debian machines, a backup taken on the first was restored onto a fresh
-install on the second, and every line above exited 0 there. A document and a work item created before the backup, with a comment on the work
-item, read back the same after the restore through a session's `kb_get` and `issue_get`, and
-Builder's services were running again. The crew's folder came back from the copy kept in its own
-remote, and its program ran.
+starts the services again. `agentctl kb sync` ends with `up to date at <commit>`, naming the last
+commit in the backup.
 
 Orient can stop once and start again during the `stand-up-backend` line, with `preflight FAILED`
 in `~/.local/state/orient.log`, because it starts while the Library is still starting. A later
 `preflight ok` in that log means it recovered.
 
+### Backing up off-site, and restoring from one
+
+Sending your backups off this machine, to cloud storage you control, is optional and separate from
+everything above. [Backing up off-site](backing-up-off-site.md) covers setting it up, what it does
+and does not send, and restoring from one when this machine is gone or wiped.
+
+### Backing up a project's own database
+
+A registered project can declare its own database — a PostgreSQL database or a SQLite file —
+and have it backed up and restored the same off-site way as everything above, once you connect
+it and accept it.
+
+**Connect the database once.** For a PostgreSQL database, point `builder-backup` at the server:
+
+```
+builder-backup pg-cluster add primary --account pg-primary --socket-dir /var/run/postgresql \
+    --port 5432 --role builder_backup_reader --bin-dir /usr/lib/postgresql/16/bin
+```
+
+It prints two SQL statements to create the role it will connect as, with the least access a
+backup needs: it can read every database on that server but change none of them. For a SQLite
+file:
+
+```
+builder-backup sqlite-db add lighthouse-db --account lighthouse-agents --file /path/to/app.db
+```
+
+`--account` is the account that owns the file; the backup runs as that account, so it must
+already be the one whose off-site job will actually send it. Either command checks it can
+reach and read what you named before saving it. `pg-cluster list`/`sqlite-db list` show what is
+connected, and `pg-cluster remove <key>`/`sqlite-db remove <key>` forget one (refused while a
+project still uses it).
+
+**Accept the declaration.** Once a project's row in the registry names a database on a
+connected key, turn it into a backed-up set:
+
+```
+builder-backup project-db accept <project> <database>
+```
+
+This gives it a bucket the same way any other set gets one (`builder-backup set on
+project-db:<project>:<database> --bucket <id>`); until then it reports `no_bucket`.
+`builder-backup project-db remove <set>` forgets an accepted set, leaving its declaration and
+whatever it already backed up untouched.
+
+**Restoring a PostgreSQL copy** goes into an already-created, empty database on a server you
+name directly:
+
+```
+builder-backup restore --project-db project-db:<project>:<database> --into /var/run/postgresql \
+    --port 5432 --role <restore-role> --database <empty-database> \
+    --bin-dir /usr/lib/postgresql/16/bin --key ~/private-key.asc
+```
+
+**Restoring a SQLite copy** writes a new file instead — never over a live one:
+
+```
+builder-backup restore --project-db project-db:<project>:<database> \
+    --into-file /path/to/restored.db --key ~/private-key.asc
+```
+
+It refuses a path, or a `-wal`/`-shm`/`-journal` sibling of one, that already exists. Either
+form adds `--date YYYY-MM-DD` to restore a named day's copy instead of the newest, checks every
+table's row count against what was backed up, and prints any table that does not match.
+
 ## Removing Builder
 
 This covers the single-account install this page describes. `bin/uninstall-builder` also removes
-the two- and three-account shapes, each detected from what `install-privileged` recorded and
-needing `sudo`; nobody has yet run it end to end on a real machine for any shape.
+the two- and three-account shapes, each detected from what `install-privileged` recorded; those two
+need `sudo`, since each stops the agents account's own system-scope jobs and removes the root-owned
+tree, the accounts themselves, and `/usr/local/bin/claude`, the pinned Claude binary those two
+shapes place outside the tree for agent-platform's own client Individuator to run, kept only while
+its hash still matches the pin that install placed. [What does not work
+yet](install-status.md#updating-and-removing) says where the uninstaller has been run.
 
 ```
 python3 ~/src/shipwright/bin/uninstall-builder --dry-run
 python3 ~/src/shipwright/bin/uninstall-builder
 ```
 
-The first line lists what it would remove and changes nothing. The second stops and removes Builder's
-background jobs, the deploy areas under `~/.local/deploy`, the linked commands and skills, the MCP
-registrations, the one hook it added to `~/.claude/settings.json`, and the rest of Builder's state
-under `~/.local/state`. It also removes `~/.claude/CLAUDE.md` when it still matches what this install
-shipped, and `~/.knowledge-index` when every entry in it is one it recognizes as part of agent-platform's
-derived index. It removes only what an install placed; a file or link it did not make stays, and the
-closing report names it and says why.
+On the two-account and three-account shapes, run the same command with `sudo`:
+
+```
+sudo python3 ~/src/shipwright/bin/uninstall-builder --dry-run
+sudo python3 ~/src/shipwright/bin/uninstall-builder
+```
+
+On those two shapes the first run stops short of the accounts whose homes still hold something,
+names those homes, and leaves `/opt/builder` so a second run can finish. Once you have kept
+anything you want from them, run it again with `--purge-homes` to delete the homes with their
+accounts:
+
+```
+sudo python3 ~/src/shipwright/bin/uninstall-builder --purge-homes
+```
+
+Every line above runs under whatever `python3` is first on `PATH`. On a Mac that is Apple's own,
+older than the Python 3.11 a job declaration needs to read. Without `sudo`, this reexecs itself
+under the account's own Python 3.11 or later found on `PATH` (Homebrew's `python3.11`, or one
+installed with `uv python install 3.11`) before that matters. Under `sudo`, it reexecs under
+Homebrew's `python3.11` specifically, since root never searches `PATH` for an interpreter. Either
+way, it refuses, naming what to install, when nothing new enough is found.
+
+The first line of each pair lists what it would remove and changes nothing. The second stops and
+removes Builder's background jobs, the deploy areas under `~/.local/deploy`, the linked commands
+and skills, the MCP registrations, the one hook it added to `~/.claude/settings.json`, and the rest
+of Builder's state under `~/.local/state`. It also removes `~/.claude/CLAUDE.md` when it still matches
+what this install shipped, and `~/.knowledge-index` when every entry in it is one it recognizes as part
+of agent-platform's derived index. It removes only what an install placed; a file or link it did not
+make stays, and the closing report names it and says why.
 
 It asks before removing the Library's store and your backups, since they hold your work: the work
 queue, the Library's own copy of what it has indexed, and every backup `builder-backup` has taken.
 Answer no, or pass `--keep-data`, to keep them without being asked. Neither your crews under
 `~/builder`, your knowledge repository, the steward's charter, nor the operator config under
-`~/.config/convivy` are touched; they are yours, not the install's.
+`~/.config/convivy` are touched; they are yours, not the install's. The clones under `~/src`
+stay as well, since the uninstaller runs from one of them; delete them yourself once it finishes.
+So does Claude Code in your own account, whether you installed it or the installer did.
 
 ## Next
 
-[Getting started](getting-started.md) describes a first week with the steward. [What works and what
-does not yet](install-status.md) lists what has been seen working, and what does not yet.
+[Getting started](getting-started.md) describes a first week with the steward. [What does not work
+yet](install-status.md) lists what Builder cannot do yet.

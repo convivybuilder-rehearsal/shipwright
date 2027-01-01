@@ -1,15 +1,16 @@
 # How many machines Builder runs on
 
-Builder can run on one computer, and it is built so that its parts can sit on different machines as
-you add them. This page is about how many machines to install it on, how an install across more than
-one machine fits together, and why a second machine lets your sessions keep working while your laptop
-is shut. [Installing Builder](installing.md) covers the install itself, as Builder's first public
-release runs it. [How Builder works](how-builder-works.md) explains the parts themselves. Which user
-account Builder runs as on a machine is a separate choice, which [One account vs. multiple accounts
-on the server](accounts-on-the-server.md) covers.
+Builder supports two layouts: one Mac, or a Mac that stays on paired with the laptop you work from.
+It is built so that its parts can sit on different machines as you add them, and Builder recommends the
+two-Mac layout, because a second machine lets your sessions keep working while your laptop is shut.
+This page is about choosing between the two layouts and how an install across more than one machine
+fits together. [Installing Builder](installing.md) covers the install itself, as Builder's first
+public release runs it. [How Builder works](how-builder-works.md) explains the parts themselves.
+Which user account Builder runs as on a machine is a separate choice, which [One account vs.
+multiple accounts on the server](accounts-on-the-server.md) covers.
 
-You can use Builder without reading this page. It is here for two moments: when you choose how many
-machines to install Builder on, and when you want a second machine to keep work going while your
+You can use Builder without reading this page. It is here for two moments: when you choose between
+the one-Mac and two-Mac layouts, and when you want a second machine to keep work going while your
 laptop is shut.
 
 The page names several parts of Builder, so here they are in one place.
@@ -23,17 +24,18 @@ The page names several parts of Builder, so here they are in one place.
 - **Deck** is the desktop application where you pilot each project, and **Orient** is the view of
   the whole system.
 
-## You can put the whole system on one machine
+## The one-Mac layout
 
-Install Builder on a laptop and everything is there: the Library, the sessions you work in, the
+Install Builder on one Mac and everything is there: the Library, the sessions you work in, the
 agents they put to work, and Deck. Nothing talks to anything off that machine except Claude and
-the services your projects use. For a project you work on while sitting in front of it, one machine
-is all you need.
+the services your projects use. For a project you work on while sitting in front of it, one Mac is
+all you need, and it is where most people start.
 
-What one machine cannot do is carry on without you. Your sessions live as long as the machine is
-awake, so an overnight run wants somewhere that stays on. That is what a second machine is for.
+What one Mac cannot do is carry on without you. Your sessions live as long as the machine is
+awake, so an overnight run wants somewhere that stays on. That is what the second machine in the
+two-Mac layout is for, and why Builder recommends moving to it once you are relying on Builder.
 
-## The usual two-machine arrangement
+## The two-Mac layout, recommended
 
 | machine | what it runs |
 |---|---|

@@ -1,0 +1,41 @@
+name = "backup-watch"
+description = "Reads builder-backup's own last-run status every five minutes and opens or resolves one alert card per set that is over its bucket's limit or has had no successful run within its age limit. On a single account, also applies any pending off-site backup requests, the way jobs/backup-control.toml does on an install with an administrator."
+label = "com.convivy.backup-watch"
+# THE ROOT-OWNED COPY AT /opt/builder/libexec, NEVER {bin}/builder-backup: the same reasoning
+# jobs/backup-control.toml's own comment gives for that job's command.
+command = [
+  "{python}",
+  "/opt/builder/libexec/builder-backup",
+  "watch",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# `account = "root"`, the same sentinel jobs/backup-control.toml's own comment explains: a
+# system-scope job with no account keeps that scope under `--single-account` too, which only
+# root may install, so `--single-account` would refuse outright. UNLIKE backup-control, this
+# job is never `account-only`: a single-account install still needs its own pass over this
+# account's own alert conditions, and in backup-control's place also applies pending requests
+# (see `payload/lib/builder_backup/watch.py`'s own `run_watch`), so `--single-account`
+# converts it to run as the operator instead of dropping it, the way every other job naming an
+# account converts (`tools/jobs/FORMAT.md`, "account"). `single-account-command` below replaces
+# the root-owned path with the deploy-relative one that shape actually places.
+account = "root"
+single-account-command = [
+  "{python}",
+  "{deploy}/builder-payload/bin/builder-backup",
+  "watch",
+]
+single-account-working-directory = "{deploy}/builder-payload"
+enabled-by-default = true
+
+[log]
+stdout = "{state}/backup-watch.log"
+stderr = "{state}/backup-watch.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 300

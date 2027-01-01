@@ -2,22 +2,57 @@
 """The root-owned half of Builder's install.
 
     sudo <absolute python3> -I /opt/builder/src/shipwright@<sha>/bin/install-privileged \
-        --shape two --org <name> --release <tag> [--shipwright-repo <name>]
+        --shape two --org <name> [--release <tag>] [--agent-platform-repo <name>] \
+        [--shipwright-repo <name>] [--library-repo <name>] [--convivy-orient-repo <name>] \
+        [--commit <repo>=<sha>]...
     sudo <absolute python3> -I /opt/builder/src/shipwright@<sha>/bin/install-privileged \
         --shape three --org <name> [--release <tag>] [--agent-platform-repo <name>] \
-        [--shipwright-repo <name>] [--library-repo <name>] [--commit <repo>=<sha>]... \
-        [--consent ask|yes|no]
+        [--shipwright-repo <name>] [--library-repo <name>] [--convivy-orient-repo <name>] \
+        [--commit <repo>=<sha>]... [--consent ask|yes|no]
     sudo /opt/builder/libexec/update-privileged
 
-`--shape two` installs the shipwright-only root half: the bare copy, the extracted
-tree, the install record, the settings and the entry point. It fetches shipwright
-anonymously over HTTPS from the organisation `install.json` records, takes the
-release by tag, and never fetches agent-platform or library. It places no review
-launcher, no sudo rule, no approver key and no reviewers' tools.
+`--shape two` installs the root half that holds all four repositories: the bare
+copy, the extracted tree and the install record for each of shipwright,
+agent-platform, library and convivy-orient, plus the settings and the entry
+point. It fetches each anonymously over HTTPS from the organisation
+`install.json` records, taking the release by tag — named by `--release`, or the
+tag a prior install of this shape recorded, when `--release` is not given — except
+that convivy-orient falls back to a token minted from the Orient read key
+(`etc/orient-read-app.pem`, placed with `github-gate --place-key --orient-read`)
+when an anonymous probe of it answers 401, which happens only when an
+install's organisation keeps that one repository private. Naming `--commit
+<repo>=<sha>` for one or more of the four repositories checks each against
+that repository's own tag before anything is fetched from it, exactly as
+shape three's own `--commit` does; a repository named with no `--commit`
+fetches the tag with no such check, and naming one with no `--release` to
+check it against is refused. It places `libexec/model-provider` from
+agent-platform's tree, and on a Mac the pinned Python shape three also
+places. It places no review launcher, no sudo rule, no approver key and no
+reviewers' tools.
+
+**Both shapes place `libexec/builder-claude-sub`**, the root command
+that moves an entity or a crew to a Claude subscription of its own, from this
+tree, beside the two sibling modules it loads at runtime, and render every
+copy under `etc/claude-subs` from whatever `assignments.json` and the placed
+subscriptions' tokens already say — see `claude_subs.py`'s own docstring for
+the layout. An install enables nothing on its own: every entity keeps signing
+in by hand until an administrator runs that command.
+
+**Both shapes also place `/usr/local/bin/claude`**, the fixed path
+agent-platform's own client Individuator execs to start a session: the same
+pinned, hash-checked Claude binary `fetch_claude` downloads, owned by root
+with mode 0755, written to a temporary file beside it and renamed into
+place. Refused, changing nothing, when `/usr/local/bin` is not root-owned
+and writable by root alone, or something already at `/usr/local/bin/claude`
+is not a plain root-owned file writable by root alone (a symlink there also
+refuses). An update replaces it with the new pin in the same step that
+replaces the reviewers' own copy (shape three) or fetches it fresh (shape
+two); `--restore-previous` leaves it as it is, the same way it leaves the
+reviewers' own copy.
 
 `--shape three` installs the three-account root half: the review launcher, the
 reviewers' tools, the one sudo rule that reaches the launcher, and a root-owned
-tree and record line for library. Nothing yet reads that tree.
+tree and record line for library and for convivy-orient. Nothing yet reads either tree.
 
 **This runs only from its own extracted tree.** It refuses unless its file sits at
 `<prefix>/src/shipwright@<sha>/bin/install-privileged` and every directory from the
@@ -36,22 +71,31 @@ this file.
 **Root installs only a commit confirmed by a signed release, or by GitHub's own `main`.**
 With a release tag — named by `--release`, or the tag a prior anonymous install of this
 shape recorded, read when `--release` is not given — root fetches shipwright,
-agent-platform and (on the three-account shape) library anonymously over HTTPS, each by
-that tag, following a four-step order (ls-remote, recorded-tag check, fetch without
-force, peel and ancestry) so a tag moved backward, or a recorded tag moved forward, is
-refused. On the three-account shape, naming a tag with `--release` also requires
-`--commit <repo>=<sha>` for every one of the three repositories, each checked against
-the tag's own commit before anything is fetched from that repository; a mismatch is
-refused and chooses nothing. The two-account shape always takes this path. With no tag
-at all — the three-account shape's only other case — root instead mints a read token
-from the approver key for each repository, fetches `refs/heads/main` alone into a bare
-copy under `<prefix>/src`, and revokes the token; the commit it installs is the fetched
-head, or the one named with `--commit <repo>=<sha>`, refused unless it is an ancestor of
-that fetched `main`. Each commit is extracted with `git archive` into its own root-owned
-tree, refused if it holds a symbolic link, a submodule or any other special entry.
-Everything placed comes from those trees alone, read without following a link. Nothing
-under the `agents` home or a deploy area is read, except the instruction-file diff that
-the operator is shown and may consent to on the three-account shape.
+agent-platform, library and convivy-orient anonymously over HTTPS, each by that tag,
+following a four-step order (ls-remote, recorded-tag check, fetch without force, peel
+and ancestry) so a tag moved backward, or a recorded tag moved forward, is refused. On
+the two-account shape, convivy-orient alone falls back to a token minted from the Orient
+read key when one anonymous HTTPS probe of it (a GET of its `info/refs`, the same request
+`git` makes to learn whether a remote takes the smart protocol) answers 401, which happens
+only when that install's organisation keeps convivy-orient private; the other three
+repositories are always anonymous. A probe that answers neither 200 nor 401 — another
+status, a redirect, or a connection that fails outright — refuses rather than guessing,
+naming what the probe saw. On the two-account shape, `--commit <repo>=<sha>` is accepted
+for any of the four repositories, each checked against the tag's own commit before
+anything is fetched from that repository; a mismatch is refused and chooses nothing, and
+so is a `--commit` given with no `--release`, since a plain replay carries no tag to
+check it against. On the three-account shape, naming a tag with `--release` instead
+requires `--commit` for every one of the four repositories, checked the same way. The
+two-account shape always takes the tag path. With no tag at all — the three-account
+shape's only other case — root instead mints
+a read token from the approver key for each repository, fetches `refs/heads/main` alone
+into a bare copy under `<prefix>/src`, and revokes the token; the commit it installs is
+the fetched head, or the one named with `--commit <repo>=<sha>`, refused unless it is an
+ancestor of that fetched `main`. Each commit is extracted with `git archive` into its own
+root-owned tree, refused if it holds a symbolic link, a submodule or any other special
+entry. Everything placed comes from those trees alone, read without following a link.
+Nothing under the `agents` home or a deploy area is read, except the instruction-file diff
+that the operator is shown and may consent to on the three-account shape.
 
 **Nothing live changes until everything is built.** The launcher, library, sudo
 rule, reviewers' tools and venv are staged beside their live paths and checked. Only
@@ -62,11 +106,81 @@ arguments. It runs the copy in the newest tree it has installed, under `env -i`.
 newer shipwright commit is installed by running that commit's copy, and the entry
 point moves only when that copy succeeds.
 
+**Both shapes place the deploy step's keyring and entry point.** GitHub's web-flow
+public key, shipped as `payload/etc/github-web-flow.asc`, goes to
+`etc/github-web-flow.asc`, and `libexec/orient-deploy` is rewritten to run the newest
+tree's `orient-deploy`. Neither does anything until a person turns on following
+Orient's `main`.
+
+**Root keeps the root half it replaces, and puts it back with no download.**
+Each run that places a new root half first saves the record it is about to
+replace as `src/installed.previous`, in the same staged swap as the new
+record, so a kill before the swap leaves neither written and a kill after
+leaves both. Nothing removes a tree from `src` once extracted, so the old
+release's trees are still on the machine.
+
+    sudo <absolute python3> -I /opt/builder/src/shipwright@<old sha>/bin/install-privileged \
+        --shape two|three --restore-previous
+
+`--restore-previous` reinstalls, from the trees `installed.previous` names, checked to
+be root-owned, what each shape itself places: on shape three, the review launcher, the
+model-provider tool, root's own copy of agent-platform's library and the sudo rule; on
+shape two, the model-provider tool alone, since shape two places none of the rest. Both
+shapes restore the web-flow keyring and rewrite both entry points to that shipwright
+tree. It fetches nothing and makes no git call: the reviewers' own venv, Claude binary
+and instruction file, and `/usr/local/bin/claude`, which only a network fetch rebuilds,
+are left as they are. It refuses, changing nothing, when no saved record exists, a tree
+it names is missing, or one is not root-owned. It is the only way root's half moves to
+an older commit, and only the administrator's `sudo` starts it.
+
+**Before a rollback, the new release readies the settings for the old one.** Each
+release's copy of this file refuses an `install.json` key it does not know, so a key a
+newer release wrote would stop the old copy's `--restore-previous`:
+
+    sudo <absolute python3> -I /opt/builder/src/shipwright@<new sha>/bin/install-privileged \
+        --ready-for <old sha>
+
+It removes each key the old copy never names, and, when that includes the steward
+key, the steward's own rendered subscription copy under `etc/claude-subs/steward/`
+too. Where the old release has no `claude_subs.py` it also sets `etc` back to mode
+0700, which that release's `deliver-library-credentials` requires. It changes
+nothing else, and a second run changes nothing.
+
 **Settings persist, and only the settings that name this install do.** The first
 run writes `install.json` beside the slots: the organisation, the repository names
-(shipwright, agent-platform and, on the three-account shape, library) and the shape.
-Test settings never persist. They come from `fixtures.json` under the prefix, and only
-where the prefix is not the real install root.
+(shipwright, agent-platform, library and convivy-orient) and the shape.
+An `entities` list an operator hand-places there carries forward byte-for-byte, on
+either shape, and so do `follow_orient_main`, `follow_library_main` and
+`follow_shipwright_main`, never fabricated when an install never named them.
+`remote_run_registers` names each entity whose run register is served from
+another machine, as `{"<entity>": {"host": "...", "machine": "...", "port": 8443}}`
+with `port` optional. An administrator sets it with
+`--remote-run-register <entity>=<host>,<machine>[,<port>]`, repeatable, which
+replaces any recorded map; every key is validated against `entities` before
+anything is written, and without the option the recorded map carries forward
+byte-for-byte like `entities`. `served_run_registers` names each entity whose
+run register this machine serves to a Library on another machine, as
+`{"<entity>": {"bind": "...", "client_machines": ["..."], "library_url": "https://..."}}`
+with `port` optional. An administrator sets it with
+`--served-run-register <entity>=<bind>,<library-url>,<client-machine>[+...][,<port>]`,
+repeatable, which replaces any recorded map and is validated the same way;
+no entity may appear in both maps. For each served entity this program
+generates keys and signing requests under `etc/run-register/<entity>/`, and
+`--place-run-register` installs signed certificates and a verify token there
+after checking them. `approver_app_id` and `approver_owner` are different: every run derives
+each fresh from its own root-only slot, the id's and the installation
+account's, which `github-gate --place-key` fills once GitHub has vouched for
+the key, that slot being the single source, since a key may be placed before
+install.json exists at all; where a slot is empty, the value already in
+install.json carries forward byte-for-byte instead. An install
+whose key was placed before the owner slot existed has this program read the
+App's installation from GitHub once, the same read `--place-key` itself
+makes, the first time it is rerun with both the key and the id placed but the
+owner slot still empty, and fill the slot itself. On a multi-entity install,
+the three-account shape also derives an `accounts` map from `entities` fresh on
+every run, for the review launcher's own use. Test settings never persist.
+They come from `fixtures.json` under the prefix, and only where the prefix is
+not the real install root.
 """
 
 from __future__ import annotations
@@ -74,6 +188,7 @@ from __future__ import annotations
 import argparse
 import base64
 import difflib
+import grp
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -81,14 +196,17 @@ import json
 import os
 import pathlib
 import platform as platform_mod
+import pwd
 import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 
 HERE_FILE = pathlib.Path(__file__).resolve()
@@ -116,7 +234,8 @@ def running_copy() -> tuple[str, str]:
     else:
         prefix = match.group("prefix")
         for path in (prefix, os.path.join(prefix, "src"), str(HERE.parent), str(HERE), str(HERE_FILE),
-                     str(HERE / "github-gate")):
+                     str(HERE / "github-gate"), str(HERE / "account_entities.py"),
+                     str(HERE / "claude_subs.py")):
             st = os.lstat(path)
             if stat.S_ISLNK(st.st_mode) or st.st_uid != euid or st.st_mode & 0o022:
                 problem = f"{path} is not owned by uid {euid} alone, or another account can write it"
@@ -146,14 +265,30 @@ sys.dont_write_bytecode = True
 gg = _load_sibling("github_gate", "github-gate")
 Refused = gg.Refused
 
-ACCOUNT = "agents"
-ROLES = ("agent-platform", "library", "shipwright")
+# Which entities this install names, and the account pair each gets: the
+# same reader provision-accounts and uninstall-builder use, reused from this
+# commit's own copy so the sudo rule this writes names the accounts
+# provision-accounts actually created.
+ae = _load_sibling("account_entities", "account_entities.py")
+
+# The layout and rendering under etc/claude-subs: reused from this
+# commit's own copy, so `sudo builder-claude-sub` and this program can never
+# render the copies there differently.
+cs = _load_sibling("claude_subs", "claude_subs.py")
+
+ROLES = ("agent-platform", "library", "shipwright", "convivy-orient")
 MAIN = "refs/heads/main"
 CONFIG = "install.json"
 FIXTURES = "fixtures.json"
+# The record `src/installed` held just before this run replaces it, staged in
+# the same swap as the new one so `--restore-previous` can read what to put
+# back. Named relative to `src/`, beside `installed` itself.
+PREVIOUS_RECORDS_NAME = "installed.previous"
 
 # The files placed from each tree. Paths are relative to the tree's root.
+# LAUNCHER's own shebang is rewritten in place; see rewrite_launcher_shebang.
 LAUNCHER = "bin/review-launch"
+MODEL_PROVIDER = "sbin/model-provider"
 LIBRARY = "lib/agent-platform"
 REVIEWER_BINS = ("bin/mcp-kb-server", "bin/mcp-ops-server")
 LOCK = "requirements-reviewer.lock.txt"
@@ -162,9 +297,99 @@ SUDOERS_TEMPLATE = "privileged/builder-review.sudoers"
 SUDOERS_NAME = "builder-review"
 INSTRUCTIONS = "payload/knowledge-seed/machine/CLAUDE.md"
 
-# A slot the installer creates empty. github-gate fills the first two.
+# The off-site backup CLI and the library beside it. Root
+# runs only this root-owned copy — `payload/bin/builder-backup`'s own
+# `_load_offsite_settings` looks beside itself first, exactly where this
+# places `builder_backup`. Named by file, never by listing the tree, the same
+# way every other placement in this program is (`read_tree_file` opens each
+# name beneath the tree with O_NOFOLLOW; see `open_beneath`).
+BACKUP_TOOL = "payload/bin/builder-backup"
+# Every module of payload/lib/builder_backup: the root-owned off-site jobs import the
+# engine and the set table from here, and a module left out fails them with an
+# ImportError on every wake. tools/test_install_privileged.py holds this list equal
+# to the directory's own .py files.
+BACKUP_LIB_FILES = ("__init__.py", "crypt.py", "engine.py", "project_db.py", "prune.py",
+                    "requests.py", "restore.py", "retention.py", "s3.py", "sets.py",
+                    "settings.py", "watch.py")
+
+# `agentctl`'s own source inside agent-platform's tree — the same file
+# `link-commands` links for `agents` (`source_for("agentctl", ...)`). The
+# operator's own product jobs still need it once the operator's account
+# stops running agents' code (the operator-run migration plan, Slice 4's
+# last paragraph), so a root-owned wrapper is placed at a fixed path,
+# `{prefix}/bin/agentctl`, and `--retire-operator` links the operator's own
+# `.local/bin/agentctl` at it.
+AGENTCTL_SOURCE = "bin/agentctl"
+
+
+def agentctl_wrapper(interpreter: str, prefix: str, ap_sha: str) -> bytes:
+    """The root-owned wrapper placed at `{prefix}/bin/agentctl`.
+
+    **PATH IS FIXED AND NOTHING ELSE OF THE CALLER'S ENVIRONMENT IS KEPT.**
+    `env -i` clears every inherited variable before `PATH` is set back to a
+    short, root-controlled list, so a value the operator's own shell carries
+    never reaches agent-platform's own tool. That tool then runs under root's
+    own interpreter, `-I`, from the root-owned tree `install-privileged`
+    itself just extracted — never a copy under the operator's or any agent's
+    own home. The Bosun ran `agentctl gh` and `agentctl git` this way, from a
+    tree root owns, with the operator's home unreadable, and both worked —
+    except for `agentctl gh`, which failed with "No such file or directory:
+    'gh'" until the fixed `PATH` carried `/opt/homebrew/bin`, where Homebrew's
+    own `gh` lives on a Mac; the system directories alone never do.
+    """
+    target = f"{prefix}/src/agent-platform@{ap_sha}/{AGENTCTL_SOURCE}"
+    path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" if platform_mod.system() == "Darwin" \
+        else "/usr/bin:/bin:/usr/sbin:/sbin"
+    return (
+        "#!/bin/sh\n"
+        "exec /usr/bin/env -i \\\n"
+        f"    PATH=\"{path}\" \\\n"
+        f"    {interpreter} -I {target} \"$@\"\n"
+    ).encode("utf-8")
+
+
+def stage_agentctl_tool(plan: Plan, prefix: str, ap_tree: str, ap_sha: str, cfg: dict) -> None:
+    """Place the root-owned `agentctl` wrapper, and confirm the tree it
+    names actually carries the command it execs — so a missing or renamed
+    `bin/agentctl` in agent-platform's own tree is caught here, at install
+    time, rather than the first time the operator's own product job tries
+    to run it."""
+    read_tree_file(ap_tree, AGENTCTL_SOURCE)
+    make_dir(os.path.join(prefix, "bin"), 0o755)
+    stage_file(plan, os.path.join(prefix, "bin", "agentctl"),
+               agentctl_wrapper(cfg["interpreter"], prefix, ap_sha), 0o755)
+    print(f"agentctl: agent-platform@{ap_sha} {AGENTCTL_SOURCE} -> bin/agentctl, "
+          f"a root-owned wrapper with a fixed PATH and no other inherited environment")
+# `payload/lib/builder_backup/settings.py`'s own `PRIVILEGED_SETTINGS_SUBDIR`,
+# duplicated for the same reason its account-name tables are: that module
+# ships to adopters under `payload/`, which cannot import `bin/`, so neither
+# side can import the other's copy of this name.
+BACKUP_SETTINGS_SUBDIR = "backup"
+
+# A slot the installer creates empty. github-gate fills the first two. The
+# third is the reviewers' own Claude-token slot: the bare name below on a
+# single entity, whatever its name; one slot per entity, named by
+# claude_slot_rel, once there is more than one.
 CLAUDE_SLOT = "etc/reviewers-claude-token"
-SLOTS = (gg.KEY_SLOT, gg.ID_SLOT, CLAUDE_SLOT)
+
+
+def claude_slot_rel(entity: str, entities: list[str]) -> str:
+    """`entity`'s reviewers Claude-token slot, relative to the prefix."""
+    return CLAUDE_SLOT if len(entities) == 1 else f"etc/{entity}-reviewers-claude-token"
+
+
+def review_record_token_rel(entity: str) -> str:
+    """`entity`'s own root-owned review-record-writer token, relative to
+    the prefix — the exact name `bin/deliver-library-credentials`'s own
+    `entity_review_launch_record_writer_root_name` writes under
+    `REGISTRY_READER_ROOT_DIR`. Only on a multi-entity install (`account_map`'s
+    own caller), so there is always an entity name to key the file on."""
+    return f"etc/{entity}-review-record-token"
+
+
+def claude_slots(entities: list[str]) -> tuple[str, ...]:
+    """Every reviewers Claude-token slot `entities` names, relative to the prefix."""
+    return tuple(claude_slot_rel(entity, entities) for entity in entities)
 
 DEFAULT_SUDOERS_DIR = "/etc/sudoers.d"
 DEFAULT_VISUDO = "/usr/sbin/visudo"
@@ -178,7 +403,7 @@ CLEAN_ENV = {"PATH": SYSTEM_PATH, "HOME": "/var/root", "LANG": "C"}
 # The argv the updater and the handoff run under. `env -i` clears what the
 # caller exported, PYTHONPATH and PATH included.
 ENTRY_ARGV = ["/usr/bin/env", "-i", f"PATH={SYSTEM_PATH}", "HOME=/var/root"]
-INTERPRETERS = {"Darwin": "/opt/homebrew/bin/python3", "Linux": "/usr/bin/python3"}
+INTERPRETERS = {"Darwin": "/opt/homebrew/bin/python3.11", "Linux": "/usr/bin/python3"}
 CLAUDE_PLATFORMS = {
     ("Darwin", "arm64"): "darwin-arm64",
     ("Linux", "x86_64"): "linux-x64",
@@ -186,6 +411,11 @@ CLAUDE_PLATFORMS = {
 }
 # How long the pinned binary gets to answer --version before it is refused.
 CLAUDE_VERSION_TIMEOUT = 120
+# Where agent-platform's own client Individuator execs `claude` from a fixed path:
+# FIXTURE-ONLY (see FIXTURE_KEYS), overridden in `install()` exactly like
+# RUN_REGISTER_PREFIX above, so a test never reaches the real, root-only
+# `/usr/local/bin`.
+USR_LOCAL_BIN = "/usr/local/bin"
 
 # The pinned standalone CPython for the Mac's three-account install:
 # python-build-standalone release 20261026, checked against that release's own
@@ -208,6 +438,7 @@ DEFAULTS = {
     "agent_platform_repo": "agent-platform",
     "shipwright_repo": "shipwright",
     "library_repo": "library",
+    "convivy_orient_repo": "convivy-orient",
     "download_base": DEFAULT_DOWNLOAD_BASE,
     "api_base": gg.API,
     "sudoers_dir": DEFAULT_SUDOERS_DIR,
@@ -216,18 +447,550 @@ DEFAULTS = {
     "pip_args": [],
     "homes": {},
     "require_root": True,
+    "account_ids": {},
+    "run_register_prefix": None,
+    "run_register_map_dir": None,
 }
 # What install.json keeps. Every other setting is a test setting. An install.json
-# written before library_repo existed has none, and still loads: merged_config
-# fills it from DEFAULTS.
-PERSISTED = ("org", "agent_platform_repo", "shipwright_repo", "library_repo", "shape")
-# Shape two fetches only shipwright and never agent-platform, so its record
-# names neither. The three keys are the organisation, the repository name and
-# the shape, as the plan's Handoff sets out.
-PERSISTED_TWO = ("org", "shipwright_repo", "shape")
+# written before library_repo or convivy_orient_repo existed has neither, and still
+# loads: merged_config fills them from DEFAULTS.
+PERSISTED = ("org", "agent_platform_repo", "shipwright_repo", "library_repo",
+             "convivy_orient_repo", "shape", "library_account")
+# Shape two fetches all four repositories, so its record names all four,
+# beside the organisation and the shape, as the plan's Handoff sets out.
+PERSISTED_TWO = ("org", "shipwright_repo", "agent_platform_repo", "library_repo",
+                 "convivy_orient_repo", "shape")
+# Shape three's entities, read by account_entities rather than merged into a
+# flag-settable setting: tolerated here so an entities list an operator
+# placed in install.json by hand does not refuse as an unknown key, and
+# carried forward byte-for-byte whenever this rewrites the file, never
+# fabricated when it was never there.
+ENTITIES_KEY = "entities"
+# The review launcher's account map, written only on a multi-entity install:
+# tolerated as an unknown key the same way ENTITIES_KEY is, since this only
+# ever writes it fresh from `entities` and never reads it back into cfg.
+ACCOUNTS_KEY = "accounts"
+# The steward's own account, which belongs to no entity, and the entity
+# whose Claude subscription it shares (platform decision 0121):
+# `{"account": <login>, "share_from": <entity>}`, named once by
+# `--steward-account`/`--steward-share` and carried forward the same way
+# MACHINE_KEY is — see `steward_setting`. Tolerated as an unknown key the
+# same way ENTITIES_KEY is.
+STEWARD_KEY = "steward"
+# Whether this install follows Orient's `main`: only `orient-deploy --enable`
+# writes it, and only `true` turns the deploy step on. Tolerated and carried
+# forward byte-for-byte the same way ENTITIES_KEY is, never fabricated, so a
+# fresh install has no such key and a replay never drops one a person set.
+FOLLOW_ORIENT_MAIN_KEY = "follow_orient_main"
+# Whether this install follows the Library's `main`: only `library-deploy
+# --enable` writes it, carried the same way as `FOLLOW_ORIENT_MAIN_KEY` and
+# for the same reason.
+FOLLOW_LIBRARY_MAIN_KEY = "follow_library_main"
+# Whether this install follows shipwright's `main`: a person opts in by
+# setting it to true in `install.json`, and only then does `install-jobs`
+# install the job that re-installs the payload on each moved main. Carried the
+# same way as `FOLLOW_ORIENT_MAIN_KEY` and for the same reason, never
+# fabricated on an install that never named it.
+FOLLOW_SHIPWRIGHT_MAIN_KEY = "follow_shipwright_main"
+# The approver App's id, a public value (every check-run response carries
+# app.id), kept here so an account without the key's root-only slot can still
+# read which App it signs for. Tolerated as an unknown key the same way
+# ENTITIES_KEY is. Every run derives it fresh from the id slot
+# `github-gate --place-key` writes once GitHub has vouched for the key, since
+# that slot is the single source and a key may be placed before install.json
+# exists at all; where no id is placed, the stored value carries forward
+# byte-for-byte, never fabricated.
+APPROVER_APP_ID_KEY = "approver_app_id"
+# The account the approver App is installed on, a public value, carried the
+# same way and for the same reason as APPROVER_APP_ID_KEY, and derived fresh
+# the same way from its own slot. The review launcher reads it to know whose
+# installation to expect the approver App's checks from, which need not be
+# the organisation `install.json`'s own `org` names.
+APPROVER_OWNER_KEY = "approver_owner"
+# This machine's own name, read by the Bosun's run-share admission code
+# (platform decision 0113) to resolve an account's machine and entity.
+# Written once, by `--machine NAME` or (absent) the lowercased short
+# hostname, and carried forward byte-for-byte on every later run, so
+# renaming the host never changes it; see `machine_setting`. Tolerated as
+# an unknown key the same way ENTITIES_KEY is.
+MACHINE_KEY = "machine"
+# The gateway's own certificate authority's published path (platform decision
+# 0113, item 8), written by `bin/place-gateway-tls`, never by this file: that
+# tool runs after this one, on the shapes that give the Bosun its own
+# account, and has no occasion to run before install.json exists at all.
+# Tolerated as an unknown key and carried forward byte-for-byte the same way
+# ENTITIES_KEY is, so a rerun of this file never drops it.
+GATEWAY_CA_CERT_KEY = "gateway_ca_cert"
+# The primary knowledge checkout's own `<owner>/<repo>`, written by
+# `bin/stand-up-backend` once it can read that checkout as the account that
+# owns it — never by this file, which has no account to read it as and, on
+# a fresh install, runs before that checkout exists at all. Tolerated and
+# carried forward byte-for-byte the same way ENTITIES_KEY is, so a run of
+# this file alone (`libexec/update-privileged`) never drops what
+# stand-up-backend last found.
+# Named here as a literal, as every other key in this file is, so this file
+# loads no sibling it does not otherwise need; it must equal
+# knowledge_origin.KNOWLEDGE_REPO_KEY, which the suite checks.
+KNOWLEDGE_REPO_KEY = "knowledge_repo"
+# The operator account whose own off-site backup job is on, written by
+# `bin/stand-up-backend --operator-offsite-backup <account>` and never by this
+# file. Tolerated and carried forward byte-for-byte the same way ENTITIES_KEY
+# is, so an update run by another administrator — or a later install of this
+# same shape — renders the same operator job for the same account, and an
+# install that never recorded one never fabricates it. Must equal
+# account_entities.OPERATOR_OFFSITE_BACKUP_KEY, which the suite checks.
+OPERATOR_OFFSITE_BACKUP_KEY = "operator_offsite_backup"
+# Each entity whose run register is served from another machine, as
+# `{"<entity>": {"host": "...", "machine": "...", "port": 8443}}` (`port`
+# optional). Set with `--remote-run-register`, carried forward byte-for-byte
+# when the option is absent; validated against the entities install.json
+# names before anything is written. Literal here, as every other key in this
+# file is; must equal account_entities.REMOTE_RUN_REGISTERS_KEY.
+REMOTE_RUN_REGISTERS_KEY = "remote_run_registers"
+# Each entity whose run register this machine serves to a Library on another
+# machine over mutual TLS, as `{"<entity>": {"bind": "...", "port": 8443,
+# "client_machines": ["..."], "library_url": "https://..."}}` (`port`
+# optional). Set with `--served-run-register`, carried forward byte-for-byte
+# when the option is absent; validated against the entities install.json
+# names before anything is written. Literal here, as every other key in this
+# file is; must equal account_entities.SERVED_RUN_REGISTERS_KEY.
+SERVED_RUN_REGISTERS_KEY = "served_run_registers"
+CARRIED_KEYS = (ENTITIES_KEY, FOLLOW_ORIENT_MAIN_KEY, FOLLOW_LIBRARY_MAIN_KEY,
+               FOLLOW_SHIPWRIGHT_MAIN_KEY, APPROVER_APP_ID_KEY,
+               APPROVER_OWNER_KEY, MACHINE_KEY, GATEWAY_CA_CERT_KEY, KNOWLEDGE_REPO_KEY,
+               OPERATOR_OFFSITE_BACKUP_KEY, REMOTE_RUN_REGISTERS_KEY, SERVED_RUN_REGISTERS_KEY)
+# GitHub's web-flow public key, the keyring root's deploy step verifies each
+# merge on Orient's or the Library's `main` against. Read from the tree's
+# payload and placed under the root-only `etc`, on both shapes. A rotation is
+# a reviewed change to the payload file, which the next install places.
+WEB_FLOW_SOURCE = "payload/etc/github-web-flow.asc"
+WEB_FLOW_KEYRING = "etc/github-web-flow.asc"
+# The deploy steps' own entry points, which each root job runs: each execs the
+# matching copy in the newest tree this installed, as `update-privileged`
+# does for this file.
+DEPLOY_ENTRY = "libexec/orient-deploy"
+LIBRARY_DEPLOY_ENTRY = "libexec/library-deploy"
 # What fixtures.json may name. Honoured only where the prefix is not the real root.
+# `account_ids`, `run_register_prefix` and `run_register_map_dir` exist for the
+# run-register socket step (CQ-165) alone: `account_uid_gid` and
+# `ensure_run_register_sockets` otherwise read a real account's uid/gid and
+# write under the real, root-only RUN_REGISTER_PREFIX/RUN_REGISTER_MAP_DIR,
+# neither of which a test fixture may do without being root on a provisioned
+# machine, the same reason `homes` exists for `home_of`. `gateway_spend_prefix`
+# exists for `ensure_gateway_spend_dirs` (CQ-173) the same way, and
+# `host_health_var_dir` for `make_host_health_var_dir`, which otherwise
+# writes under the real, root-only `/var/db/builder`. `usr_local_bin`
+# redirects `USR_LOCAL_BIN`, which otherwise names the real, root-only
+# `/usr/local/bin`.
 FIXTURE_KEYS = ("github_base", "download_base", "api_base", "interpreter", "sudoers_dir",
-                "visudo", "pip_args", "homes", "require_root")
+                "visudo", "pip_args", "homes", "require_root", "account_ids",
+                "run_register_prefix", "run_register_map_dir", "gateway_spend_prefix",
+                "host_health_var_dir", "usr_local_bin")
+
+
+def carry_entities(stored: dict, persisted: dict) -> None:
+    """Carry `stored`'s `entities`, `follow_orient_main`,
+    `follow_library_main`, `follow_shipwright_main`, `gateway_ca_cert`,
+    `knowledge_repo`, `operator_offsite_backup`, `remote_run_registers` and
+    `served_run_registers` keys into `persisted` byte-for-byte, so neither
+    shape's rewrite of install.json ever drops or fabricates them.
+    `approver_app_id` is not one of these: `approver_app_id_setting` below
+    derives it fresh instead."""
+    for key in (ENTITIES_KEY, FOLLOW_ORIENT_MAIN_KEY, FOLLOW_LIBRARY_MAIN_KEY,
+                FOLLOW_SHIPWRIGHT_MAIN_KEY, GATEWAY_CA_CERT_KEY, KNOWLEDGE_REPO_KEY,
+                OPERATOR_OFFSITE_BACKUP_KEY, REMOTE_RUN_REGISTERS_KEY,
+                SERVED_RUN_REGISTERS_KEY):
+        if key in stored:
+            persisted[key] = stored[key]
+
+
+def approver_app_id_setting(stored: dict, prefix: str) -> str | None:
+    """install.json's `approver_app_id`, read fresh from the root-only id
+    slot when `github-gate --place-key` has placed one there: that slot is
+    the single source, and a key may be placed before install.json exists at
+    all, so the id can get ahead of anything install.json remembers on its
+    own. Where no id is placed, `stored`'s own value carries forward
+    byte-for-byte, never fabricated. None when neither names one."""
+    raw = gg.read_slot(os.path.join(prefix, gg.ID_SLOT))
+    if raw:
+        return raw.decode("ascii", "replace").strip()
+    return stored.get(APPROVER_APP_ID_KEY)
+
+
+def approver_owner_setting(stored: dict, prefix: str) -> str | None:
+    """install.json's `approver_owner`, read fresh from the root-only owner
+    slot when `github-gate --place-key` has placed one there, exactly as
+    `approver_app_id_setting` reads `approver_app_id` from its own slot.
+    Where no owner is placed, `stored`'s own value carries forward
+    byte-for-byte, never fabricated. None when neither names one."""
+    raw = gg.read_slot(os.path.join(prefix, gg.OWNER_SLOT))
+    if raw:
+        return raw.decode("ascii", "replace").strip()
+    return stored.get(APPROVER_OWNER_KEY)
+
+
+def short_hostname() -> str:
+    """This machine's own short hostname, lowercased: the first label of
+    `socket.gethostname()`, before any domain suffix."""
+    return socket.gethostname().split(".")[0].lower()
+
+
+def machine_setting(stored: dict, args: argparse.Namespace) -> str:
+    """install.json's `machine` key: a value `stored` already names, once one
+    exists, carries forward byte-for-byte — renaming the host afterward never
+    changes it. Otherwise it is chosen once, from `--machine`, or (absent)
+    `short_hostname`, and refused, naming `--machine`, unless it matches the
+    entity-name rule `account_entities.ENTITY_NAME` states. An explicit
+    `--machine` that disagrees with a value already stored is refused rather
+    than silently rewriting it."""
+    existing = stored.get(MACHINE_KEY)
+    if existing is not None:
+        if args.machine is not None and args.machine != existing:
+            raise Refused(f"install.json already names this machine {existing!r}, and "
+                          f"--machine named {args.machine!r} instead. Nothing was changed.")
+        return existing
+    chosen = args.machine if args.machine is not None else short_hostname()
+    if not ae.ENTITY_NAME.fullmatch(chosen):
+        raise Refused(f"{chosen!r} is not a valid machine name ({ae.ENTITY_NAME.pattern}). "
+                      f"Name it with --machine. Nothing was changed.")
+    return chosen
+
+
+def parse_remote_run_registers(items: list[str]) -> dict:
+    """`--remote-run-register ENTITY=HOST,MACHINE[,PORT]`, repeated, as the
+    `remote_run_registers` map it builds. Each value is shape-checked by
+    `account_entities.validate_remote_run_registers`, which names the field
+    when it is refused."""
+    out: dict = {}
+    for item in items:
+        text = printable(item)
+        if "=" not in item:
+            raise Refused(f"--remote-run-register takes ENTITY=HOST,MACHINE[,PORT], and "
+                          f"{text!r} has no '='. Nothing was changed.")
+        entity, rest = item.split("=", 1)
+        if not entity:
+            raise Refused(f"--remote-run-register: remote_run_registers entity name is empty "
+                          f"in {text!r}. Nothing was changed.")
+        if entity in out:
+            raise Refused(f"--remote-run-register names remote_run_registers.{entity} twice. "
+                          f"Nothing was changed.")
+        parts = rest.split(",")
+        if len(parts) > 3:
+            raise Refused(f"--remote-run-register takes ENTITY=HOST,MACHINE[,PORT], and "
+                          f"{text!r} names more than three fields "
+                          f"(remote_run_registers.{entity}.port). Nothing was changed.")
+        fields = ("host", "machine", "port")
+        spec = {}
+        for field, value in zip(fields, parts):
+            if field == "port":
+                spec[field] = int(value) if re.fullmatch(r"[0-9]+", value) else value
+            else:
+                spec[field] = value
+        out[entity] = spec
+    return out
+
+
+def parse_served_run_registers(items: list[str]) -> dict:
+    """`--served-run-register ENTITY=BIND,LIBRARY_URL,CLIENT[+CLIENT...][,PORT]`,
+    repeated, as the `served_run_registers` map it builds. Field validation
+    is left to `account_entities.validate_served_run_registers`, which names
+    the field when it is refused."""
+    out: dict = {}
+    for item in items:
+        text = printable(item)
+        if "=" not in item:
+            raise Refused(f"--served-run-register takes "
+                          f"ENTITY=BIND,LIBRARY_URL,CLIENT_MACHINE[+...][,PORT], and "
+                          f"{text!r} has no '='. Nothing was changed.")
+        entity, rest = item.split("=", 1)
+        if not entity:
+            raise Refused(f"--served-run-register: served_run_registers entity name is empty "
+                          f"in {text!r}. Nothing was changed.")
+        if entity in out:
+            raise Refused(f"--served-run-register names served_run_registers.{entity} twice. "
+                          f"Nothing was changed.")
+        parts = rest.split(",")
+        if len(parts) > 4:
+            raise Refused(f"--served-run-register takes "
+                          f"ENTITY=BIND,LIBRARY_URL,CLIENT_MACHINE[+...][,PORT], and "
+                          f"{text!r} names more than four fields "
+                          f"(served_run_registers.{entity}.port). Nothing was changed.")
+        fields = ("bind", "library_url", "client_machines", "port")
+        spec = {}
+        for field, value in zip(fields, parts):
+            if field == "port":
+                spec[field] = int(value) if re.fullmatch(r"[0-9]+", value) else value
+            elif field == "client_machines":
+                spec[field] = [] if value == "" else value.split("+")
+            else:
+                spec[field] = value
+        out[entity] = spec
+    return out
+
+
+def check_usr_local_claude(path: str, prefix: str, stored: dict) -> list[str]:
+    """Problems with `path` (`usr_local_bin/claude`) against the pin this install's
+    own recorded agent-platform commit names: missing, a symlink, the wrong owner
+    or mode, or a sha256 that does not match. Empty when it already matches. Reads
+    `stored` and whichever agent-platform tree `src/installed` names as already
+    extracted; fetches nothing and needs no root."""
+    if not os.path.lexists(path):
+        return [f"{path} is missing."]
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return [f"{path} is a symlink."]
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != gg.ROOT_UID or st.st_mode & 0o022:
+        return [f"{path} is not a plain file owned by root alone "
+                f"(owner uid {st.st_uid}, mode {stat.filemode(st.st_mode)})."]
+    if stat.S_IMODE(st.st_mode) != 0o755:
+        return [f"{path} has mode {oct(stat.S_IMODE(st.st_mode))}, not 0o755."]
+    ap_name = stored.get("agent_platform_repo", DEFAULTS["agent_platform_repo"])
+    records_path = os.path.join(prefix, "src", "installed")
+    records = (read_beneath(prefix, ("src", "installed")) or b"").decode("utf-8") \
+        if os.path.lexists(records_path) else ""
+    ap_sha = last_recorded_commit(records, ap_name)
+    if ap_sha is None:
+        return [f"src/installed names no commit for {ap_name}, so the pin at {path} "
+                f"cannot be checked."]
+    ap_tree = os.path.join(prefix, "src", f"{ap_name}@{ap_sha}")
+    if not os.path.isdir(ap_tree) or os.path.islink(ap_tree):
+        return [f"{ap_tree} is missing, so the pin at {path} cannot be checked."]
+    try:
+        _, expected = claude_pin(ap_tree)
+    except Refused as exc:
+        return [str(exc)]
+    got = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    if got != expected:
+        return [f"{path} has sha256 {got}, and the pin says {expected}."]
+    return []
+
+
+def check_machine(prefix: str) -> int:
+    """`--check`: whether install.json already names a `machine`, and whether
+    `/usr/local/bin/claude` is in place, owned and moded as the install places it,
+    and matches this install's own pin. Exit 1 ("work left") when either names
+    something left to do, 0 when both are already satisfied. Reads install.json
+    and, for the Claude pin, the already-extracted agent-platform tree
+    `src/installed` names; changes nothing and needs no root."""
+    stored = load_config(prefix)
+    local_bin = fixture_settings(prefix).get("usr_local_bin") or USR_LOCAL_BIN
+    claude_path = os.path.join(local_bin, "claude")
+    problems = []
+    if MACHINE_KEY not in stored:
+        problems.append("install.json names no machine yet.")
+    problems += check_usr_local_claude(claude_path, prefix, stored)
+    if problems:
+        for problem in problems:
+            print(f"{PROG}: {problem} Work left.")
+        return 1
+    print(f"{PROG}: install.json already names this machine {stored[MACHINE_KEY]!r}, and "
+          f"{claude_path} matches this install's own pin.")
+    return 0
+
+
+def steward_reserved_accounts(stored: dict, entities: list[str], shape: str) -> list[tuple[str, str]]:
+    """Every account name this file already treats as privileged, paired
+    with a plain description of which one: the Library's, Orient's and
+    `_bosun`'s own service accounts (`LIBRARY_ACCOUNT_NAMES`,
+    `ORIENT_ACCOUNT_NAMES`, `BOSUN_ACCOUNT_NAMES`), `root`, the operator's
+    own off-site backup account when `stored` records one and `shape` is
+    not `"two"` (`OPERATOR_OFFSITE_BACKUP_KEY`, the same key
+    `account_entities.read_operator_offsite_account` reads), and each of
+    `entities`' own agents and reviewers account
+    (`account_entities.account_pairs`). `steward_setting` refuses a
+    steward account that collides with any of these, naming which.
+
+    The two-account shape's steward is always its own single operator
+    account, so an off-site backup job the operator also happens to run
+    under that same account is not a collision there; `steward_setting`
+    is what makes the two accounts the same account by always naming the
+    operator with `--steward-account` on that shape. The three-account
+    shape still refuses it, since nothing there ties the steward account
+    to the operator's own."""
+    platform = "macos" if platform_mod.system() == "Darwin" else "linux"
+    reserved: list[tuple[str, str]] = [
+        (LIBRARY_ACCOUNT_NAMES[platform], "the Library's own account"),
+        (ORIENT_ACCOUNT_NAMES[platform], "Orient's own account"),
+        (BOSUN_ACCOUNT_NAMES[platform], "_bosun's own account"),
+        ("root", "root"),
+    ]
+    if shape != "two":
+        operator_name = stored.get(OPERATOR_OFFSITE_BACKUP_KEY)
+        if isinstance(operator_name, str) and operator_name:
+            reserved.append((operator_name, "the operator's own off-site backup account"))
+    for entity, (agents, reviewers) in zip(entities, ae.account_pairs(entities)):
+        reserved.append((agents, f"{entity}'s own agents account"))
+        reserved.append((reviewers, f"{entity}'s own reviewers account"))
+    return reserved
+
+
+def steward_account_collision(stored: dict, entities: list[str], account: str, shape: str) -> str | None:
+    """The plain description of whatever other account `account` names
+    (`steward_reserved_accounts`), or `None` when it collides with none of
+    them."""
+    return next((desc for name, desc in steward_reserved_accounts(stored, entities, shape)
+                 if name == account), None)
+
+
+def steward_setting(stored: dict, args: argparse.Namespace, entities: list[str], shape: str) -> dict | None:
+    """install.json's `steward` key: a value `stored` already names carries
+    forward byte-for-byte, the same way `machine_setting` carries `machine`
+    forward, with an explicit `--steward-account`/`--steward-share` that
+    disagrees with it refused rather than silently rewriting it. Named for
+    the first time by `--steward-account` (required) and `--steward-share`
+    (default: the install's one entity when there is exactly one; named
+    explicitly otherwise), both tolerated as unknown keys hand-placed in
+    install.json the same way `entities` is, since this is the only program
+    that writes this key. None when the install names no steward account at
+    all — neither flag given, and none already stored — which is every
+    install until an administrator names one. `share_from` must name one of
+    `entities`, refused otherwise. An account, whether named by
+    `--steward-account` or carried forward from `stored`, must match
+    `account_entities.ACCOUNT_NAME` and must not collide with any of
+    `steward_reserved_accounts(stored, entities, shape)`, refused
+    otherwise."""
+    existing = stored.get(STEWARD_KEY)
+    if args.steward_account is None and args.steward_share is None:
+        if existing is None:
+            return None
+        if existing.get("share_from") not in entities:
+            raise Refused(f"install.json names the steward's share as "
+                          f"{existing.get('share_from')!r}, which is not one of this install's "
+                          f"entities ({', '.join(entities)}). Nothing was changed.")
+        stored_account = existing.get("account")
+        if not isinstance(stored_account, str) or not ae.ACCOUNT_NAME.fullmatch(stored_account):
+            raise Refused(f"install.json names the steward's account as "
+                          f"{existing.get('account')!r}, not a valid account short name "
+                          f"({ae.ACCOUNT_NAME.pattern}). Nothing was changed.")
+        collision = steward_account_collision(stored, entities, stored_account, shape)
+        if collision is not None:
+            raise Refused(f"install.json names the steward's account as {stored_account!r}, "
+                          f"which is also {collision}. Nothing was changed.")
+        return {"account": existing["account"], "share_from": existing["share_from"]}
+    account = args.steward_account if args.steward_account is not None else (existing or {}).get("account")
+    if account is None:
+        raise Refused("name the steward's own account with --steward-account. Nothing was changed.")
+    if not isinstance(account, str) or not ae.ACCOUNT_NAME.fullmatch(account):
+        if args.steward_account is not None:
+            raise Refused(f"--steward-account named {account!r}, not a valid account short "
+                          f"name ({ae.ACCOUNT_NAME.pattern}). Nothing was changed.")
+        raise Refused(f"install.json names the steward's account as {account!r}, not a valid "
+                      f"account short name ({ae.ACCOUNT_NAME.pattern}). Nothing was changed.")
+    collision = steward_account_collision(stored, entities, account, shape)
+    if collision is not None:
+        if args.steward_account is not None:
+            raise Refused(f"--steward-account named {account!r}, which is also {collision}. "
+                          f"Nothing was changed.")
+        raise Refused(f"install.json names the steward's account as {account!r}, which is also "
+                      f"{collision}. Nothing was changed.")
+    share_from = args.steward_share if args.steward_share is not None else (existing or {}).get("share_from")
+    if share_from is None:
+        if len(entities) != 1:
+            raise Refused(f"name the entity the steward shares a Claude subscription with, with "
+                          f"--steward-share (this install names {len(entities)} entities). "
+                          f"Nothing was changed.")
+        share_from = entities[0]
+    if existing is not None and existing.get("account") != account:
+        raise Refused(f"install.json already names the steward's account "
+                      f"{existing.get('account')!r}, and --steward-account named {account!r} "
+                      f"instead. Nothing was changed.")
+    if existing is not None and existing.get("share_from") != share_from:
+        raise Refused(f"install.json already names the steward's share "
+                      f"{existing.get('share_from')!r}, and --steward-share named {share_from!r} "
+                      f"instead. Nothing was changed.")
+    if share_from not in entities:
+        raise Refused(f"--steward-share named {share_from!r}, which is not one of this install's "
+                      f"entities ({', '.join(entities)}). Nothing was changed.")
+    return {"account": account, "share_from": share_from}
+
+
+def backfill_approver_owner(prefix: str, gh) -> None:
+    """Fill the owner slot an install placed its approver key under before
+    that slot existed, by `github-gate`'s own `record_owner_slot`, the same
+    function its `--record-owner` mode calls, so the two cannot read the
+    slots or the installation differently. A no-op once the slot already
+    holds a value, or when no key is placed at all; the install.json write
+    stays this program's own, through `persisted_two`/`persisted_three`
+    reading the slot back fresh below."""
+    gg.record_owner_slot(gh, prefix)
+
+
+def account_map(entities: list[str], prefix: str) -> dict:
+    """The `accounts` key a multi-entity install gets: one entry per entity,
+    naming its agents and reviewers account, the absolute path of its own
+    reviewers Claude-token slot, and the absolute path of its own
+    root-owned review-record-writer token (`review_record_token_rel`) —
+    `bin/deliver-library-credentials`'s own delivery of
+    `review-launch-record-writer-entity-<entity>`, read by
+    `review_launch.py` for that entity's own repositories. Empty on a single
+    entity, where the review launcher falls back to the bare `agents`,
+    `reviewers`, `CLAUDE_SLOT` and `REVIEW_RECORD_ROOT_NAME` names — a
+    one-entity install mints and delivers neither credential (the Library
+    only refuses a credential naming no entity once the entity-to-socket
+    map names two or more), so there is nothing a `review_record_token` key
+    could ever point at."""
+    if len(entities) == 1:
+        return {}
+    return {
+        entity: {
+            "agents": agents,
+            "reviewers": reviewers,
+            "reviewers_claude_token": os.path.join(prefix, claude_slot_rel(entity, entities)),
+            "review_record_token": os.path.join(prefix, review_record_token_rel(entity)),
+        }
+        for entity, (agents, reviewers) in zip(entities, ae.account_pairs(entities))
+    }
+
+
+def persisted_two(stored: dict, cfg: dict, prefix: str) -> dict:
+    """What `install_two` writes back to install.json: PERSISTED_TWO's keys,
+    `entities`, `follow_orient_main`, `follow_library_main` and `follow_shipwright_main` carried forward exactly as stored,
+    when present, `approver_app_id` and `approver_owner` set from
+    `approver_app_id_setting` and `approver_owner_setting`, and `steward`
+    from `cfg["steward"]` when the install names one."""
+    persisted = {k: cfg[k] for k in PERSISTED_TWO if k in cfg}
+    carry_entities(stored, persisted)
+    if REMOTE_RUN_REGISTERS_KEY in cfg:
+        persisted[REMOTE_RUN_REGISTERS_KEY] = cfg[REMOTE_RUN_REGISTERS_KEY]
+    if SERVED_RUN_REGISTERS_KEY in cfg:
+        persisted[SERVED_RUN_REGISTERS_KEY] = cfg[SERVED_RUN_REGISTERS_KEY]
+    app_id = approver_app_id_setting(stored, prefix)
+    if app_id is not None:
+        persisted[APPROVER_APP_ID_KEY] = app_id
+    owner = approver_owner_setting(stored, prefix)
+    if owner is not None:
+        persisted[APPROVER_OWNER_KEY] = owner
+    if cfg.get("steward") is not None:
+        persisted[STEWARD_KEY] = cfg["steward"]
+    return persisted
+
+
+def persisted_three(stored: dict, cfg: dict, prefix: str) -> dict:
+    """What `install_three` writes back to install.json: PERSISTED's keys,
+    `entities`, `follow_orient_main`, `follow_library_main` and `follow_shipwright_main` carried forward exactly as stored,
+    `approver_app_id` and `approver_owner` set from `approver_app_id_setting`
+    and `approver_owner_setting`, and `accounts` recomputed fresh from
+    `cfg["entities"]` on every run, so a stale map, or one left from an
+    install that has since dropped to one entity, never outlives the
+    change."""
+    persisted = {k: cfg[k] for k in PERSISTED}
+    carry_entities(stored, persisted)
+    if REMOTE_RUN_REGISTERS_KEY in cfg:
+        persisted[REMOTE_RUN_REGISTERS_KEY] = cfg[REMOTE_RUN_REGISTERS_KEY]
+    if SERVED_RUN_REGISTERS_KEY in cfg:
+        persisted[SERVED_RUN_REGISTERS_KEY] = cfg[SERVED_RUN_REGISTERS_KEY]
+    app_id = approver_app_id_setting(stored, prefix)
+    if app_id is not None:
+        persisted[APPROVER_APP_ID_KEY] = app_id
+    owner = approver_owner_setting(stored, prefix)
+    if owner is not None:
+        persisted[APPROVER_OWNER_KEY] = owner
+    accounts = account_map(cfg["entities"], prefix)
+    if accounts:
+        persisted[ACCOUNTS_KEY] = accounts
+    if cfg.get("steward") is not None:
+        persisted[STEWARD_KEY] = cfg["steward"]
+    return persisted
 
 
 def token() -> str:
@@ -237,31 +1000,91 @@ def token() -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description="The root-owned half of Builder's install.")
     p.add_argument("--shape", choices=("two", "three"), default=None,
-                   help="the install shape: two (shipwright-only root half) or three "
-                        "(the review launcher, reviewers' tools and sudo rule)")
+                   help="the install shape: two (all four repositories, no review "
+                        "launcher) or three (also the review launcher, reviewers' "
+                        "tools and sudo rule)")
     p.add_argument("--release", default=None, metavar="TAG",
                    help="the release tag to install (shape two, or shape three fetched "
                         "anonymously)")
     p.add_argument("--org", help="the GitHub organisation that holds the repositories")
     p.add_argument("--agent-platform-repo", help="the agent-platform repository's name")
     p.add_argument("--shipwright-repo", help="the shipwright repository's name")
-    p.add_argument("--library-repo", help="the library repository's name (shape three)")
+    p.add_argument("--library-repo", help="the library repository's name")
+    p.add_argument("--convivy-orient-repo", help="the convivy-orient repository's name")
     p.add_argument("--commit", action="append", default=[], metavar="REPO=SHA",
-                   help="install this commit of REPO instead of its main (repeatable)")
+                   help="check REPO's tag against this commit before fetching it (shape two, "
+                        "optional, or shape three given --release, required for every "
+                        "repository); install this commit of REPO instead of its main (shape "
+                        "three with no --release). Repeatable.")
     p.add_argument("--consent", choices=("ask", "yes", "no"), default=None,
                    help="answer the instruction-file question without asking")
+    p.add_argument("--restore-previous", action="store_true",
+                   help="reinstall the root half this install last replaced, from the "
+                        "trees already on the machine; fetches nothing")
+    p.add_argument("--ready-for", default=None, metavar="SHA",
+                   help="before a rollback to the release whose shipwright commit is SHA: "
+                        "remove the install.json keys that release does not know, and set "
+                        "etc back to the mode it requires; fetches nothing")
+    p.add_argument("--ensure-service-sockets", action="store_true",
+                   help="add every registered service's own socket directories and map "
+                        "to an install that already exists, reading its shape and "
+                        "entities from install.json alone; fetches nothing and moves "
+                        "nothing else; refused if install.json does not exist yet")
+    p.add_argument("--machine", default=None, metavar="NAME",
+                   help="this machine's name in install.json (default: the lowercased "
+                        "short hostname), written once and carried forward byte-for-byte "
+                        "afterward; refused if it differs from a name already recorded")
+    p.add_argument("--steward-account", default=None, metavar="LOGIN",
+                   help="the steward's own macOS account, which belongs to no entity "
+                        "(platform decision 0121); named once and carried forward "
+                        "byte-for-byte afterward, the same way --machine is; omitted, "
+                        "this install gets no steward account")
+    p.add_argument("--steward-share", default=None, metavar="ENTITY",
+                   help="the entity whose Claude subscription the steward's account "
+                        "shares; default, the first time, the install's one entity "
+                        "when there is exactly one, required otherwise; carried "
+                        "forward byte-for-byte afterward, the same way --machine is")
+    p.add_argument("--remote-run-register", action="append", default=None,
+                   metavar="ENTITY=HOST,MACHINE[,PORT]",
+                   help="name an entity whose run register is served from another machine; "
+                        "sets install.json's remote_run_registers map (replacing any recorded "
+                        "map), carried forward byte-for-byte when omitted. Repeatable.")
+    p.add_argument("--served-run-register", action="append", default=None,
+                   metavar="ENTITY=BIND,LIBRARY_URL,CLIENT[+CLIENT...][,PORT]",
+                   help="name an entity whose run register this machine serves to a Library "
+                        "on another machine over mutual TLS; sets install.json's "
+                        "served_run_registers map (replacing any recorded map), carried "
+                        "forward byte-for-byte when omitted. Repeatable.")
+    p.add_argument("--place-run-register", default=None, metavar="ENTITY",
+                   help="install an already signed server certificate, client certificate, "
+                        "Library root certificate and machine.verify token beside ENTITY's "
+                        "run-register keys after checking them; fetches nothing")
+    p.add_argument("--server-cert", default=None, metavar="PATH",
+                   help="for --place-run-register: ENTITY's signed serverAuth certificate")
+    p.add_argument("--client-cert", default=None, metavar="PATH",
+                   help="for --place-run-register: the signed clientAuth certificate the "
+                        "register presents to the Library")
+    p.add_argument("--library-root", default=None, metavar="PATH",
+                   help="for --place-run-register: the Library's root certificate")
+    p.add_argument("--verify-token", default=None, metavar="PATH",
+                   help="for --place-run-register: the file holding the machine.verify "
+                        "bearer token")
+    p.add_argument("--check", action="store_true",
+                   help="report only, changing nothing: exit 1 if install.json has no "
+                        "machine key yet, 0 if it already does")
     return p
 
 
 # Reading and writing under the prefix.
 
-def write_atomic(path: str, data: bytes, mode: int) -> None:
-    """Write `data` to `path` owned by root with `mode`, by write-then-rename."""
+def write_atomic(path: str, data: bytes, mode: int, *, gid: int | None = None) -> None:
+    """Write `data` to `path` owned by root with `mode`, by write-then-rename.
+    `gid` names the group; root's own (`gg.ROOT_GID`) when not given."""
     tmp = f"{path}.tmp-{token()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
-            os.fchown(f.fileno(), gg.ROOT_UID, gg.ROOT_GID)
+            os.fchown(f.fileno(), gg.ROOT_UID, gg.ROOT_GID if gid is None else gid)
             os.fchmod(f.fileno(), mode)
             f.write(data)
             f.flush()
@@ -314,6 +1137,31 @@ def read_tree_file(tree: str, rel: str) -> bytes:
     if data is None:
         raise Refused(f"{rel} is missing from {tree}. Nothing was changed.")
     return data
+
+
+# The launcher's own shebang names agent-platform's build account's interpreter
+# (a Homebrew path on macOS), which root cannot run. Matched here so the line
+# this installs instead, naming the interpreter `cfg["interpreter"]` resolved
+# for root's own platform, replaces a line of the same shape rather than an
+# upstream launcher that changed underneath this check.
+LAUNCHER_SHEBANG = re.compile(r"^#!\S+/python3(?:\.\d+)?[ \t]+-I\b")
+
+
+def rewrite_launcher_shebang(data: bytes, interpreter: str) -> bytes:
+    """`data` (the launcher as agent-platform ships it) with its first line
+    replaced by a shebang naming `interpreter`, the root interpreter resolved
+    for this platform, so sudo can run the file it places. Refused, naming
+    the line, when the first line is not `#!` followed by a path ending in
+    `python3` (optionally versioned) and `-I`."""
+    newline = data.find(b"\n")
+    first_line = data if newline == -1 else data[:newline]
+    text = first_line.decode("utf-8", "replace")
+    if not LAUNCHER_SHEBANG.match(text):
+        raise Refused(f"{LAUNCHER}'s first line is {printable(text)!r}, not a #! line naming a "
+                      f"python3 interpreter with -I. Refusing to place it rewritten. "
+                      f"Nothing was changed.")
+    rest = b"" if newline == -1 else data[newline:]
+    return f"#!{interpreter} -I".encode("utf-8") + rest
 
 
 def own_tree(path: str) -> None:
@@ -408,13 +1256,14 @@ def fixture_settings(prefix: str) -> dict:
 
 
 def merged_config(stored: dict, fixtures: dict, args: argparse.Namespace) -> dict:
-    extra = sorted(set(stored) - set(PERSISTED))
+    extra = sorted(set(stored) - set(PERSISTED) - {*CARRIED_KEYS, ACCOUNTS_KEY, STEWARD_KEY})
     if extra:
         raise Refused(f"{CONFIG} names {', '.join(extra)}, which is not a persisted setting. "
                       f"Nothing was changed.")
     cfg = {**DEFAULTS, **{k: stored[k] for k in PERSISTED if k in stored}, **fixtures}
     for key, value in (("org", args.org), ("agent_platform_repo", args.agent_platform_repo),
                        ("shipwright_repo", args.shipwright_repo), ("library_repo", args.library_repo),
+                       ("convivy_orient_repo", args.convivy_orient_repo),
                        ("shape", args.shape)):
         if value is not None:
             cfg[key] = value
@@ -424,6 +1273,39 @@ def merged_config(stored: dict, fixtures: dict, args: argparse.Namespace) -> dic
         raise Refused("name the install shape with --shape two or --shape three.")
     if not str(cfg["download_base"]).startswith(("https://", "http://")):
         raise Refused("the Claude download base must be an http or https URL.")
+    cli_remote = getattr(args, "remote_run_register", None)
+    cli_served = getattr(args, "served_run_register", None)
+    if (cli_remote is not None or cli_served is not None
+            or REMOTE_RUN_REGISTERS_KEY in stored or SERVED_RUN_REGISTERS_KEY in stored):
+        try:
+            entities = ae.entities_from_doc(stored, CONFIG)
+        except ae.EntitiesInvalid as exc:
+            raise Refused(str(exc))
+        collapsed_from = None
+        if cfg["shape"] == "two":
+            collapsed = ae.two_account_entities(entities)
+            if collapsed != entities:
+                collapsed_from, entities = entities, collapsed
+        if cli_remote is not None or REMOTE_RUN_REGISTERS_KEY in stored:
+            raw_remote = (parse_remote_run_registers(cli_remote) if cli_remote is not None
+                          else stored[REMOTE_RUN_REGISTERS_KEY])
+            try:
+                cfg[REMOTE_RUN_REGISTERS_KEY] = ae.validate_remote_run_registers(
+                    raw_remote, entities, source=CONFIG, collapsed_from=collapsed_from)
+            except ae.RemoteRunRegistersInvalid as exc:
+                raise Refused(f"{exc}. Nothing was changed.")
+        if cli_served is not None or SERVED_RUN_REGISTERS_KEY in stored:
+            raw_served = (parse_served_run_registers(cli_served) if cli_served is not None
+                          else stored[SERVED_RUN_REGISTERS_KEY])
+            try:
+                cfg[SERVED_RUN_REGISTERS_KEY] = ae.validate_served_run_registers(
+                    raw_served, entities, source=CONFIG, collapsed_from=collapsed_from,
+                    remote_run_registers=cfg.get(REMOTE_RUN_REGISTERS_KEY) or {})
+            except ae.ServedRunRegistersInvalid as exc:
+                raise Refused(f"{exc}. Nothing was changed.")
+    # Recorded before the default fill below, since that is the only other way
+    # cfg["interpreter"] gets a value: install.json never persists "interpreter".
+    cfg["interpreter_from_fixture"] = bool(fixtures.get("interpreter"))
     if not cfg.get("interpreter"):
         system = platform_mod.system()
         if system not in INTERPRETERS:
@@ -549,12 +1431,13 @@ def is_on_main(bare: str, sha: str) -> bool:
 TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.?[0-9]+)?)?$")
 
 
-def remote_tag_commit(url: str, tag: str) -> str:
+def remote_tag_commit(url: str, tag: str, *, token_value: str | None = None) -> str:
     """The commit the remote's tag resolves to, read with `git ls-remote` under the
     cleared environment. Takes the peeled line (`refs/tags/<tag>^{}`) for an
-    annotated tag; the unpeeled line names the tag object. Changes no local ref."""
+    annotated tag; the unpeeled line names the tag object. Changes no local ref.
+    `token_value`, given, is sent the same way `git_in` sends any other token."""
     done = git_in("", "ls-remote", "--quiet", url,
-                  f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}")
+                  f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", token_value=token_value)
     if done.returncode:
         raise Refused(f"git could not read tag {tag} from {url}: {tail(done.stderr)}. "
                       f"Nothing was fetched.")
@@ -599,12 +1482,12 @@ def last_recorded_commit(records: str, name: str) -> str | None:
     return None
 
 
-def fetch_tag(bare: str, url: str, tag: str) -> None:
+def fetch_tag(bare: str, url: str, tag: str, *, token_value: str | None = None) -> None:
     """Fetch `main` and the tag without force, so a tag that moved on the remote is
     refused rather than overwritten. A failed fetch is a refusal; root never retries
     with force."""
     done = git_in(bare, "fetch", "--no-write-fetch-head", "--quiet", url,
-                  f"{MAIN}:{MAIN}", f"refs/tags/{tag}:refs/tags/{tag}")
+                  f"{MAIN}:{MAIN}", f"refs/tags/{tag}:refs/tags/{tag}", token_value=token_value)
     if done.returncode:
         raise Refused(f"git could not fetch tag {tag} from {url}: {tail(done.stderr)}. "
                       f"Nothing was installed from it.")
@@ -633,14 +1516,16 @@ def parse_release_tag(value: str) -> str:
 
 
 def fetch_release_tag(bare: str, name: str, url: str, tag: str, prior_records: str,
-                      expected: str | None = None) -> str:
+                      expected: str | None = None, *, token_value: str | None = None) -> str:
     """One repository's tag, fetched by the four-step order (ls-remote, recorded-tag
     check, fetch without force, peel and ancestry): a tag moved backward, or a recorded
     tag moved forward, is refused. `expected`, when given, is the commit `--commit` named
     for `name`; a mismatch with the remote's own tag is refused before anything is
-    fetched from this repository, and chooses nothing. Returns the peeled commit."""
+    fetched from this repository, and chooses nothing. `token_value`, given, is sent with
+    every step that reaches the remote, for convivy-orient's fallback on the two-account
+    shape. Returns the peeled commit."""
     # Step 1: read the tag's commit from the remote. Changes no local ref.
-    remote_commit = remote_tag_commit(url, tag)
+    remote_commit = remote_tag_commit(url, tag, token_value=token_value)
     print(f"remote: tag {tag} -> {remote_commit}")
 
     if expected is not None and expected != remote_commit:
@@ -655,7 +1540,7 @@ def fetch_release_tag(bare: str, name: str, url: str, tag: str, prior_records: s
 
     # Step 3: fetch main and the tag without force. A failed fetch is a refusal.
     ensure_bare(bare)
-    fetch_tag(bare, url, tag)
+    fetch_tag(bare, url, tag, token_value=token_value)
 
     # Step 4: peel, verify against the remote commit, and check ancestry.
     peeled = peeled_tag_commit(bare, tag)
@@ -670,6 +1555,68 @@ def fetch_release_tag(bare: str, name: str, url: str, tag: str, prior_records: s
                       f"install last recorded for {name}. A tag moved backward is refused. "
                       f"Nothing was installed.")
     return peeled
+
+
+# How long the visibility probe gets to answer, below.
+ORIENT_VISIBILITY_TIMEOUT = 15
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses to follow a redirect: the probe's own status reaches the caller as
+    an HTTPError instead of a followed response."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def orient_visible(url: str) -> bool:
+    """Whether `url`'s repository is public over anonymous HTTPS: one GET of
+    `<url>.git/info/refs?service=git-upload-pack`, the request `git` itself makes
+    to learn whether a remote takes the smart protocol, with no credential and no
+    redirect followed. True on 200 (public). False on 401 (private: the two-account
+    shape's convivy-orient fetch needs the Orient read key). Any other status, a
+    redirect, a connection that fails, or a timeout refuses, naming what happened;
+    nothing is changed.
+
+    A `url` that is not http or https (a test fixture's `file://` remote) is always
+    public: there is no HTTP credential concept for it, and a repository missing
+    there fails the ordinary four-step order's own `ls-remote` instead, exactly as
+    it does for the other three repositories."""
+    if not url.startswith(("http://", "https://")):
+        return True
+    probe = f"{url}.git/info/refs?service=git-upload-pack"
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(probe, timeout=ORIENT_VISIBILITY_TIMEOUT) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+    except (urllib.error.URLError, OSError) as exc:
+        raise Refused(f"could not read {probe} ({exc}). Nothing was changed.")
+    if status == 200:
+        return True
+    if status == 401:
+        return False
+    raise Refused(f"{probe} answered {status}, neither 200 (public) nor 401 (private). "
+                  f"Nothing was changed.")
+
+
+def convivy_orient_token(cfg: dict, prefix: str, name: str, url: str, tag: str
+                         ) -> tuple[str | None, object | None]:
+    """Whether the two-account shape's convivy-orient fetch needs a credential,
+    decided by `orient_visible`. (None, None) when `url` is public: the organisation
+    publishes convivy-orient, so this never reads the Orient read key slot. Otherwise
+    a token minted from the placed Orient read key, reusing `read_token` exactly as
+    `orient-deploy` does, and the bound `GitHub.revoke` the caller runs on that token
+    once the fetch using it finishes, in a `finally`, win or lose; refuses, naming
+    `github-gate --place-key --orient-read`, when no key is placed, before anything
+    else is fetched."""
+    if orient_visible(url):
+        return None, None
+    key_path, app_id = gg.placed_key(prefix, orient_read=True)
+    jwt = gg.app_jwt(key_path, app_id)
+    gh = gg.GitHub(api=cfg["api_base"])
+    return read_token(gh, jwt, cfg["org"], name), gh.revoke
 
 
 def extract(prefix: str, bare: str, name: str, sha: str) -> str:
@@ -720,6 +1667,41 @@ def stage_library(plan: Plan, tree: str, dst: str) -> None:
 
 # Accounts and the instruction file.
 
+# **`library_account` TELLS THE LIBRARY IT RUNS IN ITS OWN ACCOUNT.** The Library's
+# person-save route reads it from this file to decide whether a save crossed an
+# account boundary (the Library's protocol, on saving a person): absent means
+# no boundary, and a name the machine lacks, or one the Library does not run as, is
+# refused. `shape` cannot answer that, because shape two gains a Library account
+# only later. The value is worked out on every shape-three run rather than carried
+# from the stored file, so an update rewrites it instead of dropping it, and a run
+# whose account is missing refuses before anything is written. The names match
+# `LIBRARY_ACCOUNT_NAMES` in bin/provision-accounts, which creates the account first;
+# tools/test_install_privileged.py checks that the two tables agree.
+LIBRARY_ACCOUNT_NAMES = {"macos": "_library", "linux": "library"}
+
+
+def library_account(cfg: dict) -> str:
+    name = LIBRARY_ACCOUNT_NAMES["macos" if platform_mod.system() == "Darwin" else "linux"]
+    home_of(cfg, name)
+    return name
+
+
+# **THE BOSUN'S OWN SHARED-SERVICE ACCOUNT** (platform decision 0113), named
+# the same way `LIBRARY_ACCOUNT_NAMES` is: `_bosun` on macOS, `bosun` on
+# Linux. `ensure_gateway_spend_dirs` (CQ-173) owns each entity's own
+# gateway-spend socket directory by this account, never an entity's agents
+# account, so root needs its uid before it can make one. The names match
+# `BOSUN_ACCOUNT_NAMES` in bin/provision-accounts, which creates the account
+# first; tools/test_install_privileged.py checks that the two tables agree.
+BOSUN_ACCOUNT_NAMES = {"macos": "_bosun", "linux": "bosun"}
+
+
+def bosun_account(cfg: dict) -> str:
+    name = BOSUN_ACCOUNT_NAMES["macos" if platform_mod.system() == "Darwin" else "linux"]
+    home_of(cfg, name)
+    return name
+
+
 def home_of(cfg: dict, account: str) -> str:
     if account in cfg["homes"]:
         return cfg["homes"][account]
@@ -734,8 +1716,1127 @@ def home_of(cfg: dict, account: str) -> str:
         value = fields[5] if done.returncode == 0 and len(fields) > 5 else ""
     if not value.startswith("/"):
         raise Refused(f"the directory service has no account {account}. Create it with "
-                      f"bin/provision-accounts --shape three first.")
+                      f"bin/provision-accounts --shape {cfg['shape']} first.")
     return value
+
+
+# Duplicated from `bin/provision-accounts`' own `ORIENT_ACCOUNT_NAMES` and
+# `ORIENT_TUNNEL_GROUP` the same way `LIBRARY_ACCOUNT_NAMES` above is:
+# tools/test_install_privileged.py checks that the account-name tables agree.
+# `verify_ownership` reads both to recognise `{prefix}/run/orient`, the socket
+# directory provision-accounts creates and owns as Orient.
+ORIENT_ACCOUNT_NAMES = {"macos": "_orient", "linux": "orient"}
+ORIENT_TUNNEL_GROUP = "orient-tunnel"
+
+
+def orient_identity() -> tuple[int | None, int | None]:
+    """(Orient's own account's uid, ORIENT_TUNNEL_GROUP's gid) on this platform,
+    each None when the directory service has not created it yet. Looked up
+    fresh on every call, not cached, so a run sees an account or group
+    bin/provision-accounts just created."""
+    name = ORIENT_ACCOUNT_NAMES["macos" if platform_mod.system() == "Darwin" else "linux"]
+    try:
+        uid = pwd.getpwnam(name).pw_uid
+    except KeyError:
+        uid = None
+    try:
+        gid = grp.getgrnam(ORIENT_TUNNEL_GROUP).gr_gid
+    except KeyError:
+        gid = None
+    return uid, gid
+
+
+# `bin/migrate-orient-account`'s own `ORIENT_CONFIG_REL`, duplicated for the
+# same reason `ORIENT_ACCOUNT_NAMES` above is: this file never imports that
+# one (it refuses to run from anywhere but its own extracted tree, including
+# under import), and this is the one other place that needs to find Orient's
+# own tailnet.json.
+ORIENT_CONFIG_REL = (".local", "state", "orient")
+
+_tailnet_cert_access = None
+
+
+def tca():
+    """`tailnet_cert_access.py`, loaded on first use rather than at
+    import — the same reason, and the same safety, `bin/migrate-orient-
+    account`'s own `mla()` loads its sibling that way: only function and
+    class definitions run at import, no path check and no work, so a test
+    that never reaches `ensure_orient_tailscale_cert_access` need not
+    carry a copy of this sibling beside a fixture's own `install-
+    privileged`. Cached, unlike `migrate-orient-account`'s own fresh-
+    loading `_install_privileged_for_extract`, because a test needs this
+    exact module instance back on every call, to monkeypatch
+    `TAILSCALED_PLIST_PATH` on it before this file's own code reads it."""
+    global _tailnet_cert_access
+    if _tailnet_cert_access is None:
+        _tailnet_cert_access = _load_sibling("tailnet_cert_access", "tailnet_cert_access.py")
+    return _tailnet_cert_access
+
+
+def ensure_orient_tailscale_cert_access(cfg: dict) -> None:
+    """Make tailscaled's own root LaunchDaemon plist grant Orient's own
+    service account `tailscale cert` access, when Orient's own tailnet.json
+    names `cert_file`, `key_file` and `dns_name` together —
+    undoing whatever a `tailscaled install-system-daemon` run since the
+    last privileged step may have reset. Called at the end of both
+    `install_two` and `finish_three`, on every run, update included: this
+    is how `bin/builder-update`'s own run of this file corrects a plist
+    `tailscaled install-system-daemon` rewrote since.
+
+    **A SILENT NO-OP** when Orient's own account does not exist yet
+    (`orient_identity` returns `None`, the ordinary state on a fresh
+    install run from before `bin/provision-accounts` creates it, or in
+    this file's own test fixtures, which provision no such account) or
+    when its own tailnet.json is not there or incomplete — the ordinary
+    state for an install that never configured Orient's own tailnet
+    listener, and the common case on a fresh install: this always runs
+    before `bin/migrate-orient-account`'s own `--from-account` move, the
+    one thing that writes that file, has had a chance to.
+
+    A problem here (an oddly configured tailscaled plist) is reported and
+    never blocks the rest of this install, the same "report and leave for
+    the operator" `bin/migrate-orient-account`'s own call of this same
+    grant already gets."""
+    orient_uid, _tunnel_gid = orient_identity()
+    if orient_uid is None:
+        return
+    platform = "macos" if platform_mod.system() == "Darwin" else "linux"
+    orient_name = ORIENT_ACCOUNT_NAMES["macos" if platform == "macos" else "linux"]
+    orient_home = home_of(cfg, orient_name)
+    tailnet_json_path = pathlib.Path(orient_home).joinpath(*ORIENT_CONFIG_REL, "tailnet.json")
+    tailnet_cert_access = tca()
+    if not tailnet_cert_access.cert_access_wanted(tailnet_json_path):
+        return
+    try:
+        tailnet_cert_access.grant_cert_access(orient_uid, platform)
+    except (tailnet_cert_access.Refused, OSError) as exc:
+        print(f"{PROG}: could not grant {orient_name} tailscaled's own certificate access: {exc}")
+
+
+# --------------------------------------------------------------------------
+# One run-register socket directory per entity, and the map naming each, on
+# both shapes that give the Library its own account (LIBRARY_SHAPES: two and
+# three — shape two is always the single entity "default", never split
+# further). `bin/install-jobs`' own `expand_for_entities` already renders a
+# run-register-api job per entity, each as that entity's own agents account,
+# from that entity's own deploy area; what was missing is somewhere the
+# Library, which cannot read an agents account's home (mode 700, company
+# decision 0025 point 5), can still reach the socket. These directories are
+# that somewhere: root-made, owned by that entity's own agents account,
+# group the Library's own primary group, so the Library's own group
+# membership alone is what lets it in — never this directory's own listing,
+# which the map exists so nothing ever needs.
+# `bin/uninstall-builder`'s own `main_three_account` is the one place that
+# already anticipates this, in the comment beside its old primary-only
+# `apply_run_register_socket_plan` call: "a later pull request moves them
+# to a shared account of its own." This is that pull request.
+RUN_REGISTER_PREFIX = "/var/db/convivy-run-register"
+RUN_REGISTER_SOCKET_NAME = "run-register-api.sock"
+RUN_REGISTER_SOCKET_DIR_MODE = 0o2750
+RUN_REGISTER_MAP_DIR = "/usr/local/etc/convivy"
+RUN_REGISTER_MAP_NAME = "run-register-sockets.json"
+RUN_REGISTER_MAP_MODE = 0o640
+# Where a served entity's run-register keys, signing requests and placed
+# certificates live, under the install prefix. Root-owned, group that
+# entity's agents account: the files are mode 0640 in a mode 0750 entity
+# directory whose parent is mode 0711, the same layout `claude_subs.py`
+# already gives an account's own copy under `etc/claude-subs`.
+RUN_REGISTER_ETC_SUBDIR = os.path.join("etc", "run-register")
+RUN_REGISTER_FILE_MODE = 0o640
+RUN_REGISTER_DIR_MODE = 0o750
+RUN_REGISTER_PARENT_MODE = 0o711
+RUN_REGISTER_SERVER_KEY = "server.key"
+RUN_REGISTER_CLIENT_KEY = "client.key"
+RUN_REGISTER_SERVER_CSR = "server.csr"
+RUN_REGISTER_CLIENT_CSR = "client.csr"
+RUN_REGISTER_SERVER_CERT = "server.crt"
+RUN_REGISTER_CLIENT_CERT = "client.crt"
+RUN_REGISTER_LIBRARY_ROOT = "library-root.crt"
+RUN_REGISTER_VERIFY_TOKEN = "machine-verify.token"
+# The four files bin/install-jobs checks for before turning on the mutual-TLS
+# listener; duplicated there, and checked to agree in tools/test_install_jobs.py.
+RUN_REGISTER_PLACED_FILES = (RUN_REGISTER_SERVER_CERT, RUN_REGISTER_CLIENT_CERT,
+                             RUN_REGISTER_LIBRARY_ROOT, RUN_REGISTER_VERIFY_TOKEN)
+
+
+def run_register_socket_dir(entity: str) -> str:
+    return os.path.join(RUN_REGISTER_PREFIX, entity)
+
+
+def run_register_map_path() -> str:
+    return os.path.join(RUN_REGISTER_MAP_DIR, RUN_REGISTER_MAP_NAME)
+
+
+def run_register_cert_dir(prefix: str, entity: str) -> str:
+    """`entity`'s served run-register directory under `prefix`."""
+    return os.path.join(prefix, RUN_REGISTER_ETC_SUBDIR, entity)
+
+
+def served_run_register_names(machine: str, entity: str) -> tuple[str, str]:
+    """`entity`'s server and client certificate machine names for `machine`,
+    each checked against the certificate machine-name rule (`at most 64
+    lowercase letters, digits and hyphens, starting with a letter or digit`)
+    and refused naming the offending name."""
+    server = f"{machine}-run-register-{entity}"
+    client = f"{server}-client"
+    for kind, name in (("server", server), ("client", client)):
+        if not ae.MACHINE_NAME.fullmatch(name):
+            raise Refused(
+                f"certificate machine name {name!r} for {entity}'s {kind} run register "
+                f"does not match {ae.MACHINE_NAME.pattern}: at most 64 lowercase letters, "
+                f"digits and hyphens, starting with a letter or digit. Nothing was changed.")
+    return server, client
+
+
+def check_served_run_register_names(served_run_registers: dict, machine: str) -> None:
+    """Refuse before anything is written when any served entity's server or
+    client certificate machine name is over-long or otherwise invalid."""
+    for entity in served_run_registers or {}:
+        served_run_register_names(machine, entity)
+
+
+def install_machine(prefix: str) -> str:
+    """install.json's recorded `machine` key, refused when absent."""
+    stored = load_config(prefix)
+    machine = stored.get(MACHINE_KEY)
+    if not isinstance(machine, str) or not machine:
+        raise Refused(f"{os.path.join(prefix, CONFIG)} names no machine, which a served run "
+                      f"register's certificate names require. Nothing was changed.")
+    return machine
+
+
+def openssl_output(args: list[str], what: str) -> bytes:
+    """Run openssl with `args` under the clean environment and return stdout,
+    refused with its last output lines when it fails."""
+    done = subprocess.run([gg.OPENSSL, *args], env=CLEAN_ENV, cwd="/", capture_output=True)
+    if done.returncode:
+        raise Refused(f"openssl could not {what}: {tail(done.stderr)}. Nothing was changed.")
+    return done.stdout
+
+
+def generate_with_openssl(path: str, build_args, what: str, mode: int, gid: int) -> None:
+    """Generate a file with openssl into a temporary name beside `path`, then
+    install it atomically with `write_atomic` at `mode`, group `gid`."""
+    tmp = f"{path}.new-{token()}"
+    try:
+        done = subprocess.run([gg.OPENSSL, *build_args(tmp)], env=CLEAN_ENV, cwd="/",
+                              capture_output=True)
+        if done.returncode:
+            raise Refused(f"openssl could not {what}: {tail(done.stderr)}. Nothing was changed.")
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    cs.write_atomic(path, data, mode, gid)
+
+
+def print_served_run_register_instructions(entity: str, server_name: str, client_name: str,
+                                           server_csr: str, client_csr: str) -> None:
+    """Print each signing request's path, the exact Library `root-ca sign`
+    command for it, the registration step, and the `machine.verify`
+    credential this register's client certificate needs minted and bound to
+    it, so the Library answers this register's own certificate lookups."""
+    for kind, name, csr, role in (
+            ("server", server_name, server_csr, "serverAuth"),
+            ("client", client_name, client_csr, "clientAuth")):
+        print(f"run register for {entity}: {role} signing request {csr} (machine {name})")
+        print(f"  on the Library host, sign it: root-ca sign --machine {name} --kind {kind} "
+              f"--custody file --csr {shlex.quote(csr)} --root-cert <Library root>")
+    print(f"  add any arguments the Library root-ca's own signing setup requires to each command.")
+    print(f"  then register each signed certificate under its own name: "
+          f"{server_name}, {client_name}")
+    print(f"  on the Library host, run the next two commands in the Library's own folder (the "
+          f"WorkingDirectory of its launchd job), as the account the Library runs as "
+          f"(sudo -u _library -H on a two- or three-account install), with LIBRARY_DB and "
+          f"LIBRARY_API_TOKENS set as that job sets them and LIBRARY_WRITES_ENABLED=1.")
+    print(f"  mint the machine.verify credential this register presents, holding no other "
+          f"capability: .venv/bin/python mint_credential.py --file agents --name {client_name} "
+          f"--grants machine.verify --withholds \"$(LIBRARY_DB=/nonexistent/placeholder.db "
+          f".venv/bin/python -c 'import identity; "
+          f"print(\",\".join(sorted(identity.ROLE_CAPS[\"agent\"])))')\" --out <file>")
+    print(f"  then bind it to this register's client machine: .venv/bin/python "
+          f"bind_credential.py {client_name} < <file>, reading the raw token from standard input")
+    print(f"  that <file> is what --place-run-register --verify-token takes.")
+
+
+def ensure_served_run_register_keys(cfg: dict, *, machine: str | None = None) -> None:
+    """For each entity `cfg["served_run_registers"]` names, under
+    `<prefix>/etc/run-register/<entity>/`: an EC P-256 server key and client
+    key, each generated only when absent and never replaced, and a signing
+    request for each whose subject CN is its machine name. The files are
+    root-owned, group that entity's agents account, mode 0640 in a mode 0750
+    directory (the parent is mode 0711), reusing `claude_subs.py`'s layout."""
+    served = cfg.get(SERVED_RUN_REGISTERS_KEY) or {}
+    if not served:
+        return
+    prefix = cfg["prefix"]
+    if machine is None:
+        machine = install_machine(prefix)
+    check_served_run_register_names(served, machine)
+    entities = cfg["entities"]
+    pairs = dict(zip(entities, ae.account_pairs(entities)))
+    cs.ROOT_UID, cs.ROOT_GID = gg.ROOT_UID, gg.ROOT_GID
+    cs.ensure_etc_passthrough(prefix)
+    cs.make_dir_mode(os.path.join(prefix, RUN_REGISTER_ETC_SUBDIR), RUN_REGISTER_PARENT_MODE)
+    for entity in served:
+        if entity not in pairs:
+            raise Refused(f"served_run_registers.{entity} names an entity this install does not "
+                          f"name ({', '.join(entities)}). Nothing was changed.")
+        agents, _reviewers = pairs[entity]
+        _uid, gid = account_uid_gid(cfg, agents)
+        directory = run_register_cert_dir(prefix, entity)
+        cs.make_dir_mode(directory, RUN_REGISTER_DIR_MODE, gid)
+        server_name, client_name = served_run_register_names(machine, entity)
+        for key_name, csr_name, name in (
+                (RUN_REGISTER_SERVER_KEY, RUN_REGISTER_SERVER_CSR, server_name),
+                (RUN_REGISTER_CLIENT_KEY, RUN_REGISTER_CLIENT_CSR, client_name)):
+            key_path = os.path.join(directory, key_name)
+            csr_path = os.path.join(directory, csr_name)
+            key_created = False
+            if not os.path.lexists(key_path):
+                generate_with_openssl(
+                    key_path,
+                    lambda tmp: ["genpkey", "-algorithm", "EC", "-pkeyopt",
+                                 "ec_paramgen_curve:P-256", "-pkeyopt",
+                                 "ec_param_enc:named_curve", "-out", tmp],
+                    f"generate {key_path}", RUN_REGISTER_FILE_MODE, gid)
+                key_created = True
+            if key_created or not os.path.lexists(csr_path):
+                generate_with_openssl(
+                    csr_path,
+                    lambda tmp: ["req", "-new", "-key", key_path, "-subj", f"/CN={name}",
+                                 "-out", tmp],
+                    f"generate the signing request {csr_path}", RUN_REGISTER_FILE_MODE, gid)
+        print_served_run_register_instructions(
+            entity, server_name, client_name,
+            os.path.join(directory, RUN_REGISTER_SERVER_CSR),
+            os.path.join(directory, RUN_REGISTER_CLIENT_CSR))
+
+
+def read_regular_file(path: str, what: str) -> bytes:
+    """`path`'s bytes, refused naming `what` when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as exc:
+        raise Refused(f"{what} {path} cannot be read: {exc}. Nothing was changed.") from exc
+
+
+def certificate_has_usage(cert_path: str, kind: str) -> bool:
+    """Whether the certificate at `cert_path` carries serverAuth (kind
+    `server`) or clientAuth (kind `client`)."""
+    text = openssl_output(["x509", "-in", cert_path, "-noout", "-text"],
+                          f"read {cert_path}").decode("utf-8", "replace")
+    # `openssl x509 -text` prints each extended key usage by name. The dotted
+    # numbers are left out: the payload's purity check reads them as addresses.
+    if kind == "server":
+        tokens = ("TLS Web Server Authentication", "serverAuth")
+    else:
+        tokens = ("TLS Web Client Authentication", "clientAuth")
+    return any(token in text for token in tokens)
+
+
+def place_run_register(cfg: dict, args: argparse.Namespace) -> int:
+    """`--place-run-register ENTITY` with `--server-cert`, `--client-cert`,
+    `--library-root` and `--verify-token`: check every input before writing
+    anything (each certificate's public key matches its key on disk, the
+    server certificate has serverAuth, the client certificate clientAuth,
+    both chain to the given Library root, and the token file is non-empty),
+    then install the four files atomically beside the keys, root-owned,
+    group that entity's agents account, mode 0640 in a mode 0750 directory."""
+    entity = args.place_run_register
+    flags = (("--server-cert", args.server_cert), ("--client-cert", args.client_cert),
+             ("--library-root", args.library_root), ("--verify-token", args.verify_token))
+    missing_flags = [flag for flag, value in flags if not value]
+    if missing_flags:
+        raise Refused(f"--place-run-register needs {', '.join(missing_flags)}. "
+                      f"Nothing was changed.")
+    served = cfg.get(SERVED_RUN_REGISTERS_KEY) or {}
+    if entity not in served:
+        raise Refused(f"--place-run-register names {entity!r}, which install.json's "
+                      f"served_run_registers does not name. Nothing was changed.")
+    prefix = cfg["prefix"]
+    directory = run_register_cert_dir(prefix, entity)
+    server_key = os.path.join(directory, RUN_REGISTER_SERVER_KEY)
+    client_key = os.path.join(directory, RUN_REGISTER_CLIENT_KEY)
+    for key_path in (server_key, client_key):
+        if not os.path.isfile(key_path):
+            raise Refused(f"{key_path} is missing; generate the run-register keys first. "
+                          f"Nothing was changed.")
+    for path, what in ((args.server_cert, "--server-cert"),
+                       (args.client_cert, "--client-cert"),
+                       (args.library_root, "--library-root")):
+        if not os.path.isfile(path):
+            raise Refused(f"{what} {path} is missing. Nothing was changed.")
+    for cert_path, key_path, kind in (
+            (args.server_cert, server_key, "server"),
+            (args.client_cert, client_key, "client")):
+        cert_pub = openssl_output(["x509", "-in", cert_path, "-noout", "-pubkey"],
+                                  f"read the public key of {cert_path}")
+        key_pub = openssl_output(["pkey", "-in", key_path, "-pubout"],
+                                 f"read the public key of {key_path}")
+        if cert_pub.strip() != key_pub.strip():
+            raise Refused(f"{cert_path}'s public key does not match {key_path}. "
+                          f"Nothing was changed.")
+        if not certificate_has_usage(cert_path, kind):
+            expected = "serverAuth" if kind == "server" else "clientAuth"
+            raise Refused(f"{cert_path} does not carry {expected}. Nothing was changed.")
+        done = subprocess.run([gg.OPENSSL, "verify", "-CAfile", args.library_root, cert_path],
+                              env=CLEAN_ENV, cwd="/", capture_output=True)
+        if done.returncode:
+            detail = tail(done.stdout + b" " + done.stderr)
+            raise Refused(f"{cert_path} does not chain to {args.library_root}: {detail}. "
+                          f"Nothing was changed.")
+    if not os.path.isfile(args.verify_token):
+        raise Refused(f"--verify-token {args.verify_token} is missing. Nothing was changed.")
+    token_data = read_regular_file(args.verify_token, "--verify-token")
+    if not token_data.strip():
+        raise Refused(f"--verify-token {args.verify_token} is empty. Nothing was changed.")
+    server_data = read_regular_file(args.server_cert, "--server-cert")
+    client_data = read_regular_file(args.client_cert, "--client-cert")
+    root_data = read_regular_file(args.library_root, "--library-root")
+
+    entities = cfg["entities"]
+    pairs = dict(zip(entities, ae.account_pairs(entities)))
+    if entity not in pairs:
+        raise Refused(f"--place-run-register names {entity!r}, which install.json does not "
+                      f"name in entities ({', '.join(entities)}). Nothing was changed.")
+    agents, _reviewers = pairs[entity]
+    _uid, gid = account_uid_gid(cfg, agents)
+    cs.ROOT_UID, cs.ROOT_GID = gg.ROOT_UID, gg.ROOT_GID
+    cs.ensure_etc_passthrough(prefix)
+    cs.make_dir_mode(os.path.join(prefix, RUN_REGISTER_ETC_SUBDIR), RUN_REGISTER_PARENT_MODE)
+    cs.make_dir_mode(directory, RUN_REGISTER_DIR_MODE, gid)
+    for name, data in (
+            (RUN_REGISTER_SERVER_CERT, server_data),
+            (RUN_REGISTER_CLIENT_CERT, client_data),
+            (RUN_REGISTER_LIBRARY_ROOT, root_data),
+            (RUN_REGISTER_VERIFY_TOKEN, token_data)):
+        cs.write_atomic(os.path.join(directory, name), data, RUN_REGISTER_FILE_MODE, gid)
+    print(f"{PROG}: placed run-register files for {entity} under {directory}")
+    return 0
+
+
+def account_uid_gid(cfg: dict, name: str) -> tuple[int, int]:
+    """`name`'s (uid, primary gid), or a Refused naming provision-accounts as
+    the fix when the directory service has not created it yet.
+
+    `cfg["account_ids"]` is a fixture-only override (see FIXTURE_KEYS): a test
+    cannot give another account's real uid a file it does not own, or read a
+    real account this machine has never provisioned, so it names the ids
+    this would have asked the directory service for instead. Checked first,
+    and used instead of a real lookup when present; empty on every real run,
+    since fixtures.json is never honoured against the real install root."""
+    fixture = cfg.get("account_ids", {}).get(name)
+    if fixture is not None:
+        return fixture["uid"], fixture["gid"]
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        raise Refused(f"the directory service has no account {name}. Create it with "
+                      f"bin/provision-accounts --shape two or three first. "
+                      f"Nothing was changed.") from None
+    return account.pw_uid, account.pw_gid
+
+
+def ensure_root_only_prefix(path: str, mode: int = 0o711, *, legacy_mode: int | None = None) -> None:
+    """Create `path`, root-owned, at `mode`: executable so a full path under
+    it still resolves. Mode 0711 (`ensure_run_register_prefix`'s own
+    default) also refuses listing to every account but root; mode 0755
+    (`ensure_gateway_spend_prefix`, CQ-173's own gateway-spend-api walks
+    every path component with O_DIRECTORY, which needs it readable, never
+    just resolvable) lets every account list the entity names underneath,
+    and nothing else, since each entity's own directory stays root-made at
+    its own mode below this one.
+
+    Idempotent: left alone when it already reads at `mode`; refused, naming
+    it, when it differs — unless it reads at `legacy_mode`, which is
+    corrected to `mode` rather than refused, for a prefix an earlier release
+    left at a mode this release no longer uses (the gateway-spend prefix's
+    own 0711 from before CQ-175). Ubuntu and Debian have no /var/db, so its
+    parent is made first, root-owned and mode 0755, as macOS ships it."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        parent = os.path.dirname(path)
+        if not os.path.lexists(parent):
+            os.mkdir(parent, 0o755)
+            os.chown(parent, gg.ROOT_UID, gg.ROOT_GID)
+            os.chmod(parent, 0o755)
+        os.mkdir(path, mode)
+        os.chown(path, gg.ROOT_UID, gg.ROOT_GID)
+        os.chmod(path, mode)
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused(f"refusing {path}: it is a symlink. Nothing was changed.")
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing {path}: it exists and is not a directory. "
+                      f"Nothing was changed.")
+    found_mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == gg.ROOT_UID and legacy_mode is not None and found_mode == legacy_mode:
+        os.chmod(path, mode)
+        return
+    if info.st_uid != gg.ROOT_UID or found_mode != mode:
+        raise Refused(
+            f"refusing {path}: it already exists with owner={info.st_uid} "
+            f"mode={oct(found_mode)}, not owner={gg.ROOT_UID} mode={oct(mode)}. "
+            f"Resolve by hand. Nothing was changed.")
+
+
+def ensure_root_only_prefix_entity_dir(path: str, uid: int, gid: int, mode: int, *,
+                                      chown=os.chown, chmod=os.chmod) -> None:
+    """Create `path`, owned by `uid:gid` at `mode`. Never follows a symlink
+    there. Shared by `ensure_run_register_socket_dir` and
+    `ensure_gateway_spend_entity_dir` (CQ-173), which differ only in the
+    path, the owner and the group. Idempotent: left alone when it already
+    carries exactly this owner, group and mode; refused, naming it, rather
+    than corrected, when it differs — the same caution
+    `bin/migrate-orient-account`'s own `ensure_document_socket_dir` already
+    gives the document service's socket directory. `chown` and `chmod` are
+    taken as parameters only so a test can record what this would set
+    without being root: a non-root chmod silently drops the setgid bit
+    unless the process already belongs to the target group, which only
+    `chown` (root alone can give any uid/gid) would arrange for real."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        os.mkdir(path, 0o750)
+        chown(path, uid, gid)
+        chmod(path, mode)  # mkdir's own mode cannot set the setgid bit
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused(f"refusing {path}: it is a symlink. Nothing was changed.")
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing {path}: it exists and is not a directory. Nothing was changed.")
+    actual = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    wanted = (uid, gid, mode)
+    if actual != wanted:
+        raise Refused(
+            f"refusing {path}: it already exists with owner={info.st_uid} group={info.st_gid} "
+            f"mode={oct(stat.S_IMODE(info.st_mode))}, not owner={uid} group={gid} "
+            f"mode={oct(mode)}. Resolve by hand. Nothing was changed.")
+
+
+def ensure_run_register_prefix() -> None:
+    ensure_root_only_prefix(RUN_REGISTER_PREFIX)
+
+
+def ensure_run_register_socket_dir(entity: str, uid: int, gid: int, *,
+                                   chown=os.chown, chmod=os.chmod) -> None:
+    """Create `{RUN_REGISTER_PREFIX}/{entity}`, owned by `uid:gid` — that
+    entity's own agents account and the Library's own primary group — mode
+    2750 (point 2). The socket itself, `RUN_REGISTER_SOCKET_NAME`, is
+    agent-platform's own run-register-api's to create inside it; this
+    never looks for it."""
+    ensure_root_only_prefix_entity_dir(run_register_socket_dir(entity), uid, gid,
+                                       RUN_REGISTER_SOCKET_DIR_MODE, chown=chown, chmod=chmod)
+
+
+def ensure_root_owned_ancestors(path: str) -> None:
+    """Create every missing directory between `path` and its nearest
+    existing ancestor, each root-owned mode 0755 — the same rung
+    `ensure_root_only_prefix` already climbs for RUN_REGISTER_PREFIX's own
+    missing /var/db on Linux, generalized to more than one missing level:
+    a clean macOS 26 install has nothing under /usr/local until something
+    first writes there, so RUN_REGISTER_MAP_DIR's own /usr/local/etc can be
+    missing along with /usr/local itself. The nearest existing ancestor —
+    `path`'s own parent directory itself, when that already exists — is
+    checked the same way `ensure_run_register_map_dir` already checks
+    RUN_REGISTER_MAP_DIR itself: refused, naming it, when it is a symlink,
+    not a directory, or not root's. Never creates or touches `path` itself."""
+    parent = os.path.dirname(path)
+    missing = []
+    while not os.path.lexists(parent):
+        missing.append(parent)
+        above = os.path.dirname(parent)
+        if above == parent:
+            break
+        parent = above
+    info = os.lstat(parent)
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused(f"refusing {parent}: it is a symlink. Nothing was changed.")
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing {parent}: it exists and is not a directory. Nothing was changed.")
+    if info.st_uid != gg.ROOT_UID:
+        raise Refused(f"refusing {parent}: it is not root-owned (owner uid {info.st_uid}). "
+                      f"Nothing was changed.")
+    for directory in reversed(missing):
+        os.mkdir(directory, 0o755)
+        os.chown(directory, gg.ROOT_UID, gg.ROOT_GID)
+        os.chmod(directory, 0o755)
+
+
+def ensure_run_register_map_dir() -> None:
+    """Create RUN_REGISTER_MAP_DIR, root-owned, mode 0755 — an ordinary,
+    listable config directory; `bin/builder-install`'s own co-launch file
+    already lives there, at the same owner and mode. Every missing parent
+    (RUN_REGISTER_MAP_DIR's own /usr/local/etc, on a clean macOS 26 install
+    with nothing yet under /usr/local) is made first (`ensure_root_owned_ancestors`).
+    Refused, naming it, when RUN_REGISTER_MAP_DIR itself, or an existing
+    parent found along the way, is a symlink, not a directory, or not
+    root's."""
+    path = RUN_REGISTER_MAP_DIR
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        ensure_root_owned_ancestors(path)
+        os.mkdir(path, 0o755)
+        os.chown(path, gg.ROOT_UID, gg.ROOT_GID)
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused(f"refusing {path}: it is a symlink. Nothing was changed.")
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing {path}: it exists and is not a directory. Nothing was changed.")
+    if info.st_uid != gg.ROOT_UID:
+        raise Refused(f"refusing {path}: it is not root-owned (owner uid {info.st_uid}). "
+                      f"Nothing was changed.")
+
+
+def run_register_map(entities: list[str], remote_run_registers: dict | None = None) -> dict:
+    """The run-register-sockets.json map's own content (point 3): one entry
+    per entity, naming its own agents account and either the absolute path
+    of the socket inside the directory `ensure_run_register_socket_dir`
+    makes for it, or, for an entity `remote_run_registers` names, the
+    `remote` object the Library dials over mutual TLS instead. `port`
+    appears in a `remote` object only when it was given."""
+    remote_run_registers = remote_run_registers or {}
+    rows = {}
+    for entity, (agents, _reviewers) in zip(entities, ae.account_pairs(entities)):
+        row = {"agents_account": agents}
+        remote = remote_run_registers.get(entity)
+        if remote is not None:
+            entry = {"host": remote["host"], "machine": remote["machine"]}
+            if "port" in remote:
+                entry["port"] = remote["port"]
+            row["remote"] = entry
+        else:
+            row["socket"] = os.path.join(run_register_socket_dir(entity), RUN_REGISTER_SOCKET_NAME)
+        rows[entity] = row
+    return {"schema_version": 1, "entities": rows}
+
+
+def write_run_register_map(entities: list[str], library_gid: int,
+                           remote_run_registers: dict | None = None) -> None:
+    """Write RUN_REGISTER_MAP_DIR/RUN_REGISTER_MAP_NAME atomically: a temp
+    file in the same directory, then a rename over the live path (point 3).
+    Owned by root, group `library_gid`, mode 0640. Never follows a symlink
+    at the directory (checked here) or at the live path (`write_atomic`'s
+    own O_NOFOLLOW on the temp name, and `os.replace`, which retargets the
+    live name rather than writing through whatever it may point at)."""
+    directory = RUN_REGISTER_MAP_DIR
+    if os.path.islink(directory):
+        raise Refused(f"refusing {directory}: it is a symlink. Nothing was changed.")
+    live = run_register_map_path()
+    if os.path.lexists(live) and stat.S_ISLNK(os.lstat(live).st_mode):
+        raise Refused(f"refusing {live}: it is a symlink. Nothing was changed.")
+    data = (json.dumps(run_register_map(entities, remote_run_registers), indent=2,
+                       sort_keys=True) + "\n").encode("utf-8")
+    write_atomic(live, data, RUN_REGISTER_MAP_MODE, gid=library_gid)
+
+
+def ensure_run_register_sockets(cfg: dict, *, chown=os.chown, chmod=os.chmod) -> None:
+    """Root's own half of the per-entity run register (points 1-3): one
+    socket directory under RUN_REGISTER_PREFIX per entity `cfg["entities"]`
+    names, owned by that entity's own agents account, and the map naming
+    each. Called from `finish_three`, `install_two` and from
+    `restore_previous`, every caller having already set `cfg["entities"]`
+    (`["default"]` on shape two, which never splits further) and
+    `cfg["library_account"]` by the time this runs. `chown` and `chmod` are
+    threaded to `ensure_run_register_socket_dir` alone, so a test can record
+    the per-entity owner and mode this would set without being root; the
+    map's own group (real, never another account's uid) is set through the
+    ordinary `write_atomic`."""
+    entities = cfg["entities"]
+    remote_run_registers = cfg.get(REMOTE_RUN_REGISTERS_KEY) or {}
+    if cfg.get(SERVED_RUN_REGISTERS_KEY):
+        ensure_served_run_register_keys(cfg)
+    _library_uid, library_gid = account_uid_gid(cfg, cfg["library_account"])
+    if any(entity not in remote_run_registers for entity in entities):
+        ensure_run_register_prefix()
+    for entity, (agents, _reviewers) in zip(entities, ae.account_pairs(entities)):
+        if entity in remote_run_registers:
+            continue
+        uid, _agents_gid = account_uid_gid(cfg, agents)
+        ensure_run_register_socket_dir(entity, uid, library_gid, chown=chown, chmod=chmod)
+    ensure_run_register_map_dir()
+    write_run_register_map(entities, library_gid, remote_run_registers)
+
+
+# One gateway-spend-api socket directory per entity (CQ-173), root-made
+# under GATEWAY_SPEND_PREFIX: owned by the Bosun's own account, which runs
+# every entity's gateway-spend-api daemon, group that entity's own agents
+# account's own primary group — the opposite pairing from the run register
+# above, so that entity's own agents processes can reach the socket the
+# Bosun's daemon binds there by group membership alone, never by owning
+# any of it. No map file: agent-platform's client already dials the fixed
+# path GATEWAY_SPEND_PREFIX/<entity>/GATEWAY_SPEND_SOCKET_NAME.
+#
+# Mode 0755, not the run register's own 0711 (CQ-175): agent-platform's
+# gateway-spend-api walks every component of that path, including this
+# prefix, with os.open(..., O_DIRECTORY | O_NOFOLLOW), which needs it
+# readable for the Bosun's own account, not just resolvable — the run
+# register's own services never walk this way, and run as the entity's
+# agents account, which this prefix does not need to let in at all. 0755
+# still lets every account list only the entity names underneath, and
+# nothing else, since each entity's own directory below stays root-made,
+# group that entity's agents account, mode 2750.
+GATEWAY_SPEND_PREFIX = "/var/db/convivy-gateway-spend"
+GATEWAY_SPEND_PREFIX_MODE = 0o755
+GATEWAY_SPEND_PREFIX_LEGACY_MODE = 0o711  # every install before this fix made it at the run register's own mode
+GATEWAY_SPEND_SOCKET_NAME = "spend.sock"
+GATEWAY_SPEND_DIR_MODE = 0o2750
+
+
+def gateway_spend_entity_dir(entity: str) -> str:
+    return os.path.join(GATEWAY_SPEND_PREFIX, entity)
+
+
+def ensure_gateway_spend_prefix() -> None:
+    ensure_root_only_prefix(GATEWAY_SPEND_PREFIX, GATEWAY_SPEND_PREFIX_MODE,
+                           legacy_mode=GATEWAY_SPEND_PREFIX_LEGACY_MODE)
+
+
+def ensure_gateway_spend_entity_dir(entity: str, bosun_uid: int, agents_gid: int, *,
+                                    chown=os.chown, chmod=os.chmod) -> None:
+    """Create `{GATEWAY_SPEND_PREFIX}/{entity}`, owned by the Bosun's own
+    account, group that entity's own agents account's own primary group,
+    mode 2750. The socket itself, `GATEWAY_SPEND_SOCKET_NAME`, is
+    agent-platform's own gateway-spend-api's to create inside it; this
+    never looks for it."""
+    ensure_root_only_prefix_entity_dir(gateway_spend_entity_dir(entity), bosun_uid, agents_gid,
+                                       GATEWAY_SPEND_DIR_MODE, chown=chown, chmod=chmod)
+
+
+def ensure_gateway_spend_dirs(cfg: dict, *, chown=os.chown, chmod=os.chmod) -> None:
+    """Root's own half of the per-entity gateway-spend socket directories
+    (CQ-173, point 1): one directory under GATEWAY_SPEND_PREFIX per entity
+    `cfg["entities"]` names. Called directly from `restore_previous` and
+    `ensure_service_sockets_mode`, and through
+    `ensure_gateway_spend_dirs_once_bosun_exists` from `finish_three` and
+    `install_two` (CQ-175: those two may run before the Bosun's own account
+    exists). Every caller having already set `cfg["entities"]` and
+    `cfg["bosun_account"]` by the time this runs, the same way each already
+    sets `cfg["library_account"]` for `ensure_run_register_sockets`."""
+    entities = cfg["entities"]
+    bosun_uid, _bosun_gid = account_uid_gid(cfg, cfg["bosun_account"])
+    ensure_gateway_spend_prefix()
+    for entity, (agents, _reviewers) in zip(entities, ae.account_pairs(entities)):
+        _agents_uid, agents_gid = account_uid_gid(cfg, agents)
+        ensure_gateway_spend_entity_dir(entity, bosun_uid, agents_gid, chown=chown, chmod=chmod)
+
+
+def ensure_gateway_spend_dirs_once_bosun_exists(cfg: dict) -> None:
+    """`ensure_gateway_spend_dirs`, skipped rather than refused while the
+    Bosun's own account does not exist yet (CQ-175): an update's own step 2
+    runs the new release's `install_two` or `finish_three` before
+    `builder-update`'s own `ensure_bosun_account` creates that account, and
+    `builder-update` always runs `--ensure-service-sockets`
+    (`ensure_service_sockets_mode`) afterward, once it exists, which makes
+    these directories then. A fresh install always has the account already,
+    since `provision-accounts` runs before `install-privileged`, so this
+    makes them exactly where `ensure_gateway_spend_dirs` itself would have.
+
+    Called in place of `cfg["bosun_account"] = bosun_account(cfg)` followed
+    by `ensure_gateway_spend_dirs(cfg)`; sets `cfg["bosun_account"]` itself,
+    only once the account is confirmed present."""
+    name = BOSUN_ACCOUNT_NAMES["macos" if platform_mod.system() == "Darwin" else "linux"]
+    try:
+        home_of(cfg, name)
+    except Refused:
+        return
+    cfg["bosun_account"] = name
+    ensure_gateway_spend_dirs(cfg)
+
+
+# --------------------------------------------------------------------------
+# Each entity's and each moved crew's Claude-subscription slot,
+# under etc/claude-subs, rendered through the shared `claude_subs` module so
+# `sudo builder-claude-sub` and this program can never disagree about what
+# is there. Called from the same four places `ensure_run_register_sockets`
+# already is — `install_two`, `finish_three`, `restore_previous` and
+# `ensure_service_sockets_mode` — every caller having already set
+# `cfg["entities"]` by the time this runs.
+# --------------------------------------------------------------------------
+
+def claude_subs_roles(shape: str) -> tuple[str, ...]:
+    """The roles this shape's own accounts give a Claude-subscription slot:
+    `agents` alone on shape two, which has no `reviewers` account at all;
+    both on shape three."""
+    return ("agents", "reviewers") if shape == "three" else ("agents",)
+
+
+def claude_subs_account_gid(cfg: dict, entities: list[str]):
+    """`claude_subs.render_all`'s own `account_gid(role, entity)`, resolved
+    through `account_uid_gid` so a test's `account_ids` fixture reaches this
+    the same way it already reaches `ensure_run_register_sockets`."""
+    pairs = dict(zip(entities, ae.account_pairs(entities)))
+
+    def account_gid(role: str, entity: str) -> int:
+        agents_name, reviewers_name = pairs[entity]
+        _uid, gid = account_uid_gid(cfg, agents_name if role == "agents" else reviewers_name)
+        return gid
+
+    return account_gid
+
+
+def ensure_backup_settings_dir(prefix: str) -> None:
+    """The root-owned settings directory: mode 0755 so each
+    set's own account can still read what it backs up to, even though only
+    root may write it. The settings file and public key themselves are
+    written later, by `builder-backup key`/`set`, never by this installer."""
+    make_dir(os.path.join(prefix, BACKUP_SETTINGS_SUBDIR), 0o755)
+
+
+# Named for parity with `payload/bin/builder-backup`'s own `ADMINISTERED_RELEASE_NAME`, which
+# resolves this exact filename under `prefix` when `builder-root` cannot answer -- true for
+# root, which must never execute it, and for every service account, which has neither the
+# command nor an agents account's own Builder root in reach. The shipwright tree `extract`
+# makes is a `git archive` of this repository at one commit and carries no `release.json` of
+# its own (`bin/builder-install`'s own comment beside that file: it ships beside a release
+# CHECKOUT's `bin/`), so this is the only copy either account can read.
+BACKUP_VERSION_NAME = "release.json"
+
+
+def backup_version_payload(tag: str) -> bytes:
+    """`{"version": "<semver>"}`, from a release tag `v<semver>`, for the file
+    `stage_backup_version`/`write_backup_version` place."""
+    version = tag[1:] if tag.startswith("v") else tag
+    return (json.dumps({"version": version}) + "\n").encode("utf-8")
+
+
+def stage_backup_version(plan: Plan, prefix: str, tag: str | None) -> None:
+    """The root-owned, world-readable copy of the release version, staged beside the backup
+    tool itself. `tag` is `None` on the token path, which records no tag (`finish_three`'s own
+    docstring): that install has no release checkout's own `release.json` for the
+    single-account path to read either, so this places nothing, and `builder-backup` refuses
+    exactly as it always has there."""
+    if tag is None:
+        return
+    stage_file(plan, os.path.join(prefix, BACKUP_VERSION_NAME), backup_version_payload(tag), 0o644)
+
+
+def write_backup_version(prefix: str, tag: str | None) -> None:
+    """`stage_backup_version`'s own write, outside a `Plan`: `install_two`'s own direct path,
+    and `ensure_backup_tool`'s update path."""
+    if tag is None:
+        return
+    write_atomic(os.path.join(prefix, BACKUP_VERSION_NAME), backup_version_payload(tag), 0o644)
+
+
+def stage_backup_tool(plan: Plan, sw_tree: str, libexec: str) -> None:
+    """`builder-backup`'s off-site commands, staged with the `builder_backup`
+    library directly beside it, the same way `stage_claude_sub_tool` places
+    its own pair. Placed on both shapes."""
+    stage_file(plan, os.path.join(libexec, "builder-backup"),
+               read_tree_file(sw_tree, BACKUP_TOOL), 0o755)
+    lib_dir = os.path.join(libexec, "builder_backup")
+    make_dir(lib_dir, 0o755)
+    for name in BACKUP_LIB_FILES:
+        stage_file(plan, os.path.join(lib_dir, name),
+                   read_tree_file(sw_tree, f"payload/lib/builder_backup/{name}"), 0o644)
+    print(f"builder-backup: shipwright@{RUN_SHA} {BACKUP_TOOL} -> libexec/builder-backup, "
+          f"with builder_backup beside it")
+
+
+def ensure_backup_tool(prefix: str) -> None:
+    """Place `libexec/builder-backup` and `libexec/builder_backup/`, read
+    from this running copy's own tree (`HERE`'s parent), never a fetched
+    `sw_tree` — `ensure_claude_sub_tool`'s own reasoning: step 2 of an
+    update runs the OLD release's `install-privileged`, which does not know
+    this command, so the first update to a release that adds it is placed
+    only here, by the NEW release's own `install-privileged
+    --ensure-service-sockets`."""
+    libexec = os.path.join(prefix, "libexec")
+    make_dir(libexec, 0o755)
+    tree = str(HERE.parent)
+    write_atomic(os.path.join(libexec, "builder-backup"),
+                read_tree_file(tree, BACKUP_TOOL), 0o755)
+    lib_dir = os.path.join(libexec, "builder_backup")
+    make_dir(lib_dir, 0o755)
+    for name in BACKUP_LIB_FILES:
+        write_atomic(os.path.join(lib_dir, name),
+                    read_tree_file(tree, f"payload/lib/builder_backup/{name}"), 0o644)
+    ensure_backup_settings_dir(prefix)
+    records = (read_beneath(prefix, ("src", "installed"), one_name=True) or b"").decode("utf-8")
+    write_backup_version(prefix, latest_recorded_tag(records))
+
+
+# --- the root sizer and the root-owned path list (E17 slice S7; build plan
+# section 2 point 2) -----------------------------------------------------
+
+# The one stdlib-only file the sizer runs, copied from agent-platform's own
+# tree at the commit this install recorded (agent-platform's own
+# `bin/install-host-health-sizer` reads a git ref the same way; this
+# implements that script's own contract rather than calling it, since this
+# installer already holds an extracted tree, never a git checkout with a
+# ref to read).
+HOST_HEALTH_SIZER_SOURCE = "lib/agent-platform/host_health_sizing.py"
+HOST_HEALTH_SIZER_NAME = "host-health-sizer.py"
+HOST_HEALTH_ETC_SUBDIR = os.path.join("etc", "host-health")
+HOST_HEALTH_ROOT_PATHS_NAME = "root-paths.json"
+# Not under `prefix`: the sizer's own output lives at the OS convention for
+# a daemon's local database, the same way agent-platform's own
+# `install-host-health-sizer --var-dir` defaults it.
+HOST_HEALTH_VAR_DIR = "/var/db/builder/host-health"
+
+
+def _crews_root(home: str) -> str:
+    """The account whose home is `home`'s own `CREWS_ROOT`
+    (`builder_root.configured_raw`'s own key), read directly — a read never
+    needs the account's own privilege the way a write does, since nothing
+    here is created for another account to later replace. Falls back to
+    `<home>/builder`, `builder_root.fallback_for`'s own default, when the
+    account has never set one.
+
+    **ONLY A VALUE INSIDE `home` IS USED.** The account writes this file
+    itself, and the path list built from it is root's, sized every ten
+    minutes into a file every account can read. A value that does not
+    collapse (`os.path.normpath`) to `home` or a path below it falls back to
+    the default, so one entity's agents cannot have root size and publish
+    another account's folders. The sizer opens each component with
+    `O_NOFOLLOW`, so a link planted below `home` is refused there."""
+    path = os.path.join(home, ".config", "convivy", "session-agent.env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        m = re.match(r"^\s*CREWS_ROOT\s*=\s*(.*?)\s*$", line)
+        if m:
+            value = m.group(1).strip().strip("\"'")
+            if value:
+                normalized = os.path.normpath(value)
+                home_norm = os.path.normpath(home)
+                if os.path.isabs(normalized) and (
+                        normalized == home_norm or normalized.startswith(home_norm + os.sep)):
+                    return normalized
+                break
+    return os.path.join(home, "builder")
+
+
+def _host_health_account_entries(prefix_name: str, home: str, uid: int) -> list[dict]:
+    """The five stores `payload/bin/host-health-config` would write into
+    ITS OWN store list, named here with `prefix_name` and listed in the
+    ROOT-OWNED path list instead — for an account whose stores the
+    collector's own account (a different one) cannot read."""
+    root = _crews_root(home)
+    state = os.path.join(home, ".local", "state")
+    return [
+        {"name": f"{prefix_name}-run-records", "path": os.path.join(root, "agent-runs")},
+        {"name": f"{prefix_name}-worktrees", "path": os.path.join(root, "worktrees")},
+        {"name": f"{prefix_name}-test-temp",
+         "path": f"/private/tmp/claude-{uid}/pytest-of-{prefix_name}"},
+        {"name": f"{prefix_name}-pre-deploy-backups", "path": os.path.join(state, "builder-update")},
+        {"name": f"{prefix_name}-builder-backup", "path": os.path.join(state, "builder-backup")},
+    ]
+
+
+def host_health_root_paths(cfg: dict) -> dict:
+    """The root-owned path list (section 2.4): every OTHER entity's own
+    agents account — the first entity's is already in its own store list,
+    written by `payload/bin/host-health-config`, never here — and the
+    Library's and Orient's own local `builder-backup` destinations, each
+    under their own account's home. Entries use each account's own real
+    (uid, name), read through `account_uid_gid`/`home_of` so a test's
+    `account_ids`/`homes` fixture reaches this the way it reaches every
+    other account lookup in this file.
+
+    **AN ACCOUNT THIS CANNOT RESOLVE IS LEFT OUT, NEVER A REFUSAL.** This
+    writes monitoring metadata alone, never anything the account itself
+    reads, so a provisioning gap here is a thinner root-owned path list,
+    not a failed install over a file nothing yet depends on — `home_of`
+    raises `Refused` naming `provision-accounts` as the fix, which is
+    exactly what install-privileged itself already refuses on elsewhere
+    for every account this install genuinely needs."""
+    entities = cfg["entities"]
+    paths: list[dict] = []
+    for entity in entities[1:]:
+        name = f"{entity}-agents"
+        try:
+            uid, _gid = account_uid_gid(cfg, name)
+            home = home_of(cfg, name)
+        except Refused:
+            continue
+        paths += _host_health_account_entries(name, home, uid)
+    orient_name = ORIENT_ACCOUNT_NAMES["macos" if platform_mod.system() == "Darwin" else "linux"]
+    for account_name, label in ((library_account(cfg), "library"), (orient_name, "orient")):
+        try:
+            home = home_of(cfg, account_name)
+        except Refused:
+            continue
+        paths.append({"name": f"{label}-builder-backup",
+                      "path": os.path.join(home, ".local", "state", "builder-backup")})
+    return {"schema_version": 1, "paths": paths}
+
+
+def make_host_health_var_dir() -> None:
+    """`/var/db/builder/host-health`, the sizer's own output directory
+    (section 2.1's table), created level by level: `make_dir` makes only
+    one, and this sits outside `prefix` entirely, under the OS convention
+    for a daemon's local database rather than under Builder's own root, so
+    nothing else is guaranteed to have made `/var/db/builder` first.
+    `/var/db` itself is a standard macOS directory, already there."""
+    make_dir(os.path.dirname(HOST_HEALTH_VAR_DIR), 0o755)
+    make_dir(HOST_HEALTH_VAR_DIR, 0o755)
+
+
+def stage_host_health_sizer(plan: Plan, ap_tree: str, ap_sha: str, prefix: str, cfg: dict) -> None:
+    """The root sizer's own code (root:wheel, 0555), under `libexec/`, and
+    the root-owned path list (root:wheel, 0644) under `etc/host-health/`
+    (section 2.4) — staged, like every other file this program places,
+    beside its live path until `plan.swap()`. Used by every path that
+    stages from a fetched `ap_tree`: a fresh three-account install
+    (`stage_all`) and a restore on either shape (`stage_restore_two`,
+    `stage_restore_three`).
+
+    **THE PATH LIST IS NEVER REWRITTEN ONCE IT EXISTS** (section 2.4: "An
+    update rewrites nothing in it; the operator edits it with sudo"):
+    checked here, rather than left to the caller, so a restore — which
+    reinstalls the sizer's own code from the tree it is rolling back to,
+    exactly as it reinstalls model-provider and the library — never
+    disturbs a path list the operator may since have edited by hand."""
+    libexec = os.path.join(prefix, "libexec")
+    make_dir(libexec, 0o755)
+    stage_file(plan, os.path.join(libexec, HOST_HEALTH_SIZER_NAME),
+               read_tree_file(ap_tree, HOST_HEALTH_SIZER_SOURCE), 0o555)
+    etc_dir = os.path.join(prefix, HOST_HEALTH_ETC_SUBDIR)
+    make_dir(etc_dir, 0o755)
+    make_host_health_var_dir()
+    paths_file = os.path.join(etc_dir, HOST_HEALTH_ROOT_PATHS_NAME)
+    if not os.path.lexists(paths_file):
+        paths = json.dumps(host_health_root_paths(cfg)).encode("utf-8")
+        stage_file(plan, paths_file, paths, 0o644)
+    print(f"host-health sizer: agent-platform@{ap_sha} {HOST_HEALTH_SIZER_SOURCE} -> "
+          f"libexec/{HOST_HEALTH_SIZER_NAME}, with the root-owned path list at "
+          f"{HOST_HEALTH_ETC_SUBDIR}/{HOST_HEALTH_ROOT_PATHS_NAME}")
+
+
+def write_host_health_root_from_tree(prefix: str, cfg: dict, source_tree: str) -> None:
+    """The sizer's own code (root:wheel, 0555) and the root-owned path list
+    (root:wheel, 0644), written directly (never through a `Plan`) from
+    `source_tree`'s own `lib/agent-platform/host_health_sizing.py`.
+
+    **NEVER REWRITES AN EXISTING ROOT-OWNED PATH LIST** (section 2.4): a
+    first-ever write, when none exists yet, carries every other entity's
+    stores and the Library's and Orient's own, exactly as
+    `stage_host_health_sizer` would; after that, this only re-copies the
+    sizer's own code (a plain upgrade, never a configuration an operator
+    could have edited) and leaves the path list exactly as it is."""
+    libexec = os.path.join(prefix, "libexec")
+    make_dir(libexec, 0o755)
+    write_atomic(os.path.join(libexec, HOST_HEALTH_SIZER_NAME),
+                read_tree_file(source_tree, HOST_HEALTH_SIZER_SOURCE), 0o555)
+    etc_dir = os.path.join(prefix, HOST_HEALTH_ETC_SUBDIR)
+    make_dir(etc_dir, 0o755)
+    make_host_health_var_dir()
+    paths_file = os.path.join(etc_dir, HOST_HEALTH_ROOT_PATHS_NAME)
+    if not os.path.lexists(paths_file):
+        paths = json.dumps(host_health_root_paths(cfg)).encode("utf-8")
+        write_atomic(paths_file, paths, 0o644)
+
+
+def ensure_host_health_root(prefix: str, cfg: dict) -> None:
+    """`--ensure-service-sockets`'s own retrofit, for an install that
+    predates this slice: `ensure_backup_tool`'s own reasoning, step 2 of an
+    update runs the OLD release's `install-privileged`, which does not know
+    this file, so the first update to a release that adds it is placed
+    only here, by the NEW release's own `install-privileged
+    --ensure-service-sockets`.
+
+    **READS THE ROOT-OWNED LIBRARY MIRROR AT `{prefix}/lib/agent-platform`,
+    NEVER THIS RUNNING COPY'S OWN TREE.** That mirror is shipwright's
+    install, but the sizer's source is agent-platform's own
+    `host_health_sizing.py`, which no shipwright checkout carries. The
+    three-account shape keeps that mirror current on every run
+    (`stage_library`); the two-account shape carries none at all
+    (`stage_restore_two`'s own docstring: "no root-owned library mirror"),
+    because `install_two` re-fetches `ap_tree` and calls
+    `write_host_health_root_from_tree` with it directly on every run,
+    update included, so by the time this retrofit runs the file is already
+    current and this is a no-op for that shape."""
+    mirror = os.path.join(prefix, HOST_HEALTH_SIZER_SOURCE)
+    if not os.path.isfile(mirror):
+        return
+    write_host_health_root_from_tree(prefix, cfg, prefix)
+
+
+def ensure_claude_sub_tool(prefix: str) -> None:
+    """Place `libexec/builder-claude-sub` and its two sibling modules,
+    read from this running copy's own tree (`HERE`'s parent), never a
+    fetched `sw_tree`: step 2 of an update runs the OLD release's
+    `install-privileged`, which does not know this command, so the first
+    update to a release that adds it is placed only here, by the NEW
+    release's own `install-privileged --ensure-service-sockets`."""
+    libexec = os.path.join(prefix, "libexec")
+    make_dir(libexec, 0o755)
+    tree = str(HERE.parent)
+    write_atomic(os.path.join(libexec, "builder-claude-sub"),
+                read_tree_file(tree, "bin/builder-claude-sub"), 0o755)
+    write_atomic(os.path.join(libexec, "claude_subs.py"),
+                read_tree_file(tree, "bin/claude_subs.py"), 0o644)
+    write_atomic(os.path.join(libexec, "account_entities.py"),
+                read_tree_file(tree, "bin/account_entities.py"), 0o644)
+
+
+def ensure_claude_subs(cfg: dict) -> None:
+    """Root's own half of the Claude-subscription slots: a one-time
+    migration of the old reviewers Claude-token slot into the subscription
+    named after its entity, then a full re-render of every copy under
+    `etc/claude-subs` through `claude_subs.render_all`, which renders the
+    steward's own slot (platform decision 0121) in the same call when the
+    install names a steward account, assigned to its own `share_from`'s
+    subscription, and skips it otherwise. The slot's group is the named
+    steward's own primary gid on the three-account shape, where the steward
+    is a dedicated service account with its own same-named group; on the
+    two-account shape, where the steward is that shape's own operator, it
+    is instead the single entity's `agents` account's own gid, so the slot
+    is never owned by `staff`, the group every local human account shares.
+
+    **THE OLD SLOT STAYS A REAL FILE, because the review launcher still
+    reads it.** `claude_subs.render_all` itself keeps it mirrored with
+    whatever it renders for the reviewers role (`old_reviewers_slot_rel`),
+    so an assignment already moves today's reviews — the same path
+    `claude_slot_rel` below names, checked to agree with it in
+    `tools/test_install_privileged.py`. On the first install or update
+    that finds a token in the old slot and no token yet in the
+    subscription named after the entity, this copies the old slot's bytes
+    into that subscription first — read as "empty" exactly as a missing
+    slot is, by `claude_subs.sub_state`."""
+    prefix = cfg["prefix"]
+    entities = cfg["entities"]
+    roles = claude_subs_roles(cfg["shape"])
+    account_gid = claude_subs_account_gid(cfg, entities)
+
+    cs.ROOT_UID, cs.ROOT_GID = gg.ROOT_UID, gg.ROOT_GID
+    cs.ensure_etc_passthrough(prefix)
+
+    if "reviewers" in roles:
+        for entity in entities:
+            old_bytes = gg.read_slot(os.path.join(prefix, claude_slot_rel(entity, entities)))
+            if old_bytes and not cs.read_file(cs.sub_token_path(prefix, entity), require_mode=0o600):
+                cs.write_atomic(cs.sub_token_path(prefix, entity), old_bytes, 0o600)
+
+    steward = cfg.get("steward")
+    steward_arg = None
+    if steward is not None:
+        if cfg["shape"] == "two":
+            # The two-account shape's steward is that shape's own operator
+            # (platform decision 0121's two-account case), who has no
+            # dedicated group of their own: `staff`, the primary group every
+            # local human account shares, must never own this token. Root's
+            # Individuator client reads the steward's slot while running as
+            # that same operator, through the `agents` group every local
+            # human account on this shape also belongs to, so the slot takes
+            # that group's gid instead, the one the single entity's own
+            # agents copy already renders with.
+            gid = account_uid_gid(cfg, ae.account_pairs(entities)[0][0])[1]
+        else:
+            gid = account_uid_gid(cfg, steward["account"])[1]
+        steward_arg = (steward["share_from"], gid)
+
+    cs.render_all(prefix, entities, roles, account_gid, steward=steward_arg)
 
 
 def consent(mode: str) -> bool:
@@ -751,30 +2852,46 @@ def consent(mode: str) -> bool:
 
 
 def stage_instructions(cfg: dict, args, sw_tree: str, rv: str, plan: Plan) -> None:
+    """The reviewers' one instruction file. Each entity's agents account may
+    hold its own edit of the shipped file; each edit that differs is shown in
+    entity order, and the first one accepted is taken. With one entity this
+    is the bare `agents` account alone, as before entities existed."""
     shipped = read_tree_file(sw_tree, INSTRUCTIONS)
-    home = home_of(cfg, ACCOUNT)
-    held = read_beneath(home, (".claude", "CLAUDE.md"), one_name=True)
     chosen = shipped
-    if held is not None and held != shipped:
+    for account, _reviewers in ae.account_pairs(cfg["entities"]):
+        home = home_of(cfg, account)
+        held = read_beneath(home, (".claude", "CLAUDE.md"), one_name=True)
+        if held is None or held == shipped:
+            continue
         held_path = printable(os.path.join(home, ".claude", "CLAUDE.md"))
-        print(f"the {ACCOUNT} account's {held_path} differs from the shipped {INSTRUCTIONS}:")
+        print(f"the {account} account's {held_path} differs from the shipped {INSTRUCTIONS}:")
         sys.stdout.write("".join(difflib.unified_diff(
             printable(shipped.decode("utf-8", "replace")).splitlines(keepends=True),
             printable(held.decode("utf-8", "replace")).splitlines(keepends=True),
             fromfile=f"shipped {INSTRUCTIONS}", tofile=held_path)))
         if consent(args.consent):
             chosen = held
-            print("reviewers/CLAUDE.md takes the account's edit.")
-        else:
-            print(f"reviewers/CLAUDE.md takes the shipped {INSTRUCTIONS}.")
+            print(f"reviewers/CLAUDE.md takes the {account} account's edit.")
+            break
+        print(f"reviewers/CLAUDE.md does not take the {account} account's edit.")
+    if chosen is shipped:
+        print(f"reviewers/CLAUDE.md takes the shipped {INSTRUCTIONS}.")
     stage_file(plan, os.path.join(rv, "CLAUDE.md"), chosen, 0o644)
 
 
 # The launcher, the sudo rule and the reviewers' tools.
 
 def stage_sudo_rule(cfg: dict, sw_tree: str, launcher: str, plan: Plan) -> None:
+    """One Defaults/rule pair per entity's agents account, plus one for the
+    steward's own account when the install names one (platform decision
+    0121: the steward gets the same single sudo rule each agents account
+    has), rendered by `account_entities.render_sudoers` so uninstall-builder's
+    own expected content can never drift from what this writes."""
     template = read_tree_file(sw_tree, SUDOERS_TEMPLATE).decode("utf-8")
-    text = template.replace("@LAUNCHER@", launcher).encode("utf-8")
+    agents_names = [pair[0] for pair in ae.account_pairs(cfg["entities"])]
+    if cfg.get("steward") is not None:
+        agents_names = [*agents_names, cfg["steward"]["account"]]
+    text = ae.render_sudoers(template, agents_names, launcher).encode("utf-8")
     sudoers = cfg["sudoers_dir"]
     staged = os.path.join(sudoers, f".{SUDOERS_NAME}.tmp-{token()}")
     write_atomic(staged, text, 0o440)
@@ -785,14 +2902,27 @@ def stage_sudo_rule(cfg: dict, sw_tree: str, launcher: str, plan: Plan) -> None:
         raise Refused(f"visudo refused the sudo rule, so nothing was placed: {tail(done.stderr + done.stdout)}")
 
 
+def venv_interpreter(cfg: dict) -> str:
+    """The interpreter the reviewers' venv is built on. An interpreter named in
+    fixtures.json wins outright. Otherwise, on Darwin, Homebrew's own python3 (the
+    default `cfg["interpreter"]` takes) may be a version with no wheel for the
+    reviewers' locked packages, so the venv is built on the pinned CPython
+    install_pinned_python places at <prefix>/python/<PYTHON_VERSION>/bin/python3
+    instead. Linux keeps `cfg["interpreter"]`."""
+    if not cfg["interpreter_from_fixture"] and platform_mod.system() == "Darwin":
+        return os.path.join(cfg["prefix"], "python", PYTHON_VERSION, "bin", "python3")
+    return cfg["interpreter"]
+
+
 def stage_venv(cfg: dict, ap_tree: str, rv: str, plan: Plan) -> None:
     lock = os.path.join(ap_tree, LOCK)
     staging = os.path.join(rv, f"venv.staging-{token()}")
     plan.stage(staging, os.path.join(rv, "venv"))
-    made = subprocess.run([cfg["interpreter"], "-I", "-m", "venv", staging], env=CLEAN_ENV,
+    made = subprocess.run([venv_interpreter(cfg), "-I", "-m", "venv", staging], env=CLEAN_ENV,
                           cwd="/", capture_output=True, check=False)
     if made.returncode:
-        raise Refused(f"could not create the reviewers' venv: {tail(made.stderr)}. "
+        # venv prints its "ensurepip is not available" refusal on stdout.
+        raise Refused(f"could not create the reviewers' venv: {tail(made.stderr or made.stdout)}. "
                       f"Nothing that is live was replaced.")
     pip_env = dict(CLEAN_ENV, PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
                    PIP_NO_CACHE_DIR="1", PIP_CONFIG_FILE=os.devnull)
@@ -802,19 +2932,26 @@ def stage_venv(cfg: dict, ap_tree: str, rv: str, plan: Plan) -> None:
         env=pip_env, cwd="/", capture_output=True, check=False)
     if pip.returncode:
         raise Refused(f"pip refused {LOCK} (a hash did not match, or a build failed): "
-                      f"{tail(pip.stderr + pip.stdout)}. Nothing that is live was replaced.")
+                      f"{tail(pip.stdout + pip.stderr)}. Nothing that is live was replaced.")
     own_tree(staging)
+
+
+def claude_pin(ap_tree: str) -> tuple[str, str]:
+    """The pinned Claude version and this platform's expected sha256, read from
+    `ap_tree`'s own PIN file."""
+    version, pins = parse_pin(read_tree_file(ap_tree, PIN).decode("utf-8"))
+    which = claude_platform()
+    if which not in pins:
+        raise Refused(f"the pin in {PIN} has no sha256 for {which}.")
+    return version, pins[which]
 
 
 def fetch_claude(cfg: dict, ap_tree: str) -> tuple[str, str]:
     """Download the pinned Claude binary as a scratch file that cannot run, check its hash, then run
     it once with --version. Returns the scratch path and the --version line. The caller stages the
     file; a refusal here removes it."""
-    version, pins = parse_pin(read_tree_file(ap_tree, PIN).decode("utf-8"))
+    version, expected = claude_pin(ap_tree)
     which = claude_platform()
-    if which not in pins:
-        raise Refused(f"the pin in {PIN} has no sha256 for {which}.")
-    expected = pins[which]
     scratch_dir = os.path.join(cfg["prefix"], "scratch")
     make_dir(scratch_dir, 0o700)
     url = f"{cfg['download_base'].rstrip('/')}/{version}/{which}/claude"
@@ -851,6 +2988,50 @@ def fetch_claude(cfg: dict, ap_tree: str) -> tuple[str, str]:
         raise Refused(f"the pinned binary did not report {version} as the first word of --version "
                       f"(exit {ran.returncode}). It was removed.")
     return scratch, text.strip()
+
+
+def usr_local_claude_path() -> str:
+    return os.path.join(USR_LOCAL_BIN, "claude")
+
+
+def check_usr_local_claude_target() -> None:
+    """Refuse, naming the path and what is wrong, when something already at
+    `usr_local_claude_path()` is not a plain file owned by root alone and writable
+    by no other account — a symlink there refuses too, rather than being written
+    through. Nothing to check, and nothing changed, when the path is absent."""
+    path = usr_local_claude_path()
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise Refused(f"{path} is a symlink; refusing to place the pinned Claude binary "
+                      f"through it. Nothing was changed.")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != gg.ROOT_UID or st.st_mode & 0o022:
+        raise Refused(f"{path} exists and is not a plain file owned by root alone "
+                      f"(owner uid {st.st_uid}, mode {stat.filemode(st.st_mode)}). "
+                      f"Nothing was changed.")
+
+
+def place_usr_local_claude(scratch: str, plan: Plan | None) -> None:
+    """Place the pinned, hash-checked Claude binary `scratch` holds (already verified by
+    `fetch_claude`) at `usr_local_claude_path()` too: owner root, mode 0755, through a
+    temporary file beside it so the live path never holds a partial write. With a `Plan`,
+    staged for its own later `swap()` (shape three, alongside the reviewers' own copy);
+    with none, written and swapped in immediately (shape two, which has no `Plan`).
+    Refuses, changing nothing, when `USR_LOCAL_BIN` is not safely root-owned, or
+    `check_usr_local_claude_target` refuses. A clean macOS 26 install has no /usr/local
+    at all, so every missing parent is made first, root-owned, after the nearest existing
+    one is checked (`ensure_root_owned_ancestors`)."""
+    if not os.path.lexists(USR_LOCAL_BIN):
+        ensure_root_owned_ancestors(USR_LOCAL_BIN)
+    make_dir(USR_LOCAL_BIN, 0o755)
+    check_usr_local_claude_target()
+    with open(scratch, "rb") as f:
+        data = f.read()
+    if plan is None:
+        write_atomic(usr_local_claude_path(), data, 0o755)
+    else:
+        stage_file(plan, usr_local_claude_path(), data, 0o755)
 
 
 # The pinned macOS Python (decision 3): a checksum-verified standalone CPython,
@@ -982,8 +3163,17 @@ def stage_reviewers(cfg: dict, args, ap_tree: str, sw_tree: str, plan: Plan) -> 
     stage_instructions(cfg, args, sw_tree, rv, plan)
     stage_venv(cfg, ap_tree, rv, plan)
     scratch, text = fetch_claude(cfg, ap_tree)
+    try:
+        place_usr_local_claude(scratch, plan)
+    except BaseException:
+        # plan.stage below takes the scratch file over; a refusal before it would
+        # otherwise leave the downloaded binary in scratch for good.
+        if os.path.lexists(scratch):
+            os.unlink(scratch)
+        raise
     plan.stage(scratch, os.path.join(rv, "claude"))
     print(f"reviewers: {text}")
+    print(f"claude: {usr_local_claude_path()}, {text}")
 
 
 # The updater and the handoff.
@@ -994,6 +3184,39 @@ def write_updater(prefix: str, interpreter: str, sha: str, shape: str) -> None:
             f"exec {' '.join(ENTRY_ARGV)} {shlex.quote(interpreter)} -I {shlex.quote(target)} "
             f"--shape {shape}\n")
     write_atomic(os.path.join(prefix, "libexec", "update-privileged"), text.encode("utf-8"), 0o755)
+    write_deploy_entry(prefix, interpreter, sha)
+    write_library_deploy_entry(prefix, interpreter, sha)
+
+
+def write_deploy_entry(prefix: str, interpreter: str, sha: str) -> None:
+    """`libexec/orient-deploy`, which execs this tree's `orient-deploy` under the
+    cleared environment. Written on every install, so the root job always runs
+    the newest tree's copy; the program itself does nothing unless install.json
+    turns the deploy step on. `SUDO_USER` alone is carried through, so a person's
+    `--accept` records who ran it."""
+    target = os.path.join(prefix, "src", f"shipwright@{sha}", "bin", "orient-deploy")
+    text = (f"#!/bin/sh\n"
+            f"exec {' '.join(ENTRY_ARGV)} \"SUDO_USER=${{SUDO_USER:-}}\" "
+            f"{shlex.quote(interpreter)} -I {shlex.quote(target)} \"$@\"\n")
+    write_atomic(os.path.join(prefix, DEPLOY_ENTRY), text.encode("utf-8"), 0o755)
+
+
+def write_library_deploy_entry(prefix: str, interpreter: str, sha: str) -> None:
+    """`libexec/library-deploy`, which execs this tree's `library-deploy` the
+    same way `write_deploy_entry` points `libexec/orient-deploy` at
+    `orient-deploy`: written on every install, so the root job always runs
+    the newest tree's copy, and the program itself does nothing unless
+    install.json turns the Library's deploy step on."""
+    target = os.path.join(prefix, "src", f"shipwright@{sha}", "bin", "library-deploy")
+    text = (f"#!/bin/sh\n"
+            f"exec {' '.join(ENTRY_ARGV)} \"SUDO_USER=${{SUDO_USER:-}}\" "
+            f"{shlex.quote(interpreter)} -I {shlex.quote(target)} \"$@\"\n")
+    write_atomic(os.path.join(prefix, LIBRARY_DEPLOY_ENTRY), text.encode("utf-8"), 0o755)
+
+
+def web_flow_keyring(sw_tree: str) -> bytes:
+    """The web-flow public key this tree ships, refused when it is missing."""
+    return read_tree_file(sw_tree, WEB_FLOW_SOURCE)
 
 
 def hand_off(cfg: dict, args, sw_tree: str, shas: dict[str, str], tag: str | None = None) -> int:
@@ -1011,16 +3234,85 @@ def hand_off(cfg: dict, args, sw_tree: str, shas: dict[str, str], tag: str | Non
     return subprocess.run(argv, cwd="/", check=False).returncode
 
 
+# Where a three-account job's logs go: `bin/stand-up-backend` passes this as
+# install-jobs' `--log-dir`. The directory is root's, but install-jobs'
+# `make_account_log` hands each file in it to the job's account by descriptor,
+# so the account can write its own log and cannot create, rename or re-point an
+# entry. Those files are the only paths under the prefix that another account
+# owns by design.
+LOG_DIR = os.path.join("var", "log")
+
+# Where Orient's socket directory lives, relative to the prefix, and the exact
+# mode it must carry: `bin/provision-accounts` creates {prefix}/run/orient
+# itself, owned by Orient's own account, group ORIENT_TUNNEL_GROUP, mode
+# 0o750. ORIENT_SOCKET_DIR_MODE is duplicated from provision-accounts' own
+# constant of the same name the way ORIENT_ACCOUNT_NAMES above is:
+# tools/test_install_privileged.py checks that it agrees too.
+ORIENT_SOCKET_DIR = os.path.join("run", "orient")
+ORIENT_SOCKET_DIR_MODE = 0o750
+
+
 def verify_ownership(prefix: str) -> list[str]:
-    """Every path under the prefix owned by root with no group or other write bit."""
+    """Every path under the prefix owned by root with no group or other write bit,
+    except the job logs directly inside {prefix}/var/log, and {prefix}/run/orient
+    itself.
+
+    **A JOB'S LOG FILE BELONGS TO ITS ACCOUNT.** Without this exception every run
+    after the jobs first started refused here, on the agents-owned logs install-jobs
+    had made, so neither an update nor a rerun of the privileged half could ever
+    finish (Debian upgrade rehearsal, 2026-11-15). Root never executes or trusts a
+    log. The exception covers only a regular file with one link and no group or
+    other write bit, directly in that directory; the directory itself, anything
+    nested in it and anything else under the prefix must still be root's.
+
+    **ORIENT'S SOCKET DIRECTORY BELONGS TO ORIENT.** Without this exception every
+    three-account install, and every update's privileged step, refused here on
+    {prefix}/run/orient, the socket directory bin/provision-accounts creates and
+    owns as Orient on purpose (Debian rehearsal, 2026-11-19). The exception
+    covers only that one path, and only when it is a real directory (not a
+    symlink) owned by Orient's own account, with group ORIENT_TUNNEL_GROUP and
+    at EXACTLY mode ORIENT_SOCKET_DIR_MODE, the same mode provision-accounts'
+    own add_dir_rows compares against, never merely clear of the group and
+    other write bits: uvicorn makes the socket inside it mode 0666, so this
+    directory's mode is the only thing that decides who can reach it, and a
+    looser mode such
+    as 0755 would pass a write-bit-only check while letting any local account
+    connect. Anything else there is refused with a message naming the mode it
+    must read and the mode it actually reads. Root never executes or reads
+    anything there, so this walk does not descend into it: the socket Orient
+    creates inside it is never checked. {prefix}/run itself, and everything
+    else under the prefix, must still be root's.
+    """
     bad: list[str] = []
+    log_dir = os.path.join(prefix, LOG_DIR)
+    orient_dir = os.path.join(prefix, ORIENT_SOCKET_DIR)
+    orient_uid, tunnel_gid = orient_identity()
     top = os.lstat(prefix)
     if top.st_uid != gg.ROOT_UID or top.st_mode & 0o022:
         bad.append(prefix)
     for dirpath, dirnames, filenames in os.walk(prefix):
+        for name in list(dirnames):
+            path = os.path.join(dirpath, name)
+            if path != orient_dir:
+                continue
+            dirnames.remove(name)
+            st = os.lstat(path)
+            found_mode = stat.S_IMODE(st.st_mode)
+            if not stat.S_ISDIR(st.st_mode):
+                bad.append(f"{path} is not a plain directory")
+            elif (orient_uid is None or st.st_uid != orient_uid
+                  or tunnel_gid is None or st.st_gid != tunnel_gid):
+                bad.append(f"{path} is not owned by Orient's own account and the "
+                           f"{ORIENT_TUNNEL_GROUP} group")
+            elif found_mode != ORIENT_SOCKET_DIR_MODE:
+                bad.append(f"{path} must read exactly mode {ORIENT_SOCKET_DIR_MODE:04o} "
+                           f"(reads {found_mode:04o})")
         for name in dirnames + filenames:
             path = os.path.join(dirpath, name)
             st = os.lstat(path)
+            if (dirpath == log_dir and stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                    and not st.st_mode & 0o022):
+                continue
             if st.st_uid != gg.ROOT_UID or (not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o022):
                 bad.append(path)
     return bad
@@ -1028,19 +3320,174 @@ def verify_ownership(prefix: str) -> list[str]:
 
 # The run.
 
-def stage_all(cfg: dict, args, sw_tree: str, ap_tree: str, ap_sha: str, records: str, plan: Plan) -> None:
+def stage_previous_records(prefix: str, new_records: bytes, plan: Plan) -> None:
+    """Stage the current `src/installed`, before this run replaces it, as
+    `src/installed.previous` — in the same swap as the new record, so
+    `--restore-previous` can later read what this run is about to replace.
+    A first install, with no `src/installed` yet, stages nothing, and nor
+    does a replay whose new record is byte-identical to the current one: it
+    replaces nothing, so there is nothing to save as what it replaced."""
+    current = read_beneath(prefix, ("src", "installed"), one_name=True)
+    if current is not None and current != new_records:
+        stage_file(plan, os.path.join(prefix, "src", PREVIOUS_RECORDS_NAME), current, 0o644)
+
+
+def stage_claude_sub_tool(plan: Plan, sw_tree: str, libexec: str) -> None:
+    """`builder-claude-sub`, staged beside the two sibling modules
+    it loads at runtime: `claude_subs.py`, the shared render code, and
+    `account_entities.py`. Both are placed here only so the installed
+    command finds them beside it; `install-privileged` itself always loads
+    its own copies, from its own tree. Placed on both shapes, exactly as
+    model-provider is."""
+    stage_file(plan, os.path.join(libexec, "builder-claude-sub"),
+               read_tree_file(sw_tree, "bin/builder-claude-sub"), 0o755)
+    stage_file(plan, os.path.join(libexec, "claude_subs.py"),
+               read_tree_file(sw_tree, "bin/claude_subs.py"), 0o644)
+    stage_file(plan, os.path.join(libexec, "account_entities.py"),
+               read_tree_file(sw_tree, "bin/account_entities.py"), 0o644)
+    print(f"builder-claude-sub: shipwright@{RUN_SHA} bin/builder-claude-sub -> "
+          f"libexec/builder-claude-sub")
+
+
+def stage_all(cfg: dict, args, sw_tree: str, ap_tree: str, ap_sha: str, records: str, plan: Plan,
+             tag: str | None) -> None:
     prefix = cfg["prefix"]
     libexec = os.path.join(prefix, "libexec")
     make_dir(libexec, 0o755)
     launcher = os.path.join(libexec, "review-launch")
-    stage_file(plan, launcher, read_tree_file(ap_tree, LAUNCHER), 0o755)
-    print(f"launcher: agent-platform@{ap_sha} {LAUNCHER} -> libexec/review-launch")
+    stage_file(plan, launcher, rewrite_launcher_shebang(read_tree_file(ap_tree, LAUNCHER), cfg["interpreter"]),
+               0o755)
+    print(f"launcher: agent-platform@{ap_sha} {LAUNCHER} -> libexec/review-launch, "
+          f"shebang {cfg['interpreter']} -I")
+    # The tool and the directory it writes in, and never the record itself: only
+    # `model-provider enable` or `disable` under sudo can name the operator and
+    # the time, so an install enables no provider.
+    stage_file(plan, os.path.join(libexec, "model-provider"),
+               read_tree_file(ap_tree, MODEL_PROVIDER), 0o755)
+    make_dir(os.path.join(prefix, "config"), 0o755)
+    print(f"model-provider: agent-platform@{ap_sha} {MODEL_PROVIDER} -> libexec/model-provider")
+    stage_claude_sub_tool(plan, sw_tree, libexec)
+    stage_backup_tool(plan, sw_tree, libexec)
+    ensure_backup_settings_dir(prefix)
+    stage_backup_version(plan, prefix, tag)
+    stage_agentctl_tool(plan, prefix, ap_tree, ap_sha, cfg)
     make_dir(os.path.join(prefix, "lib"), 0o755)
     stage_library(plan, ap_tree, os.path.join(prefix, "lib", "agent-platform"))
+    stage_host_health_sizer(plan, ap_tree, ap_sha, prefix, cfg)
     stage_sudo_rule(cfg, sw_tree, launcher, plan)
     print(f"sudo rule: {cfg['sudoers_dir']}/{SUDOERS_NAME}")
     stage_reviewers(cfg, args, ap_tree, sw_tree, plan)
+    stage_file(plan, os.path.join(prefix, WEB_FLOW_KEYRING), web_flow_keyring(sw_tree), 0o644)
+    print(f"web-flow keyring: {WEB_FLOW_SOURCE} -> {WEB_FLOW_KEYRING}")
+    new_records = records.encode("utf-8")
+    stage_previous_records(prefix, new_records, plan)
+    stage_file(plan, os.path.join(prefix, "src", "installed"), new_records, 0o644)
+
+
+def stage_restore_three(cfg: dict, sw_tree: str, ap_tree: str, ap_sha: str, records: str, plan: Plan) -> None:
+    """Reinstall exactly the parts of `stage_all` that read nothing but the
+    trees already on the machine: the review launcher, the model-provider
+    tool, root's own copy of agent-platform's library, the sudo rule and the
+    web-flow keyring. The reviewers' own venv, Claude binary and instruction
+    file are left as they are — rebuilding them needs the network, and
+    `--restore-previous` fetches nothing."""
+    prefix = cfg["prefix"]
+    libexec = os.path.join(prefix, "libexec")
+    make_dir(libexec, 0o755)
+    launcher = os.path.join(libexec, "review-launch")
+    stage_file(plan, launcher, rewrite_launcher_shebang(read_tree_file(ap_tree, LAUNCHER), cfg["interpreter"]),
+               0o755)
+    print(f"launcher: agent-platform@{ap_sha} {LAUNCHER} -> libexec/review-launch, "
+          f"shebang {cfg['interpreter']} -I")
+    stage_file(plan, os.path.join(libexec, "model-provider"),
+               read_tree_file(ap_tree, MODEL_PROVIDER), 0o755)
+    make_dir(os.path.join(prefix, "config"), 0o755)
+    print(f"model-provider: agent-platform@{ap_sha} {MODEL_PROVIDER} -> libexec/model-provider")
+    stage_claude_sub_tool(plan, sw_tree, libexec)
+    stage_backup_tool(plan, sw_tree, libexec)
+    ensure_backup_settings_dir(prefix)
+    stage_backup_version(plan, prefix, latest_recorded_tag(records))
+    stage_agentctl_tool(plan, prefix, ap_tree, ap_sha, cfg)
+    make_dir(os.path.join(prefix, "lib"), 0o755)
+    stage_library(plan, ap_tree, os.path.join(prefix, "lib", "agent-platform"))
+    stage_host_health_sizer(plan, ap_tree, ap_sha, prefix, cfg)
+    stage_sudo_rule(cfg, sw_tree, launcher, plan)
+    print(f"sudo rule: {cfg['sudoers_dir']}/{SUDOERS_NAME}")
+    stage_file(plan, os.path.join(prefix, WEB_FLOW_KEYRING), web_flow_keyring(sw_tree), 0o644)
+    print(f"web-flow keyring: {WEB_FLOW_SOURCE} -> {WEB_FLOW_KEYRING}")
     stage_file(plan, os.path.join(prefix, "src", "installed"), records.encode("utf-8"), 0o644)
+
+
+def stage_restore_two(cfg: dict, ap_tree: str, ap_sha: str, sw_tree: str, records: str, plan: Plan) -> None:
+    """Reinstall exactly the parts `install_two` itself places: model-provider
+    and the web-flow keyring, from the trees already on the machine. Shape
+    two carries no review launcher, no root-owned library mirror and no sudo
+    rule — see `install_two` — so none of those is staged here either.
+    Fetches nothing and makes no git call."""
+    prefix = cfg["prefix"]
+    make_dir(os.path.join(prefix, "libexec"), 0o755)
+    stage_file(plan, os.path.join(prefix, "libexec", "model-provider"),
+               read_tree_file(ap_tree, MODEL_PROVIDER), 0o755)
+    print(f"model-provider: agent-platform@{ap_sha} {MODEL_PROVIDER} -> libexec/model-provider")
+    stage_claude_sub_tool(plan, sw_tree, os.path.join(prefix, "libexec"))
+    stage_backup_tool(plan, sw_tree, os.path.join(prefix, "libexec"))
+    ensure_backup_settings_dir(prefix)
+    stage_backup_version(plan, prefix, latest_recorded_tag(records))
+    stage_agentctl_tool(plan, prefix, ap_tree, ap_sha, cfg)
+    stage_host_health_sizer(plan, ap_tree, ap_sha, prefix, cfg)
+    stage_file(plan, os.path.join(prefix, WEB_FLOW_KEYRING), web_flow_keyring(sw_tree), 0o644)
+    print(f"web-flow keyring: {WEB_FLOW_SOURCE} -> {WEB_FLOW_KEYRING}")
+    stage_file(plan, os.path.join(prefix, "src", "installed"), records.encode("utf-8"), 0o644)
+
+
+def ensure_service_sockets_mode(cfg: dict) -> int:
+    """`--ensure-service-sockets`: add every registered service's own socket
+    directories and map to an install that already exists, reading its
+    shape and entities from install.json alone (`install()` has already
+    refused when that file does not exist). Fetches nothing and moves
+    nothing else. Idempotent: a second run changes nothing.
+
+    The services are the run register (`ensure_run_register_sockets`) and
+    the gateway's per-entity spend service (`ensure_gateway_spend_dirs`). The
+    second needs the Bosun's own account, which `builder-update` creates
+    (`ensure_bosun_account`) before it calls this.
+
+    This is `install_two` and `restore_previous`'s own entities step, run
+    standalone against a release whose `install-privileged` moved the root
+    half (step 2 of an update) before this mode existed, so it never ran
+    them.
+
+    Also places `libexec/builder-claude-sub` and its two sibling modules
+    (`ensure_claude_sub_tool`), and `libexec/builder-backup` with the
+    `builder_backup` library beside it and the root-owned settings
+    directory (`ensure_backup_tool`): an update's own step 2 runs the OLD
+    release's `install-privileged`, which does not place a command the new
+    release adds, so the first update to a release that adds one has to
+    place it here, from this running copy's own tree, before
+    `ensure_claude_subs` renders anything the command would otherwise read."""
+    prefix = cfg["prefix"]
+    if cfg["shape"] == "two":
+        cfg["entities"] = two_account_entities(prefix)
+    else:
+        try:
+            cfg["entities"] = ae.read_entities(os.path.join(prefix, CONFIG))
+        except ae.EntitiesInvalid as exc:
+            raise Refused(str(exc))
+    try:
+        cfg["steward"] = ae.read_steward(os.path.join(prefix, CONFIG))
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+    cfg["library_account"] = library_account(cfg)
+    cfg["bosun_account"] = bosun_account(cfg)
+    ensure_run_register_sockets(cfg)
+    ensure_gateway_spend_dirs(cfg)
+    ensure_claude_sub_tool(prefix)
+    ensure_claude_subs(cfg)
+    ensure_backup_tool(prefix)
+    ensure_host_health_root(prefix, cfg)
+    print(f"{PROG}: service socket directories and map ensured for "
+          f"{', '.join(cfg['entities'])}")
+    return 0
 
 
 def install(args: argparse.Namespace) -> int:
@@ -1049,12 +3496,49 @@ def install(args: argparse.Namespace) -> int:
     euid = os.geteuid()
     gg.ROOT_UID, gg.ROOT_GID = (0, 0) if euid == 0 else (euid, os.getegid())
     prefix = RUN_PREFIX
+    if args.check:
+        # Reads install.json alone, so it needs neither --shape nor root.
+        return check_machine(prefix)
+    if args.ensure_service_sockets and not os.path.lexists(os.path.join(prefix, CONFIG)):
+        raise Refused(f"{os.path.join(prefix, CONFIG)} does not exist; there is no install to "
+                      f"add socket directories to. Nothing was changed.")
     cfg = merged_config(load_config(prefix), fixture_settings(prefix), args)
     cfg["prefix"] = prefix
     if euid != 0 and cfg["require_root"]:
         raise Refused("this installs the root-owned half, and only root may run it. "
                       "Run it with sudo.")
+    # CQ-165, FIXTURE-ONLY (see FIXTURE_KEYS): redirect the run-register
+    # socket step's own root-only paths before anything below can reach
+    # them, the same way `homes` redirects `home_of` — never reached on the
+    # real install root, since `fixture_settings` never reads fixtures.json there.
+    global RUN_REGISTER_PREFIX, RUN_REGISTER_MAP_DIR, GATEWAY_SPEND_PREFIX, HOST_HEALTH_VAR_DIR, \
+        USR_LOCAL_BIN
+    if cfg.get("run_register_prefix"):
+        RUN_REGISTER_PREFIX = cfg["run_register_prefix"]
+    if cfg.get("run_register_map_dir"):
+        RUN_REGISTER_MAP_DIR = cfg["run_register_map_dir"]
+    if cfg.get("gateway_spend_prefix"):
+        GATEWAY_SPEND_PREFIX = cfg["gateway_spend_prefix"]
+    if cfg.get("host_health_var_dir"):
+        HOST_HEALTH_VAR_DIR = cfg["host_health_var_dir"]
+    if cfg.get("usr_local_bin"):
+        USR_LOCAL_BIN = cfg["usr_local_bin"]
     print(f"{PROG}: running {HERE_FILE}")
+    if args.ready_for is not None:
+        return ready_for(cfg, args.ready_for)
+    if args.restore_previous:
+        return restore_previous(cfg, args)
+    if args.place_run_register is not None:
+        if cfg["shape"] == "two":
+            cfg["entities"] = two_account_entities(prefix)
+        else:
+            try:
+                cfg["entities"] = ae.read_entities(os.path.join(prefix, CONFIG))
+            except ae.EntitiesInvalid as exc:
+                raise Refused(str(exc))
+        return place_run_register(cfg, args)
+    if args.ensure_service_sockets:
+        return ensure_service_sockets_mode(cfg)
     if cfg["shape"] == "two":
         return install_two(cfg, args)
     return install_three(cfg, args)
@@ -1073,71 +3557,205 @@ def latest_recorded_tag(records: str) -> str | None:
     return tag
 
 
+def two_account_entities(prefix: str) -> list[str]:
+    """Shape two's own entities for the run-register socket step
+    (`ensure_run_register_sockets`) and anything else that needs to point at
+    this install's one account by name: `account_entities.two_account_entities`
+    applied to install.json's own recorded list, read fresh from `prefix`."""
+    try:
+        return ae.two_account_entities(ae.read_entities(os.path.join(prefix, CONFIG)))
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+
+
 def install_two(cfg: dict, args: argparse.Namespace) -> int:
-    """The shipwright-only root half: fetch anonymously, take the release by tag,
-    install the bare copy, the extracted tree, the record and the entry point."""
-    # Shape two takes none of the three-account flags. Refusing before anything
-    # is written keeps a stray --commit from looking like a pin: it is silently
-    # ignored today, so `--shape two --commit shipwright=<sha>` reads as a pin
-    # and is not.
-    if args.commit:
-        raise Refused(f"--commit is not taken by shape two. Shape two fetches the "
-                      f"release by tag and never pins a commit. Nothing was changed.")
+    """The root half that holds all four repositories: fetch each anonymously by
+    tag, except convivy-orient's fallback to a minted token, extract each tree,
+    place model-provider and the entry point, and record what was installed.
+
+    `--commit <repo>=<sha>`, one per repository and optional, is checked
+    against each tag's own commit before anything is fetched from that
+    repository — the same check shape three's anonymous path makes
+    (`fetch_release_tag`'s `expected`). Refused together with a plain
+    replay, which carries no `--release` to check it against, so a stray
+    `--commit` is never silently ignored."""
     if args.consent is not None:
         raise Refused(f"--consent is not taken by shape two. The instruction-file "
                       f"diff is a shape-three step. Nothing was changed.")
-    if args.agent_platform_repo is not None:
-        raise Refused(f"--agent-platform-repo is not taken by shape two. Shape two "
-                      f"fetches shipwright alone and never agent-platform. "
-                      f"Nothing was changed.")
-    if args.library_repo is not None:
-        raise Refused(f"--library-repo is not taken by shape two. Shape two "
-                      f"fetches shipwright alone and never library. "
-                      f"Nothing was changed.")
+    names = {r: cfg[f"{r.replace('-', '_')}_repo"] for r in ROLES}
+    commits = parse_commits(args.commit, names)
     prefix = cfg["prefix"]
-    make_dir(prefix, 0o755)
-    make_dir(os.path.join(prefix, "src"), 0o755)
-    make_dir(os.path.join(prefix, "libexec"), 0o755)
-    persisted = {k: cfg[k] for k in PERSISTED_TWO if k in cfg}
-    data = (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if read_beneath(prefix, (CONFIG,)) != data:
-        write_atomic(os.path.join(prefix, CONFIG), data, 0o644)
 
     # When --release is not given, the updater is replaying the recorded shape.
-    # Read the tag the last install recorded.
+    # Read the tag the last install recorded. Resolved, and `--commit` checked
+    # against it, before anything is created: a refusal here must leave even
+    # the settings file and the directories untouched.
     installed_path = os.path.join(prefix, "src", "installed")
     prior_records = (read_beneath(prefix, ("src", "installed")) or b"").decode("utf-8") \
         if os.path.lexists(installed_path) else ""
     if args.release:
         tag = parse_release_tag(args.release)
     else:
+        if commits:
+            raise Refused(f"--commit names a commit to check against a tag, and no --release "
+                          f"names a tag to check it against. Nothing was changed.")
         tag = latest_recorded_tag(prior_records)
         if not tag:
             raise Refused("name the release tag with --release (e.g. v1.0.0). Nothing was changed.")
-    name = cfg["shipwright_repo"]
-    url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{name}"
-    bare = os.path.join(prefix, "src", f"{name}.git")
 
-    peeled = fetch_release_tag(bare, name, url, tag, prior_records)
-    sw_tree = extract(prefix, bare, name, peeled)
-    print(f"source: {name} at {peeled} from {sw_tree}")
+    make_dir(prefix, 0o755)
+    make_dir(os.path.join(prefix, "src"), 0o755)
+    make_dir(os.path.join(prefix, "libexec"), 0o755)
+    # Shape two never splits into more than one account, but an operator may
+    # still have hand-placed an entities key; validated the same way shape
+    # three validates it, and carried forward byte-for-byte rather than
+    # silently dropped (`persisted_two`'s own `carry_entities`). The single
+    # name `two_account_entities` resolves from it is what the run-register
+    # socket step below points this account's own directory at.
+    stored = load_config(prefix)
+    entities = two_account_entities(prefix)
+    # Chosen before the backfill, so an unusable name refuses having changed
+    # nothing past the empty directories above.
+    machine = machine_setting(stored, args)
+    if cfg.get(SERVED_RUN_REGISTERS_KEY):
+        check_served_run_register_names(cfg[SERVED_RUN_REGISTERS_KEY], machine)
+    cfg["steward"] = steward_setting(stored, args, entities, cfg["shape"])
+    backfill_approver_owner(prefix, gg.GitHub(api=cfg["api_base"]))
+    persisted = persisted_two(stored, cfg, prefix)
+    persisted[MACHINE_KEY] = machine
+    data = (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if read_beneath(prefix, (CONFIG,)) != data:
+        write_atomic(os.path.join(prefix, CONFIG), data, 0o644)
 
-    if RUN_SHA != peeled:
+    sw_name = cfg["shipwright_repo"]
+    sw_url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{sw_name}"
+    sw_bare = os.path.join(prefix, "src", f"{sw_name}.git")
+    sw_peeled = fetch_release_tag(sw_bare, sw_name, sw_url, tag, prior_records, commits.get(sw_name))
+    sw_tree = extract(prefix, sw_bare, sw_name, sw_peeled)
+    print(f"source: {sw_name} at {sw_peeled} from {sw_tree}")
+
+    if RUN_SHA != sw_peeled:
         return hand_off_two(cfg, args, sw_tree, tag)
 
-    records = f"tag {name} {tag} {peeled}\n{name} {peeled}\n"
-    write_atomic(os.path.join(prefix, "src", "installed"), records.encode("utf-8"), 0o644)
-    write_updater(prefix, cfg["interpreter"], peeled, cfg["shape"])
-    print(f"installed: {name}@{peeled}; entry point "
+    # convivy-orient's credential need is resolved next, before agent-platform
+    # or library is fetched, so a missing key refuses before anything else
+    # (beyond shipwright, needed to reach this copy) is fetched.
+    orient_name = cfg["convivy_orient_repo"]
+    orient_url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{orient_name}"
+    orient_token, orient_revoke = convivy_orient_token(cfg, prefix, orient_name, orient_url, tag)
+
+    # The token exists from here on, so everything up to the end of the
+    # convivy-orient fetch sits inside the `try`: a refusal from the
+    # agent-platform or library fetch below revokes it too.
+    try:
+        ap_name = cfg["agent_platform_repo"]
+        ap_url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{ap_name}"
+        ap_bare = os.path.join(prefix, "src", f"{ap_name}.git")
+        ap_peeled = fetch_release_tag(ap_bare, ap_name, ap_url, tag, prior_records, commits.get(ap_name))
+        ap_tree = extract(prefix, ap_bare, ap_name, ap_peeled)
+        print(f"source: {ap_name} at {ap_peeled} from {ap_tree}")
+
+        lib_name = cfg["library_repo"]
+        lib_url = f"{cfg['github_base'].rstrip('/')}/{cfg['org']}/{lib_name}"
+        lib_bare = os.path.join(prefix, "src", f"{lib_name}.git")
+        lib_peeled = fetch_release_tag(lib_bare, lib_name, lib_url, tag, prior_records, commits.get(lib_name))
+        lib_tree = extract(prefix, lib_bare, lib_name, lib_peeled)
+        print(f"source: {lib_name} at {lib_peeled} from {lib_tree}")
+
+        orient_bare = os.path.join(prefix, "src", f"{orient_name}.git")
+        orient_peeled = fetch_release_tag(orient_bare, orient_name, orient_url, tag, prior_records,
+                                          commits.get(orient_name), token_value=orient_token)
+    finally:
+        if orient_revoke is not None:
+            orient_revoke(orient_token)
+    orient_tree = extract(prefix, orient_bare, orient_name, orient_peeled)
+    print(f"source: {orient_name} at {orient_peeled} from {orient_tree}")
+
+    install_pinned_python(cfg)
+    records = (f"tag {sw_name} {tag} {sw_peeled}\n{sw_name} {sw_peeled}\n"
+              f"tag {ap_name} {tag} {ap_peeled}\n{ap_name} {ap_peeled}\n"
+              f"tag {lib_name} {tag} {lib_peeled}\n{lib_name} {lib_peeled}\n"
+              f"tag {orient_name} {tag} {orient_peeled}\n{orient_name} {orient_peeled}\n")
+    if platform_mod.system() == "Darwin":
+        records += f"python {PYTHON_VERSION} {PYTHON_SHA256}\n"
+    keyring = web_flow_keyring(sw_tree)
+    make_dir(os.path.join(prefix, "etc"), 0o700)
+    write_atomic(os.path.join(prefix, WEB_FLOW_KEYRING), keyring, 0o644)
+    print(f"web-flow keyring: {WEB_FLOW_SOURCE} -> {WEB_FLOW_KEYRING}")
+    write_atomic(os.path.join(prefix, "libexec", "model-provider"),
+                read_tree_file(ap_tree, MODEL_PROVIDER), 0o755)
+    print(f"model-provider: {ap_name}@{ap_peeled} {MODEL_PROVIDER} -> libexec/model-provider")
+    write_atomic(os.path.join(prefix, "libexec", "builder-claude-sub"),
+                read_tree_file(sw_tree, "bin/builder-claude-sub"), 0o755)
+    write_atomic(os.path.join(prefix, "libexec", "claude_subs.py"),
+                read_tree_file(sw_tree, "bin/claude_subs.py"), 0o644)
+    write_atomic(os.path.join(prefix, "libexec", "account_entities.py"),
+                read_tree_file(sw_tree, "bin/account_entities.py"), 0o644)
+    print(f"builder-claude-sub: shipwright@{sw_peeled} bin/builder-claude-sub -> "
+          f"libexec/builder-claude-sub")
+    write_atomic(os.path.join(prefix, "libexec", "builder-backup"),
+                read_tree_file(sw_tree, BACKUP_TOOL), 0o755)
+    backup_lib_dir = os.path.join(prefix, "libexec", "builder_backup")
+    make_dir(backup_lib_dir, 0o755)
+    for backup_lib_name in BACKUP_LIB_FILES:
+        write_atomic(os.path.join(backup_lib_dir, backup_lib_name),
+                    read_tree_file(sw_tree, f"payload/lib/builder_backup/{backup_lib_name}"), 0o644)
+    ensure_backup_settings_dir(prefix)
+    write_backup_version(prefix, tag)
+    print(f"builder-backup: shipwright@{sw_peeled} {BACKUP_TOOL} -> libexec/builder-backup, "
+          f"with builder_backup beside it")
+    scratch, claude_text = fetch_claude(cfg, ap_tree)
+    try:
+        place_usr_local_claude(scratch, None)
+    finally:
+        if os.path.lexists(scratch):
+            os.unlink(scratch)
+    print(f"claude: {usr_local_claude_path()}, {claude_text}")
+    # Saved before it is replaced, the same way `stage_previous_records` saves
+    # shape three's, so `--restore-previous` has something to read back: a
+    # first install, with no `src/installed` yet, saves nothing, and nor does
+    # a replay whose new record is byte-identical to the current one.
+    new_records = records.encode("utf-8")
+    current_records = read_beneath(prefix, ("src", "installed"))
+    if current_records is not None and current_records != new_records:
+        write_atomic(os.path.join(prefix, "src", PREVIOUS_RECORDS_NAME), current_records, 0o644)
+    write_atomic(os.path.join(prefix, "src", "installed"), new_records, 0o644)
+    # SHAPE TWO'S agents ACCOUNT IS JUST AS UNREADABLE TO THE LIBRARY'S OWN
+    # ACCOUNT AS SHAPE THREE'S IS: LIBRARY_SHAPES in bin/provision-accounts
+    # gives the Library its own account on both, and neither is a member of
+    # the other's group. Shape two never splits into more than one account,
+    # so this is always the one entity `two_account_entities` names, read
+    # above before install.json's write — "default" unless the record names
+    # exactly one other entity.
+    cfg["entities"] = entities
+    cfg["library_account"] = library_account(cfg)
+    ensure_run_register_sockets(cfg)
+    ensure_gateway_spend_dirs_once_bosun_exists(cfg)
+    ensure_claude_subs(cfg)
+    ensure_orient_tailscale_cert_access(cfg)
+    # SHAPE TWO RE-FETCHES `ap_tree` ON EVERY RUN, UPDATE INCLUDED (there is
+    # no separate "move the root half, then re-render" split the way shape
+    # three has), so this writes directly from it every time, the same way
+    # the rest of this function's own fresh-install writes do, rather than
+    # through the staged `stage_host_health_sizer` this function has no
+    # `Plan` to call it with.
+    write_host_health_root_from_tree(prefix, cfg, ap_tree)
+    write_updater(prefix, cfg["interpreter"], sw_peeled, cfg["shape"])
+    print(f"installed: {sw_name}@{sw_peeled}, {ap_name}@{ap_peeled}, {lib_name}@{lib_peeled}, "
+          f"{orient_name}@{orient_peeled}; entry point "
           f"{os.path.join(prefix, 'libexec', 'update-privileged')}")
     return 0
 
 
 def hand_off_two(cfg: dict, args, sw_tree: str, tag: str) -> int:
-    """Run the newer commit's own copy on the shape-two path."""
+    """Run the newer commit's own copy on the shape-two path. Any `--commit` pins
+    are carried on unchanged, so the newer copy still checks agent-platform,
+    library and convivy-orient against them when it fetches those repositories."""
     argv = [*ENTRY_ARGV, cfg["interpreter"], "-I",
             os.path.join(sw_tree, "bin", "install-privileged"),
             "--shape", cfg["shape"], "--release", tag]
+    for item in args.commit:
+        argv += ["--commit", item]
     print(f"{PROG}: handing off to {sw_tree}")
     return subprocess.run(argv, cwd="/", check=False).returncode
 
@@ -1158,10 +3776,26 @@ def install_three(cfg: dict, args: argparse.Namespace) -> int:
                           f"every repository it names; missing: {', '.join(missing)}. "
                           f"Nothing was changed.")
 
+    cfg["library_account"] = library_account(cfg)
     make_dir(prefix, 0o755)
     make_dir(os.path.join(prefix, "etc"), 0o700)
     make_dir(os.path.join(prefix, "src"), 0o755)
-    persisted = {k: cfg[k] for k in PERSISTED}
+    # Validated and carried through `cfg` for `stage_sudo_rule`, and carried
+    # back into install.json byte-for-byte below so a later run reads the
+    # same entities this one did, never a freshly fabricated `["default"]`.
+    stored = load_config(prefix)
+    try:
+        cfg["entities"] = ae.read_entities(os.path.join(prefix, CONFIG))
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+    # Chosen before the backfill, as in install_two.
+    machine = machine_setting(stored, args)
+    if cfg.get(SERVED_RUN_REGISTERS_KEY):
+        check_served_run_register_names(cfg[SERVED_RUN_REGISTERS_KEY], machine)
+    cfg["steward"] = steward_setting(stored, args, cfg["entities"], cfg["shape"])
+    backfill_approver_owner(prefix, gg.GitHub(api=cfg["api_base"]))
+    persisted = persisted_three(stored, cfg, prefix)
+    persisted[MACHINE_KEY] = machine
     data = (json.dumps(persisted, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if read_beneath(prefix, (CONFIG,)) != data:
         write_atomic(os.path.join(prefix, CONFIG), data, 0o644)
@@ -1183,7 +3817,7 @@ def install_three_anonymous(cfg: dict, args: argparse.Namespace, names: dict[str
     """The three-account root half's anonymous path: each repository fetched over
     HTTPS by `tag`, needing no approver key."""
     prefix = cfg["prefix"]
-    ensure_slots(prefix)
+    ensure_slots(prefix, cfg["entities"])
 
     trees: dict[str, tuple[str, str, str]] = {}
     for role in ROLES:
@@ -1202,13 +3836,13 @@ def install_three_token(cfg: dict, args: argparse.Namespace, names: dict[str, st
     """The three-account root half's token path: each repository fetched as GitHub's
     own `main`, with a read token minted from the approver key."""
     prefix = cfg["prefix"]
-    ensure_slots(prefix)
+    ensure_slots(prefix, cfg["entities"])
     key_path = os.path.join(prefix, gg.KEY_SLOT)
     if not gg.read_slot(key_path):
         raise Refused(f"no approver key is placed at {key_path}. The slots are created. Place "
                       f"the key with: sudo {shlex.quote(cfg['interpreter'])} -I "
                       f"{shlex.quote(os.path.join(HERE, 'github-gate'))} --place-key "
-                      f"<file> --app-id <id>. Nothing was fetched.")
+                      f"<file> --app-id <id> --shape three. Nothing was fetched.")
     key_path, app_id = gg.placed_key(prefix)
     jwt = gg.app_jwt(key_path, app_id)
     gh = gg.GitHub(api=cfg["api_base"])
@@ -1247,13 +3881,14 @@ def finish_three(cfg: dict, args: argparse.Namespace,
 
     ap_name, ap_sha, ap_tree = trees["agent-platform"]
     lib_name, lib_sha, _lib_tree = trees["library"]
+    orient_name, orient_sha, _orient_tree = trees["convivy-orient"]
     records = "".join((f"tag {n} {tag} {s}\n" if tag else "") + f"{n} {s}\n"
                       for n, s, _ in trees.values())
     if platform_mod.system() == "Darwin":
         records += f"python {PYTHON_VERSION} {PYTHON_SHA256}\n"
     plan = Plan()
     try:
-        stage_all(cfg, args, sw_tree, ap_tree, ap_sha, records, plan)
+        stage_all(cfg, args, sw_tree, ap_tree, ap_sha, records, plan, tag)
     except BaseException:
         plan.discard()
         raise
@@ -1262,22 +3897,176 @@ def finish_three(cfg: dict, args: argparse.Namespace,
     if bad:
         raise Refused("these paths are not root-owned, or another account can write them: "
                       + ", ".join(bad) + ". The entry point was not rewritten.")
+    ensure_run_register_sockets(cfg)
+    ensure_gateway_spend_dirs_once_bosun_exists(cfg)
+    ensure_claude_subs(cfg)
+    ensure_orient_tailscale_cert_access(cfg)
     write_updater(prefix, cfg["interpreter"], sw_sha, cfg["shape"])
-    print(f"installed: {sw_name}@{sw_sha}, {ap_name}@{ap_sha}, {lib_name}@{lib_sha}; entry point "
+    print(f"installed: {sw_name}@{sw_sha}, {ap_name}@{ap_sha}, {lib_name}@{lib_sha}, "
+          f"{orient_name}@{orient_sha}; entry point "
           f"{os.path.join(prefix, 'libexec', 'update-privileged')}")
     return 0
 
 
-def ensure_slots(prefix: str) -> None:
-    """Each credential slot as an empty root-owned file, with a `.needed` marker beside it."""
-    for rel in SLOTS:
-        path = os.path.join(prefix, rel)
-        if gg.read_slot(path) is None:
-            write_atomic(path, b"", 0o600)
-        marker = path + gg.NEEDED_SUFFIX
-        # Only an empty slot is needed; a placed key must not regain its marker.
-        if not gg.read_slot(path) and not os.path.lexists(marker):
-            write_atomic(marker, f"{rel} is empty; the install needs it.\n".encode("utf-8"), 0o644)
+def previous_trees(prefix: str, records: str, names: dict[str, str]) -> dict[str, tuple[str, str, str]]:
+    """Each role's `(name, sha, tree path)` the saved record names, checked that the
+    tree exists and is root-owned — never read from, and never fetched.
+
+    A refusal names every role that is missing a commit, missing its tree, or
+    whose tree is not root-owned, and changes nothing.
+    """
+    trees: dict[str, tuple[str, str, str]] = {}
+    problems: list[str] = []
+    for role in ROLES:
+        name = names[role]
+        sha = last_recorded_commit(records, name)
+        if sha is None:
+            problems.append(f"{name}: the saved record names no commit for it")
+            continue
+        tree = os.path.join(prefix, "src", f"{name}@{sha}")
+        if not os.path.isdir(tree) or os.path.islink(tree):
+            problems.append(f"{name}: {tree} is missing")
+            continue
+        st = os.lstat(tree)
+        if st.st_uid != gg.ROOT_UID or st.st_mode & 0o022:
+            problems.append(f"{name}: {tree} is not root-owned, or another account can write it")
+            continue
+        trees[role] = (name, sha, tree)
+    if problems:
+        raise Refused("the saved record at src/" + PREVIOUS_RECORDS_NAME + " cannot be restored:\n"
+                      + "\n".join(f"  {p}" for p in problems) + "\nNothing was changed.")
+    return trees
+
+
+def ready_for(cfg: dict, sha: str) -> int:
+    """`--ready-for SHA`: leave `install.json` and `etc` as the shipwright release at
+    `sha` accepts them, so its own `--restore-previous` and
+    `deliver-library-credentials` run. A key that release's copy of this file never
+    names is one it refuses and cannot have written, so removing it loses nothing the
+    old release had. When the removed keys include the steward key, the steward's own
+    rendered subscription copy is removed too: that old release's code never touches
+    `claude-subs/steward/`, so it would otherwise stay on disk, readable by the
+    steward's group, for an account that no longer holds the role."""
+    prefix = cfg["prefix"]
+    if not SHA.fullmatch(sha):
+        raise Refused(f"--ready-for takes a full commit, not {printable(sha)!r}. Nothing was changed.")
+    tree = os.path.join(prefix, "src", f"{cfg['shipwright_repo']}@{sha}")
+    if not os.path.isdir(tree) or os.path.islink(tree):
+        raise Refused(f"{tree} is missing. Nothing was changed.")
+    old_copy = read_tree_file(tree, f"bin/{PROG}").decode("utf-8")
+    stored = load_config(prefix)
+    unknown = sorted(key for key in stored if f'"{key}"' not in old_copy)
+    if STEWARD_KEY in unknown:
+        # Before install.json loses the key: once it is gone, a rerun no longer
+        # names the steward and would never come back to remove its copy.
+        steward_directory = cs.steward_dir(prefix)
+        if os.path.isdir(steward_directory):
+            # Every file there, the token and any temporary copy a killed
+            # write_atomic left beside it, holds the subscription's bytes.
+            removed = []
+            for name in sorted(os.listdir(steward_directory)):
+                os.unlink(os.path.join(steward_directory, name))
+                removed.append(os.path.join(steward_directory, name))
+            os.rmdir(steward_directory)
+            removed.append(steward_directory)
+            print(f"{STEWARD_KEY}: removed {', '.join(removed)}, which {sha} does not know")
+    if unknown:
+        kept = {key: value for key, value in stored.items() if key not in unknown}
+        write_atomic(os.path.join(prefix, CONFIG),
+                     (json.dumps(kept, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o644)
+        print(f"{CONFIG}: removed {', '.join(unknown)}, which {sha} does not know")
+    etc = os.path.join(prefix, "etc")
+    if os.path.isdir(etc) and not os.path.lexists(os.path.join(tree, "bin", "claude_subs.py")):
+        gg.require_root_dir(etc)
+        os.chmod(etc, 0o700)
+        print(f"{etc}: mode 0700, as {sha} requires")
+    return 0
+
+
+def restore_previous(cfg: dict, args: argparse.Namespace) -> int:
+    """Reinstall the root half `src/installed.previous` names, from the trees already
+    on the machine. Fetches nothing and makes no git call."""
+    prefix = cfg["prefix"]
+    path = os.path.join(prefix, "src", PREVIOUS_RECORDS_NAME)
+    if not os.path.lexists(path):
+        raise Refused(f"no saved record of a replaced root half at {path}. Nothing was changed.")
+    check_settings_file(path)
+    records = (read_beneath(prefix, ("src", PREVIOUS_RECORDS_NAME), one_name=True) or b"").decode("utf-8")
+    names = {r: cfg[f"{r.replace('-', '_')}_repo"] for r in ROLES}
+    trees = previous_trees(prefix, records, names)
+    sw_name, sw_sha, sw_tree = trees["shipwright"]
+    if RUN_SHA != sw_sha:
+        raise Refused(
+            f"this copy is shipwright@{RUN_SHA}, and the saved record names {sw_sha} for "
+            f"shipwright. Run --restore-previous from the tree src/{PREVIOUS_RECORDS_NAME} "
+            f"names: sudo <python3> -I {os.path.join(prefix, 'src', f'shipwright@{sw_sha}', 'bin', PROG)} "
+            f"--shape {cfg['shape']} --restore-previous. Nothing was changed.")
+    ap_name, ap_sha, ap_tree = trees["agent-platform"]
+    if cfg["shape"] == "three":
+        try:
+            cfg["entities"] = ae.read_entities(os.path.join(prefix, CONFIG))
+        except ae.EntitiesInvalid as exc:
+            raise Refused(str(exc))
+    else:
+        cfg["entities"] = two_account_entities(prefix)
+    try:
+        cfg["steward"] = ae.read_steward(os.path.join(prefix, CONFIG))
+    except ae.EntitiesInvalid as exc:
+        raise Refused(str(exc))
+    cfg["library_account"] = library_account(cfg)
+    cfg["bosun_account"] = bosun_account(cfg)
+    if cfg.get(SERVED_RUN_REGISTERS_KEY):
+        check_served_run_register_names(cfg[SERVED_RUN_REGISTERS_KEY], install_machine(prefix))
+
+    plan = Plan()
+    try:
+        if cfg["shape"] == "two":
+            stage_restore_two(cfg, ap_tree, ap_sha, sw_tree, records, plan)
+        else:
+            stage_restore_three(cfg, sw_tree, ap_tree, ap_sha, records, plan)
+    except BaseException:
+        plan.discard()
+        raise
+    plan.swap()
+    bad = verify_ownership(prefix)
+    if bad:
+        raise Refused("these paths are not root-owned, or another account can write them: "
+                      + ", ".join(bad) + ". The entry point was not rewritten.")
+    ensure_run_register_sockets(cfg)
+    ensure_gateway_spend_dirs(cfg)
+    ensure_claude_subs(cfg)
+    write_updater(prefix, cfg["interpreter"], sw_sha, cfg["shape"])
+    print(f"restored: {sw_name}@{sw_sha}, {ap_name}@{ap_sha}; entry point "
+          f"{os.path.join(prefix, 'libexec', 'update-privileged')}")
+    return 0
+
+
+def ensure_one_slot(prefix: str, rel: str, marker_text: str) -> None:
+    """One credential slot as an empty root-owned file, with a `.needed`
+    marker beside it naming `marker_text`, unless it already holds
+    something: only an empty slot is needed, and a placed key must not
+    regain its marker."""
+    path = os.path.join(prefix, rel)
+    if gg.read_slot(path) is None:
+        write_atomic(path, b"", 0o600)
+    marker = path + gg.NEEDED_SUFFIX
+    if not gg.read_slot(path) and not os.path.lexists(marker):
+        write_atomic(marker, marker_text.encode("utf-8"), 0o644)
+
+
+def ensure_slots(prefix: str, entities: list[str]) -> None:
+    """Each credential slot as an empty root-owned file, with a `.needed`
+    marker beside it. One Claude-token slot per entity in `entities` once
+    there is more than one, each marker naming the `builder-claude-sub add`
+    command that fills it, rather than the operator hand-editing the slot:
+    a token placed that way is overwritten by the next render."""
+    for rel in (gg.KEY_SLOT, gg.ID_SLOT):
+        ensure_one_slot(prefix, rel, f"{rel} is empty; the install needs it.\n")
+    for entity in entities:
+        rel = claude_slot_rel(entity, entities)
+        ensure_one_slot(prefix, rel,
+                        f"{rel} is empty; place its token with: "
+                        f"sudo /opt/builder/libexec/builder-claude-sub add {entity}.\n")
 
 
 def main(argv: list[str] | None = None) -> int:

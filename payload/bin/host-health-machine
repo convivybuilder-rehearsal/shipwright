@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Set up and operate the Keel host's half of host-health for a machine with
+no Builder install of its own: the ssh key pair and machine list every
+poll reads, and the operator's own commands for adding a machine to it.
+
+    host-health-machine ensure-config --home <dir>
+    host-health-machine render <name> [--home <dir>] [--from <ipv4>]
+    host-health-machine bundle <name> <dir> [--home <dir>] [--from <ipv4>]
+    host-health-machine pin <name> [--home <dir>]
+
+`ensure-config` is what `jobs/host-health-poll.toml`'s own `prepare` runs,
+as the account that job runs as, on every real install: it creates the ssh
+key pair (`ssh-keygen -t ed25519`) and an empty `machines.json` the first
+time either is absent, and otherwise leaves both exactly as they are — an
+operator's own edit to `machines.json`, or the key itself, is never
+rewritten.
+
+`render`, `bundle` and `pin` are the operator's own commands, run by hand
+once a machine has been added to `machines.json`. `render` prints the
+`authorized_keys` line that machine's own key-forced account needs;
+`bundle` writes a folder holding that line, the probe script it forces, and
+an `enrol.sh` the operator runs with sudo on the machine itself; `pin`
+reads the machine's own ssh host keys with `ssh-keyscan`, shows their
+fingerprints, and adds them to `probe_known_hosts` only once the operator
+types `yes` — this install's own poll run refuses to connect to a machine
+whose host keys are not already pinned there.
+
+`bundle` also writes a second line and a second probe, forcing
+agent-platform's own CI-state probe instead: a different consumer
+(agent-platform's own CI collector) polls with its own key, kept under
+`~/.config/convivy/ci-state/`, so re-enrolling for one never touches the
+other's line. A `ci` machine's own `garm_cli` field, when set, adds
+`--garm-cli` to that forced command and has `enrol.sh` install a matching
+sudoers drop-in, checked with `visudo` before anything is written.
+
+All three read `~/.config/convivy/host-health/` (under whatever `--home`
+names), the config agent-platform's own `host_health_poll.load_machines`
+reads `machines.json` from,
+the poller's own ssh identity (`probe_ed25519`) and its own known-hosts
+file (`probe_known_hosts`) live in. `--home` defaults to this process's own
+home, which is right on a single-account install; on a two- or three-
+account install, run this as the first entity's own `agents` account, or
+pass `--home` naming its home directly.
+
+Each probe `bundle` ships is read from this account's own deployed
+agent-platform tree and checked against its own pinned sha256
+(`PROBE_EXPECTED_SHA256`, `CI_STATE_PROBE_EXPECTED_SHA256`): a probe this
+script has never seen is refused rather than shipped to a machine whose
+key line already commits to a fixed argument shape — a drifted probe's own
+argument parsing is whatever the drift made it, not what this script
+rendered the line for.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+PROG = "host-health-machine"
+
+CONFIG_REL = (".config", "convivy", "host-health")
+KEY_NAME = "probe_ed25519"
+PUB_NAME = "probe_ed25519.pub"
+MACHINES_NAME = "machines.json"
+KNOWN_HOSTS_NAME = "probe_known_hosts"
+KEY_COMMENT_PREFIX = "builder-host-health-probe@"
+
+# The probe this builds a bundle from, and the one sha256 it is trusted
+# under (agent-platform commit f577649199faeba988a91c870e1a883f5c2b1b5e).
+# Bumping this is a deliberate, reviewed step: the key line this script
+# renders names a fixed argument shape, and a probe that no longer matches
+# it needs that line re-rendered in the same change, not a silent pass-
+# through to whatever the deployed tree happens to hold.
+PROBE_SOURCE_REL = ("lib", "agent-platform", "host_health_remote_probe.py")
+PROBE_EXPECTED_SHA256 = "0f848d35958c62c6130c8c4311dc22ae1ec6e595792c9e51dba7080f76fd05c7"
+PROBE_INSTALLED_NAME = "host-health-probe.py"
+PROBE_INSTALLED_PATH = "/opt/builder/libexec/host-health-probe.py"
+
+# The CI-state probe's own key pair lives beside, not under, the host-health
+# config above: a different consumer (agent-platform's own CI collector)
+# polls with it, on its own schedule, and the two never share a key or a
+# comment, so a line keyed on one comment is never touched by a re-enrol
+# keyed on the other. `machines.json` is still read from `CONFIG_REL` alone
+# — this is a second identity for the same machine list, not a second list.
+CI_STATE_CONFIG_REL = (".config", "convivy", "ci-state")
+CI_STATE_KEY_COMMENT_PREFIX = "builder-ci-state-probe@"
+
+# Pinned the same way, and for the same reason, as PROBE_EXPECTED_SHA256
+# above (agent-platform commit 4c9513acb7babacbbde58de40aef69256e676191).
+CI_STATE_PROBE_SOURCE_REL = ("lib", "agent-platform", "ci_state_probe.py")
+CI_STATE_PROBE_EXPECTED_SHA256 = "7e12dd7e458093681b07269919ef7df039c2ab9173a736d1603c4fee1d0d3bac"
+CI_STATE_PROBE_INSTALLED_NAME = "ci-state-probe.py"
+CI_STATE_PROBE_INSTALLED_PATH = "/usr/local/libexec/convivy/ci_state_probe.py"
+CI_STATE_LINE_NAME = "ci_state_authorized_keys.line"
+CI_STATE_SUDOERS_CMD_NAME = "ci_state_sudoers_cmd.line"
+CI_STATE_SUDOERS_ACCOUNT_NAME = "ci_state_sudoers_account.line"
+DEFAULT_GARM_ACCOUNT = "garm"
+
+_HOST_NAME_RE = re.compile(r"[^a-z0-9-]")
+_PRINTABLE_RE = re.compile(r"^[\x20-\x7e]*$")
+_UNSAFE_CHARS = ('"', "\\", ",", "'")
+_IPV4_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+
+class Refused(Exception):
+    """Why nothing was written, or nothing was printed. Never a stack trace."""
+
+
+# --- the Keel host's own key pair and machine list (ensure-config) ---------
+
+def _reduced_host_name(raw: str) -> str:
+    """The installer's own reduction, mirrored from `host_health_config`'s
+    own `_default_host_name` (itself mirroring agent-platform's
+    `host_health.default_host_name`): lowercase, anything outside
+    `[a-z0-9-]` replaced by `-`, cut to 63 characters. Used only to build
+    this key's own `-C` comment, so a small, local copy is enough — this
+    script has no other reason to import agent-platform's own module."""
+    cleaned = _HOST_NAME_RE.sub("-", raw.lower())[:63]
+    return cleaned or "unnamed-host"
+
+
+def config_dir_for(home: Path) -> Path:
+    return home.joinpath(*CONFIG_REL)
+
+
+def ci_state_config_dir_for(home: Path) -> Path:
+    return home.joinpath(*CI_STATE_CONFIG_REL)
+
+
+def ensure_machines_json(cfg_dir: Path) -> None:
+    path = cfg_dir / MACHINES_NAME
+    if path.exists():
+        return
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{MACHINES_NAME}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps({"schema_version": 1, "machines": []}, indent=2) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    print(f"  wrote {path}")
+
+
+def ensure_key_pair(cfg_dir: Path, comment_prefix: str = KEY_COMMENT_PREFIX,
+                    run_fn=subprocess.run) -> None:
+    key_path = cfg_dir / KEY_NAME
+    if key_path.exists():
+        return
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    comment = f"{comment_prefix}{_reduced_host_name(socket.gethostname().split('.')[0])}"
+    tmp_key = cfg_dir / f".{KEY_NAME}.tmp-{os.getpid()}"
+    tmp_pub = tmp_key.with_name(tmp_key.name + ".pub")
+    result = run_fn(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(tmp_key)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        for leftover in (tmp_key, tmp_pub):
+            leftover.unlink(missing_ok=True)
+        raise Refused(f"ssh-keygen failed: {(result.stderr or result.stdout).strip()}")
+    os.chmod(tmp_key, 0o600)
+    os.chmod(tmp_pub, 0o644)
+    os.replace(tmp_key, key_path)
+    os.replace(tmp_pub, cfg_dir / PUB_NAME)
+    print(f"  generated {key_path}")
+
+
+def ensure_config(home: Path, run_fn=subprocess.run) -> None:
+    cfg_dir = config_dir_for(home)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    # Best effort only: `payload/bin/host-health-config`'s own atomic
+    # writer sets this same directory to 0755 every time it writes
+    # `stores.json`/`limits.json` into it, on the very next collector run
+    # if nothing else. The key file's own 0600 mode is what actually keeps
+    # the private key unreadable; this is defence in depth, not the thing
+    # that matters.
+    try:
+        os.chmod(cfg_dir, 0o700)
+    except OSError:
+        pass
+    ensure_machines_json(cfg_dir)
+    ensure_key_pair(cfg_dir, run_fn=run_fn)
+    print(f"  host-health machine config: {cfg_dir}")
+
+    ci_state_dir = ci_state_config_dir_for(home)
+    ci_state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(ci_state_dir, 0o700)
+    except OSError:
+        pass
+    ensure_key_pair(ci_state_dir, comment_prefix=CI_STATE_KEY_COMMENT_PREFIX, run_fn=run_fn)
+    print(f"  ci-state machine config: {ci_state_dir}")
+
+
+# --- reading the machine list -----------------------------------------------
+
+def load_machines(cfg_dir: Path) -> list[dict]:
+    path = cfg_dir / MACHINES_NAME
+    if not path.exists():
+        raise Refused(f"{path} does not exist; run `ensure-config` first")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{path} does not parse as JSON: {exc}")
+    machines = data.get("machines") if isinstance(data, dict) else None
+    if not isinstance(machines, list):
+        raise Refused(f"{path}: machines must be an array")
+    return machines
+
+
+def find_machine(machines: list[dict], name: str) -> dict:
+    for m in machines:
+        if isinstance(m, dict) and m.get("name") == name:
+            return m
+    raise Refused(f"no machine named {name!r} in machines.json; add it there first")
+
+
+# --- field safety (every value this interpolates into a quoted command) ----
+
+def check_safe_field(value: object, field_name: str) -> str:
+    """`value`, when it is printable ASCII, holds none of `"`, `\\`, `,`,
+    `'`, and does not start with `-` — refuses otherwise, naming
+    `field_name`, since every value this checks is about to sit inside the
+    `command="..."` or `from="..."` part of an `authorized_keys` line: a
+    stray `"` or `\\` could escape that quoting, a `,` could add another
+    key option, a leading `-` could be read as an option by whatever reads
+    the rendered line, and anything outside printable ASCII has no business
+    on that line at all. A `'` is refused because `shlex.quote` renders one
+    with a `"`, which would end the `command="..."` option. Shell
+    metacharacters and spaces are allowed: the render functions quote every
+    value with `shlex.quote` for the shell sshd runs the forced command
+    with."""
+    if not isinstance(value, str) or not _PRINTABLE_RE.match(value):
+        raise Refused(f"{field_name} is not printable ASCII: {value!r}")
+    for ch in _UNSAFE_CHARS:
+        if ch in value:
+            raise Refused(f"{field_name} contains {ch!r}, which is not allowed here: {value!r}")
+    if value.startswith("-"):
+        raise Refused(f"{field_name} starts with '-': {value!r}")
+    return value
+
+
+def check_safe_path_field(value: object, field_name: str) -> str:
+    """`check_safe_field`, plus a leading `/`: every path this checks is
+    about to sit inside a `command="..."` forced-command string too, and
+    an absolute path is the only shape that forced command can mean
+    regardless of what directory it happens to run from."""
+    checked = check_safe_field(value, field_name)
+    if not checked.startswith("/"):
+        raise Refused(f"{field_name} must be an absolute path: {checked!r}")
+    return checked
+
+
+def _valid_ipv4(value: str) -> bool:
+    if not _IPV4_RE.match(value):
+        return False
+    return all(0 <= int(part) <= 255 for part in value.split("."))
+
+
+def keel_ipv4(explicit_from: str | None, run_fn=subprocess.run) -> str:
+    if explicit_from is not None:
+        check_safe_field(explicit_from, "--from")
+        if not _valid_ipv4(explicit_from):
+            raise Refused(f"--from is not an IPv4 literal: {explicit_from!r}")
+        return explicit_from
+    result = run_fn(["tailscale", "ip", "-4"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Refused(
+            f"`tailscale ip -4` failed: {(result.stderr or result.stdout).strip()}; "
+            f"pass --from <ipv4> instead"
+        )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    candidate = lines[0] if lines else ""
+    if not _valid_ipv4(candidate):
+        raise Refused(f"`tailscale ip -4` printed {candidate!r}, which is not an IPv4 literal; "
+                       f"pass --from <ipv4> instead")
+    return candidate
+
+
+# --- render: the authorized_keys line for one machine -----------------------
+
+def render_line(cfg_dir: Path, machine: dict, keel_ip: str) -> str:
+    pub_path = cfg_dir / PUB_NAME
+    if not pub_path.exists():
+        raise Refused(f"{pub_path} does not exist; run `ensure-config` first")
+    pub_line = pub_path.read_text().strip()
+    if not pub_line:
+        raise Refused(f"{pub_path} is empty")
+
+    name = check_safe_field(machine.get("name"), "name")
+    role = machine.get("role")
+    if role not in ("ci", "session"):
+        raise Refused(f"{name!r}: role must be 'ci' or 'session', found {role!r}")
+
+    q = shlex.quote
+    args = [f"--machine {q(name)}", f"--role {q(role)}"]
+    ci_project = machine.get("ci_project")
+    if ci_project is not None:
+        args.append(f"--ci-project {q(check_safe_field(ci_project, 'ci_project'))}")
+    session_user = machine.get("session_user")
+    if session_user is not None:
+        args.append(f"--session-user {q(check_safe_field(session_user, 'session_user'))}")
+    for app in machine.get("apps") or []:
+        args.append(f"--app {q(check_safe_field(app, 'app'))}")
+
+    command = f"/usr/bin/python3 -I {PROBE_INSTALLED_PATH} " + " ".join(args)
+    return (
+        "restrict,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,"
+        f'from="{keel_ip}",command="{command}" {pub_line}'
+    )
+
+
+def render_ci_state_line(ci_state_cfg_dir: Path, machine: dict, keel_ip: str) -> str:
+    """The second `authorized_keys` line every machine in `machines.json`
+    gets, forcing agent-platform's own `ci_state_probe.py` instead of the
+    health probe: a `ci` machine's own `garm_cli` field, when present, adds
+    `--garm-cli`; a `session` machine never gets it."""
+    pub_path = ci_state_cfg_dir / PUB_NAME
+    if not pub_path.exists():
+        raise Refused(f"{pub_path} does not exist; run `ensure-config` first")
+    pub_line = pub_path.read_text().strip()
+    if not pub_line:
+        raise Refused(f"{pub_path} is empty")
+
+    name = check_safe_field(machine.get("name"), "name")
+    role = machine.get("role")
+    if role not in ("ci", "session"):
+        raise Refused(f"{name!r}: role must be 'ci' or 'session', found {role!r}")
+
+    command = f"/usr/bin/python3 -I {CI_STATE_PROBE_INSTALLED_PATH}"
+    garm_cli = machine.get("garm_cli")
+    if garm_cli is not None:
+        command += f" --garm-cli {shlex.quote(check_safe_path_field(garm_cli, 'garm_cli'))}"
+
+    return (
+        "restrict,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,"
+        f'from="{keel_ip}",command="{command}" {pub_line}'
+    )
+
+
+# --- bundle: a folder the operator carries to the machine -------------------
+
+def _find_probe_source(home: Path, rel: tuple[str, ...] = PROBE_SOURCE_REL) -> Path:
+    deploy = home / ".local" / "deploy"
+    for area in ("agent-platform-shared", "agent-platform"):
+        candidate = deploy / area / Path(*rel)
+        if candidate.is_file():
+            return candidate
+    raise Refused(
+        f"could not find {Path(*rel)} under {deploy}/agent-platform-shared or "
+        f"{deploy}/agent-platform"
+    )
+
+
+_ENROL_SH = """#!/bin/sh
+# enrol.sh -- installs this bundle's probe and ssh key line on this machine.
+# Run with sudo, from this bundle's own folder:
+#     sudo sh enrol.sh
+set -eu
+
+# Every file this script reads comes from a private copy of the bundle,
+# made before the manifest check, so a file swapped in the bundle folder
+# after the check is never read. The copy is a fresh mktemp directory
+# under /tmp, which is sticky, so nobody else can rename or replace it.
+SRC_DIR=$(cd "$(dirname "$0")" && pwd)
+BUNDLE_DIR=$(mktemp -d /tmp/builder-enrol.XXXXXX)
+trap 'rm -rf "$BUNDLE_DIR"' EXIT
+chmod 700 "$BUNDLE_DIR"
+for f in "$SRC_DIR"/*; do
+    if [ -L "$f" ]; then
+        echo "enrol.sh: $f is a symbolic link; refusing" >&2
+        exit 1
+    fi
+    if [ -f "$f" ]; then
+        cp "$f" "$BUNDLE_DIR/"
+    fi
+done
+PROBE_SRC="$BUNDLE_DIR/host-health-probe.py"
+LINE_FILE="$BUNDLE_DIR/authorized_keys.line"
+MANIFEST="$BUNDLE_DIR/manifest.sha256"
+ACCOUNT="${BUILDER_PROBE_ACCOUNT:-builder-probe}"
+LIBEXEC_DIR="${BUILDER_PROBE_LIBEXEC_DIR:-/opt/builder/libexec}"
+PROBE_DEST="$LIBEXEC_DIR/host-health-probe.py"
+CI_STATE_PROBE_SRC="$BUNDLE_DIR/ci-state-probe.py"
+CI_STATE_LINE_FILE="$BUNDLE_DIR/ci_state_authorized_keys.line"
+CI_STATE_LIBEXEC_DIR="${BUILDER_PROBE_CI_STATE_LIBEXEC_DIR:-/usr/local/libexec/convivy}"
+CI_STATE_PROBE_DEST="$CI_STATE_LIBEXEC_DIR/ci_state_probe.py"
+SUDOERS_CMD_FILE="$BUNDLE_DIR/ci_state_sudoers_cmd.line"
+SUDOERS_ACCOUNT_FILE="$BUNDLE_DIR/ci_state_sudoers_account.line"
+SUDOERS_DIR="${BUILDER_PROBE_SUDOERS_DIR:-/etc/sudoers.d}"
+SUDOERS_DEST="$SUDOERS_DIR/builder-ci-state-probe"
+VISUDO="${BUILDER_PROBE_VISUDO:-visudo}"
+# Set only by this repository's own test suite, never by an operator: skips
+# the root check, the OS account creation, the Xcode and Tailscale SSH
+# checks, and every chown, so the manifest check and the authorized_keys
+# replace can be exercised unprivileged against a throwaway directory.
+TEST_MODE="${BUILDER_PROBE_TEST:-}"
+
+if [ -z "$TEST_MODE" ] && [ "$(id -u)" -ne 0 ]; then
+    echo "enrol.sh: run this with sudo" >&2
+    exit 1
+fi
+
+echo "==> verifying the bundle"
+if [ ! -f "$MANIFEST" ]; then
+    echo "enrol.sh: $MANIFEST is missing; refusing" >&2
+    exit 1
+fi
+(
+    cd "$BUNDLE_DIR"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c manifest.sha256
+    else
+        shasum -a 256 -c manifest.sha256
+    fi
+)
+
+OS="${BUILDER_PROBE_OS:-$(uname -s)}"
+
+# The sudoers drop-in below is Linux-only: a garm_cli entry makes no sense
+# on a Mac session host, so a bundle built for one is refused outright,
+# before anything else in this script runs, rather than silently skipped.
+if [ "$OS" = "Darwin" ] && [ -f "$SUDOERS_CMD_FILE" ]; then
+    echo "enrol.sh: a garm_cli entry is Linux-only; refusing on macOS" >&2
+    exit 1
+fi
+
+if [ -z "$TEST_MODE" ]; then
+    if [ "$OS" = "Darwin" ]; then
+        echo "==> checking for the command line tools"
+        if ! xcode-select -p >/dev/null 2>&1; then
+            echo "enrol.sh: the Xcode command line tools are not installed." >&2
+            echo "  Install them first: xcode-select --install" >&2
+            exit 1
+        fi
+    fi
+
+    echo "==> checking Tailscale SSH"
+    if command -v tailscale >/dev/null 2>&1; then
+        if tailscale debug prefs 2>/dev/null | grep -q '"RunSSH": *true'; then
+            echo "enrol.sh: Tailscale SSH is serving this machine's port 22." >&2
+            echo "  Turn it off first: sudo tailscale set --ssh=false" >&2
+            exit 1
+        fi
+    fi
+
+    echo "==> creating the $ACCOUNT account"
+    if [ "$OS" = "Darwin" ]; then
+        # The account's record in the local directory node, which is not a home directory.
+        RECORD="/Users/$ACCOUNT"
+        if ! dscl . -read "$RECORD" >/dev/null 2>&1; then
+            LAST_UID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+            NEW_UID=$((LAST_UID + 1))
+            if [ "$NEW_UID" -lt 500 ]; then
+                NEW_UID=499
+            fi
+            HOME_DIR="/var/$ACCOUNT"
+            dscl . -create "$RECORD"
+            dscl . -create "$RECORD" UserShell /bin/sh
+            dscl . -create "$RECORD" RealName "Builder host-health probe"
+            dscl . -create "$RECORD" UniqueID "$NEW_UID"
+            dscl . -create "$RECORD" PrimaryGroupID 20
+            dscl . -create "$RECORD" NFSHomeDirectory "$HOME_DIR"
+            dscl . -create "$RECORD" IsHidden 1
+            mkdir -p "$HOME_DIR"
+            chown "$ACCOUNT":staff "$HOME_DIR"
+            chmod 700 "$HOME_DIR"
+        fi
+        HOME_DIR=$(dscl . -read "$RECORD" NFSHomeDirectory | awk '{print $2}')
+        if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
+            dscl . -append /Groups/com.apple.access_ssh GroupMembership "$ACCOUNT" 2>/dev/null || true
+        fi
+    else
+        if ! id "$ACCOUNT" >/dev/null 2>&1; then
+            useradd --system --create-home --shell /bin/sh "$ACCOUNT"
+        fi
+        HOME_DIR=$(getent passwd "$ACCOUNT" | cut -d: -f6)
+    fi
+    echo "==> locking down $HOME_DIR"
+    chown "$ACCOUNT" "$HOME_DIR"
+    chmod go-w "$HOME_DIR"
+else
+    : "${BUILDER_PROBE_HOME:?BUILDER_PROBE_HOME must be set when BUILDER_PROBE_TEST is set}"
+    HOME_DIR="$BUILDER_PROBE_HOME"
+    mkdir -p "$HOME_DIR"
+fi
+
+echo "==> installing the probe to $PROBE_DEST"
+mkdir -p "$LIBEXEC_DIR"
+TMP_PROBE="$LIBEXEC_DIR/.host-health-probe.py.tmp.$$"
+cp "$PROBE_SRC" "$TMP_PROBE"
+if [ -z "$TEST_MODE" ]; then
+    chown root "$LIBEXEC_DIR" "$TMP_PROBE"
+    chmod 755 "$LIBEXEC_DIR"
+fi
+chmod 555 "$TMP_PROBE"
+mv "$TMP_PROBE" "$PROBE_DEST"
+
+echo "==> installing the CI-state probe to $CI_STATE_PROBE_DEST"
+mkdir -p "$CI_STATE_LIBEXEC_DIR"
+TMP_CI_STATE_PROBE="$CI_STATE_LIBEXEC_DIR/.ci_state_probe.py.tmp.$$"
+cp "$CI_STATE_PROBE_SRC" "$TMP_CI_STATE_PROBE"
+if [ -z "$TEST_MODE" ]; then
+    chown root "$CI_STATE_LIBEXEC_DIR" "$TMP_CI_STATE_PROBE"
+    chmod 755 "$CI_STATE_LIBEXEC_DIR"
+fi
+chmod 555 "$TMP_CI_STATE_PROBE"
+mv "$TMP_CI_STATE_PROBE" "$CI_STATE_PROBE_DEST"
+
+echo "==> writing the authorized_keys lines"
+SSH_DIR="$HOME_DIR/.ssh"
+AUTH_FILE="$SSH_DIR/authorized_keys"
+mkdir -p "$SSH_DIR"
+chmod 700 "$SSH_DIR"
+if [ -z "$TEST_MODE" ]; then
+    chown "$ACCOUNT" "$SSH_DIR"
+fi
+
+# Replaces, in $AUTH_FILE, only the line ending with $1's own comment (its
+# last whitespace-separated field) with $1 itself, leaving every other
+# line — including the other probe's own line, keyed on a different
+# comment — untouched.
+replace_keyed_line() {
+    NEW_LINE="$1"
+    COMMENT=$(printf '%s' "$NEW_LINE" | awk '{print $NF}')
+    TMP_AUTH="$SSH_DIR/.authorized_keys.tmp.$$"
+    if [ -s "$AUTH_FILE" ]; then
+        grep -v -- "$COMMENT\\$" "$AUTH_FILE" > "$TMP_AUTH" || true
+    else
+        : > "$TMP_AUTH"
+    fi
+    printf '%s\\n' "$NEW_LINE" >> "$TMP_AUTH"
+    chmod 600 "$TMP_AUTH"
+    if [ -z "$TEST_MODE" ]; then
+        chown "$ACCOUNT" "$TMP_AUTH"
+    fi
+    mv "$TMP_AUTH" "$AUTH_FILE"
+}
+
+replace_keyed_line "$(cat "$LINE_FILE")"
+replace_keyed_line "$(cat "$CI_STATE_LINE_FILE")"
+
+if [ -f "$SUDOERS_CMD_FILE" ]; then
+    echo "==> installing $SUDOERS_DEST"
+    GARM_ACCOUNT=$(cat "$SUDOERS_ACCOUNT_FILE")
+    GARM_CMD=$(cat "$SUDOERS_CMD_FILE")
+    mkdir -p "$SUDOERS_DIR"
+    TMP_SUDOERS="$SUDOERS_DIR/.builder-ci-state-probe.tmp.$$"
+    printf '%s ALL=(%s) NOPASSWD: %s\\n' "$ACCOUNT" "$GARM_ACCOUNT" "$GARM_CMD" > "$TMP_SUDOERS"
+    chmod 440 "$TMP_SUDOERS"
+    if ! "$VISUDO" -cf "$TMP_SUDOERS" >/dev/null 2>&1; then
+        echo "enrol.sh: visudo rejected the builder-ci-state-probe sudoers drop-in; refusing" >&2
+        rm -f "$TMP_SUDOERS"
+        exit 1
+    fi
+    if [ -z "$TEST_MODE" ]; then
+        chown root "$TMP_SUDOERS"
+    fi
+    mv "$TMP_SUDOERS" "$SUDOERS_DEST"
+fi
+
+echo "enrol.sh: done. $ACCOUNT answers only the host-health and CI-state probes, only from the key lines' own from= address."
+"""
+
+
+def bundle(cfg_dir: Path, home: Path, machine: dict, out_dir: Path, keel_ip: str) -> None:
+    line = render_line(cfg_dir, machine, keel_ip)
+    probe_path = _find_probe_source(home)
+    probe_bytes = probe_path.read_bytes()
+    digest = hashlib.sha256(probe_bytes).hexdigest()
+    if digest != PROBE_EXPECTED_SHA256:
+        raise Refused(
+            f"{probe_path} does not match the probe this script is pinned to "
+            f"(expected sha256 {PROBE_EXPECTED_SHA256}, found {digest}); refusing to bundle it"
+        )
+
+    ci_state_line = render_ci_state_line(ci_state_config_dir_for(home), machine, keel_ip)
+    ci_state_probe_path = _find_probe_source(home, CI_STATE_PROBE_SOURCE_REL)
+    ci_state_probe_bytes = ci_state_probe_path.read_bytes()
+    ci_state_digest = hashlib.sha256(ci_state_probe_bytes).hexdigest()
+    if ci_state_digest != CI_STATE_PROBE_EXPECTED_SHA256:
+        raise Refused(
+            f"{ci_state_probe_path} does not match the probe this script is pinned to "
+            f"(expected sha256 {CI_STATE_PROBE_EXPECTED_SHA256}, found {ci_state_digest}); "
+            f"refusing to bundle it"
+        )
+
+    garm_cli, garm_account = machine.get("garm_cli"), None
+    if garm_cli is not None:
+        garm_cli = check_safe_path_field(garm_cli, "garm_cli")
+        garm_account = check_safe_field(machine.get("garm_account") or DEFAULT_GARM_ACCOUNT,
+                                        "garm_account")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if any(out_dir.iterdir()):
+        raise Refused(f"{out_dir} is not empty; refusing to write a bundle into it")
+
+    (out_dir / PROBE_INSTALLED_NAME).write_bytes(probe_bytes)
+    (out_dir / "authorized_keys.line").write_text(line + "\n")
+    (out_dir / CI_STATE_PROBE_INSTALLED_NAME).write_bytes(ci_state_probe_bytes)
+    (out_dir / CI_STATE_LINE_NAME).write_text(ci_state_line + "\n")
+    manifest_names = [PROBE_INSTALLED_NAME, "authorized_keys.line",
+                      CI_STATE_PROBE_INSTALLED_NAME, CI_STATE_LINE_NAME]
+    if garm_cli is not None:
+        (out_dir / CI_STATE_SUDOERS_CMD_NAME).write_text(f"{garm_cli} runner list --format json\n")
+        (out_dir / CI_STATE_SUDOERS_ACCOUNT_NAME).write_text(f"{garm_account}\n")
+        manifest_names += [CI_STATE_SUDOERS_CMD_NAME, CI_STATE_SUDOERS_ACCOUNT_NAME]
+    (out_dir / "enrol.sh").write_text(_ENROL_SH)
+    os.chmod(out_dir / "enrol.sh", 0o755)
+    manifest_names.append("enrol.sh")
+
+    manifest_lines = []
+    for fname in manifest_names:
+        h = hashlib.sha256((out_dir / fname).read_bytes()).hexdigest()
+        manifest_lines.append(f"{h}  {fname}")
+    (out_dir / "manifest.sha256").write_text("\n".join(manifest_lines) + "\n")
+    print(f"  wrote {out_dir}")
+
+
+# --- pin: trust a machine's own ssh host keys --------------------------------
+
+def pin(cfg_dir: Path, machine: dict, run_fn=subprocess.run, input_fn=input) -> None:
+    name, address = machine["name"], machine["address"]
+    scan = run_fn(["ssh-keyscan", "-T", "15", address], capture_output=True, text=True, timeout=25)
+    lines = [line for line in scan.stdout.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if not lines:
+        raise Refused(
+            f"ssh-keyscan found no host keys for {name!r} ({address}): "
+            f"{(scan.stderr or '').strip() or 'no output'}"
+        )
+    fingerprints = run_fn(["ssh-keygen", "-lf", "-"], input="\n".join(lines) + "\n",
+                          capture_output=True, text=True)
+    print(f"host keys offered by {name!r} ({address}):")
+    print(fingerprints.stdout.strip() or "\n".join(lines))
+    answer = input_fn(
+        f"Trust these host keys for {name!r}? Type yes to add them, anything else to stop: "
+    )
+    if answer.strip() != "yes":
+        print(f"  not pinned: {name!r}'s host keys were not added")
+        return
+
+    known_hosts = cfg_dir / KNOWN_HOSTS_NAME
+    existing = known_hosts.read_text() if known_hosts.exists() else ""
+    existing_lines = set(existing.splitlines())
+    new_lines = [line for line in lines if line not in existing_lines]
+    if not new_lines:
+        print(f"  {name!r}'s host keys are already pinned")
+        return
+    text = existing
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "\n".join(new_lines) + "\n"
+    tmp = known_hosts.with_name(f".{KNOWN_HOSTS_NAME}.tmp-{os.getpid()}")
+    tmp.write_text(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, known_hosts)
+    print(f"  pinned {len(new_lines)} host key(s) for {name!r} to {known_hosts}")
+
+
+# --- argv ---------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_home(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--home", type=Path, default=Path.home(),
+                       help="the account host-health-poll runs as (default: this process's own "
+                            "home)")
+
+    p_ensure = sub.add_parser("ensure-config", help="create the key pair and machines.json "
+                                                      "when either is absent")
+    add_home(p_ensure)
+
+    p_render = sub.add_parser("render", help="print one machine's authorized_keys line")
+    p_render.add_argument("name")
+    add_home(p_render)
+    p_render.add_argument("--from", dest="explicit_from",
+                          help="the Keel host's own IPv4 (default: `tailscale ip -4`)")
+
+    p_bundle = sub.add_parser("bundle", help="write a folder the operator carries to the machine")
+    p_bundle.add_argument("name")
+    p_bundle.add_argument("dir", type=Path)
+    add_home(p_bundle)
+    p_bundle.add_argument("--from", dest="explicit_from",
+                         help="the Keel host's own IPv4 (default: `tailscale ip -4`)")
+
+    p_pin = sub.add_parser("pin", help="read and trust a machine's own ssh host keys")
+    p_pin.add_argument("name")
+    add_home(p_pin)
+
+    args = parser.parse_args(argv)
+    home = args.home.expanduser()
+    cfg_dir = config_dir_for(home)
+
+    try:
+        if args.cmd == "ensure-config":
+            ensure_config(home)
+        elif args.cmd == "render":
+            machines = load_machines(cfg_dir)
+            machine = find_machine(machines, args.name)
+            ip = keel_ipv4(args.explicit_from)
+            print(render_line(cfg_dir, machine, ip))
+        elif args.cmd == "bundle":
+            machines = load_machines(cfg_dir)
+            machine = find_machine(machines, args.name)
+            ip = keel_ipv4(args.explicit_from)
+            bundle(cfg_dir, home, machine, args.dir, ip)
+        elif args.cmd == "pin":
+            machines = load_machines(cfg_dir)
+            machine = find_machine(machines, args.name)
+            pin(cfg_dir, machine)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

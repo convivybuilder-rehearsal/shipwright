@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Write or merge the host-health collector's own config: the store list and
+the limits policy (build plan sections 2.2/2.3), and `HOST_HEALTH_SLATE` in
+`session-agent.env` (section 2's point 4).
+
+    host-health-config --home <dir> --root <dir> --state <dir>
+
+Run as the collector account itself, from `jobs/host-health-collect.toml`'s
+own `prepare` (never `creates`, so this runs on every `install-jobs`, which
+is what gives an update its merge — see that declaration's own comment).
+`--home`, `--root` and `--state` are the job's own `{home}`, `{root}` and
+`{state}` placeholders, resolved for the account already running this.
+
+**THE MERGE RULE LIVES IN AGENT-PLATFORM, NOT HERE.** `host_health.
+merge_store_list` and `merge_policy`, imported from the deployed tree
+`--home` names (`{home}/.local/deploy/agent-platform-shared` on a two- or
+three-account install, `{home}/.local/deploy/agent-platform` on a
+single-account one — tried in that order, since this script does not know
+which shape it is running on and both place the same module under
+`lib/agent-platform`), are the one place that keeps an operator's edits on
+every later run: an `origin: "operator"` store survives untouched, an
+`origin: "installer"` one is replaced, and a limit the operator set —
+`null` included — is never touched. `stores.json`'s own `host` and
+`probes` are the one part that merge function cannot set (it only ever
+reads them back from what already exists), so a FIRST write — no existing
+file — builds them directly instead of calling it.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import pwd
+import re
+import socket
+import sys
+import types
+from pathlib import Path
+
+PROG = "host-health-config"
+
+STORES_NAME = "stores.json"
+LIMITS_NAME = "limits.json"
+SESSION_AGENT_ENV = (".config", "convivy", "session-agent.env")
+
+# `HOST_HEALTH_SLATE`'s own key, duplicated from `payload/lib/builder_backup/
+# watch.py`'s `HOST_HEALTH_SLATE_KEY` for the reason that module's own
+# docstring gives: this ships under `payload/` too, and the two must never
+# read a different key out of step with each other.
+HOST_HEALTH_SLATE_KEY = "HOST_HEALTH_SLATE"
+
+# The steward's own session: `bin/install-payload` always places the
+# steward's charter at `<root>/steward` (`--steward-dir`'s own default), and
+# that directory's name is the one every reader of this file needs — the
+# Slate board every host-health alert card opens on, until an operator
+# changes it by hand.
+STEWARD_SESSION = "steward"
+
+# section 1.3's defaults: free space under 15%, no declared backup tool, and
+# no successful backup within 6 hours. Every other key ships with no limit
+# (the build plan's own table), because no occurrence names a threshold for
+# it yet.
+DEFAULT_LIMITS = {
+    "disk.free_pct": {"limit": 15, "comparator": ">="},
+    "backup.configured": {"limit": 1, "comparator": ">="},
+    "tm.last_success_age_s": {"limit": 21600, "comparator": "<="},
+}
+
+_HOST_NAME_RE = re.compile(r"[^a-z0-9-]")
+
+
+class Refused(Exception):
+    """Why nothing was written. Never a stack trace."""
+
+
+def _default_host_name(raw: str) -> str:
+    """The installer's own reduction (build plan section 2.2): lowercase,
+    anything outside `[a-z0-9-]` replaced by `-`, cut to 63 characters.
+    Mirrors `host_health.default_host_name`, inlined because this is called
+    only on a first write, before this function's caller has confirmed that
+    module can even be found."""
+    cleaned = _HOST_NAME_RE.sub("-", raw.lower())[:63]
+    return cleaned or "unnamed-host"
+
+
+def _load_host_health(home: Path) -> types.ModuleType:
+    """`host_health`, loaded from whichever of the two deploy areas
+    `home` actually has — never a plain `import`, since this script ships
+    under `payload/`, a different repository from the module's own, and
+    never on `sys.path` by default."""
+    deploy = home / ".local" / "deploy"
+    for area in ("agent-platform-shared", "agent-platform"):
+        candidate = deploy / area / "lib" / "agent-platform" / "host_health.py"
+        if candidate.is_file():
+            # It imports its neighbours in that folder by name.
+            sys.path.insert(0, str(candidate.parent))
+            spec = importlib.util.spec_from_file_location("host_health", candidate)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise Refused(
+        f"could not find host_health.py under {deploy}/agent-platform-shared or "
+        f"{deploy}/agent-platform. Nothing was written."
+    )
+
+
+def installer_stores(root: Path, state: Path) -> list[dict]:
+    """The installer's own entries (section 2.2's `origin: "installer"`
+    rows): the run directories, the agent worktrees, this account's own
+    pytest scratch root, builder-update's own pre-deploy snapshots (pruned
+    only once an update finishes — an interrupted one's snapshot is not,
+    and can hold a full knowledge-repository copy), and the local
+    builder-backup destination."""
+    me = pwd.getpwuid(os.getuid())
+    pytest_tmp = Path("/private/tmp") / f"claude-{me.pw_uid}" / f"pytest-of-{me.pw_name}"
+    return [
+        {"name": "run-records", "path": str(root / "agent-runs"), "origin": "installer",
+         "fix": "Remove old run directories under agent-runs/ that are no longer needed."},
+        {"name": "agent-worktrees", "path": str(root / "worktrees"), "origin": "installer",
+         "fix": "Remove a worktree for work that has already merged."},
+        {"name": "test-temp", "path": str(pytest_tmp), "origin": "installer",
+         "fix": "Clear a directory a killed test run left behind."},
+        {"name": "pre-deploy-backups", "path": str(state / "builder-update"), "origin": "installer",
+         "fix": "A finished update's own snapshot is pruned automatically; one from an "
+                "update that failed or was interrupted is not. Remove it once you have "
+                "confirmed the install is sound."},
+        {"name": "builder-backup", "path": str(state / "builder-backup"), "origin": "installer",
+         "fix": None},
+    ]
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        text = path.read_text()
+    except OSError as exc:
+        raise Refused(f"{path} could not be read: {exc}. Nothing was written.")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise Refused(
+            f"{path} exists but does not parse as JSON ({exc}); fix or remove it by hand "
+            f"before this can merge it. Nothing was written."
+        )
+    if not isinstance(data, dict):
+        raise Refused(f"{path} exists but is not a JSON object. Nothing was written.")
+    return data
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o755)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def write_stores(path: Path, hh, entries: list[dict], raw_hostname: str) -> None:
+    existing = _read_json(path)
+    if existing is None:
+        merged = {
+            "schema_version": 1,
+            "host": _default_host_name(raw_hostname),
+            "probes": {"backup": None, "ci": None},
+            "stores": entries,
+        }
+    else:
+        merged = hh.merge_store_list(existing, entries)
+    _write_json_atomic(path, merged)
+
+
+def write_policy(path: Path, hh) -> None:
+    existing = _read_json(path)
+    for key, default in DEFAULT_LIMITS.items():
+        current = (existing or {}).get("limits", {}).get(key, "__absent__")
+        if current not in ("__absent__", default):
+            print(f"  warning: {path} already sets {key} to {current!r}; the installer's "
+                  f"default ({default!r}) is kept out, not overwritten.")
+    merged = hh.merge_policy(existing, {"limits": DEFAULT_LIMITS})
+    _write_json_atomic(path, merged)
+
+
+def ensure_host_health_slate(home: Path) -> None:
+    """`HOST_HEALTH_SLATE` in `session-agent.env`, added only when the key is
+    wholly absent from the file — an operator's own value, `""` included,
+    is left exactly as it is."""
+    path = home.joinpath(*SESSION_AGENT_ENV)
+    text = path.read_text() if path.exists() else ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        key, _, _ = stripped.partition("=")
+        if key.strip() == HOST_HEALTH_SLATE_KEY:
+            return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += f"{HOST_HEALTH_SLATE_KEY}={STEWARD_SESSION}\n"
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    print(f"  set {HOST_HEALTH_SLATE_KEY}={STEWARD_SESSION} in {path}")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--home", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--state", required=True, type=Path)
+    args = parser.parse_args(argv)
+
+    try:
+        hh = _load_host_health(args.home)
+        config_dir = args.home / ".config" / "convivy" / "host-health"
+        write_stores(config_dir / STORES_NAME, hh, installer_stores(args.root, args.state),
+                    socket.gethostname().split(".")[0])
+        write_policy(config_dir / LIMITS_NAME, hh)
+        ensure_host_health_slate(args.home)
+    except Refused as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+    print(f"  host-health config: {config_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

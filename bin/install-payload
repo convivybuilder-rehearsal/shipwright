@@ -141,6 +141,10 @@ MACHINE_FILE="$HOME/.claude/CLAUDE.md"
 # given above: the installer must pick the same settings file the agent does.
 PRODUCT_CONFIG_DIR="$REAL_HOME/.config/convivy"
 CONFIG="${BUILDER_SESSION_AGENT_ENV:-$PRODUCT_CONFIG_DIR/session-agent.env}"
+# Read for the entities list (the multi-entity refusal, below): the same
+# record `bin/account_entities.py`'s own `DEFAULT_INSTALL_JSON` names, and
+# every other tool that reads entities defaults to.
+INSTALL_JSON="/opt/builder/install.json"
 ALLOW_NON_MAIN=0
 FORCE=0
 DRY_RUN=0
@@ -152,7 +156,8 @@ usage: install-payload [--ref=<git-ref>] [--expect-commit=<sha>]
                        [--repo=<path>] [--deploy=<dir>]
                        [--skills=<dir>] [--root=<dir>] [--steward-dir=<dir>]
                        [--machine-file=<file>]
-                       [--config=<file>] [--allow-non-main] [--force]
+                       [--config=<file>] [--install-json=<file>]
+                       [--allow-non-main] [--force]
                        [--dry-run] [--status]
 
   --ref=<git-ref>    Ref to install from (default: stable when the checkout
@@ -186,6 +191,10 @@ usage: install-payload [--ref=<git-ref>] [--expect-commit=<sha>]
   --config=<file>    The session agent's settings file, where CREWS_ROOT lives.
                      Default ~/.config/convivy/session-agent.env, or
                      $BUILDER_SESSION_AGENT_ENV.
+  --install-json=<file>
+                     The install's own record, read for the entities list.
+                     Default /opt/builder/install.json. More than one entity
+                     with a local knowledge origin is refused.
   --allow-non-main   Permit a ref other than main. Recorded in the stamp.
   --force            Replace a live skill path that is not already this
                      script's own symlink. Without it, such a path is refused
@@ -210,6 +219,7 @@ for arg in "$@"; do
     --steward-dir=*) STEWARD_DIR=${arg#--steward-dir=} ;;
     --machine-file=*) MACHINE_FILE=${arg#--machine-file=} ;;
     --config=*) CONFIG=${arg#--config=} ;;
+    --install-json=*) INSTALL_JSON=${arg#--install-json=} ;;
     --allow-non-main) ALLOW_NON_MAIN=1 ;;
     --force) FORCE=1 ;;
     --dry-run) DRY_RUN=1 ;;
@@ -483,6 +493,10 @@ done
 # What this run would do, decided here so the dry run and the real run answer
 # from one place rather than from two conditions that can drift apart.
 KB_ACTION="create"
+# A fresh checkout is always local — this script is what gives it a local
+# origin, below — so this is the right default before any existing one is
+# read; a kept checkout's own origin decides it instead, just below.
+kb_origin_local=true
 if [ -e "$KB_DIR" ]; then
   if [ -d "$KB_DIR/.git" ] || [ -f "$KB_DIR/.git" ]; then
     KB_ACTION="keep"
@@ -496,21 +510,20 @@ if [ -e "$KB_DIR" ]; then
     if [ -z "$kb_origin" ]; then
       die "$KB_DIR is a git repository with no 'origin' remote, so every knowledge write would be refused: give it one, or move it aside and run again; nothing has been changed"
     fi
-    # A hosted remote's reachability is not this script's to judge, so only a
-    # local path is checked for existence. **git names a hosted remote in two
-    # notations, and both have to be recognized.** The first version knew only
-    # `scheme://`, so the SSH shorthand `git@github.com:org/repo.git` fell through
-    # as a local path, was reported as not existing, and refused the install on a
-    # machine whose knowledge repository has used that remote for months. The
-    # shorthand is the rule git itself applies: a colon with no slash before it.
-    case "$kb_origin" in
-      *://*) kb_origin_local=false ;;
-      *:*) case "${kb_origin%%:*}" in
-             */*) kb_origin_local=true ;;   # a slash before the colon: a path that contains a colon
-             *) kb_origin_local=false ;;    # host:path, the SSH shorthand
-           esac ;;
-      *) kb_origin_local=true ;;
+    # ONE SHARED ANSWER FOR "LOCAL OR GITHUB" (platform decision 0113 item 7,
+    # company decision 0013): every tool that routes an account by it reads
+    # `bin/knowledge_origin.py`, rather than each guessing from the URL's
+    # shape separately. It reads `origin` itself, as this account — never as
+    # root, since install-payload always runs as the agents account already.
+    KB_ORIGIN_KIND=$(python3 -I "$REPO/bin/knowledge_origin.py" --checkout "$KB_DIR") \
+      || die "could not tell whether $KB_DIR's origin is local or on GitHub"
+    case "$KB_ORIGIN_KIND" in
+      local) kb_origin_local=true ;;
+      github) kb_origin_local=false ;;
+      *) die "knowledge_origin.py answered '$KB_ORIGIN_KIND' for $KB_DIR, neither local nor github" ;;
     esac
+    # A hosted remote's reachability is not this script's to judge, so only a
+    # local path is checked for existence.
     if $kb_origin_local && [ ! -d "$kb_origin" ]; then
       die "$KB_DIR has its 'origin' at $kb_origin, which does not exist, so every knowledge write would be refused: restore it, re-point origin, or move the repository aside and run again; nothing has been changed"
     fi
@@ -520,6 +533,32 @@ if [ -e "$KB_DIR" ]; then
     # both want a person rather than this script.
     die "$KB_DIR exists and is not a git repository, so this install will not touch it: move it aside and run again; nothing has been changed"
   fi
+fi
+
+# More than one entity needs the knowledge repository on GitHub. Refused
+# here, before anything about the knowledge repository is created or
+# touched, on a fresh install (KB_ACTION=create, always local) and when a
+# second entity is added to one already running this step again
+# (KB_ACTION=keep, read above).
+ENTITY_COUNT=$(python3 -I - "$INSTALL_JSON" "$REPO/bin" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import account_entities as ae
+print(len(ae.read_entities(sys.argv[1])))
+PY
+) || die "could not read the entities in $INSTALL_JSON"
+if [ "$ENTITY_COUNT" -gt 1 ] && $kb_origin_local; then
+  # The one copy of this sentence: bin/knowledge_origin.py's own
+  # multi_entity_local_refusal, also printed by bin/builder-install's own
+  # earlier preflight for the same rule.
+  MULTI_ENTITY_REFUSAL=$(python3 -I - "$ENTITY_COUNT" "$REPO/bin" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import knowledge_origin as ko
+print(ko.multi_entity_local_refusal(int(sys.argv[1])))
+PY
+  ) || die "could not build the multi-entity refusal message"
+  die "$MULTI_ENTITY_REFUSAL. Nothing has been changed"
 fi
 
 # **THE ROOT MARKER**, the first condition for trusting a root.
@@ -572,9 +611,9 @@ fi
 # and prints; `apply` writes.
 update_seed() {
   python3 -I - "$@" <<'PY'
-import difflib, os, pathlib, shutil, stat, subprocess, sys, tempfile
+import base64, difflib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile
 
-mode, seed, origin, commit, handoff, prog = sys.argv[1:7]
+mode, seed, origin, commit, handoff, prog, bindir, payload_dir, dry_run = sys.argv[1:10]
 seed, handoff = pathlib.Path(seed), pathlib.Path(handoff)
 MARKER = ".builder-updates"
 
@@ -597,13 +636,26 @@ def blob(ref, rel):
     r = git("cat-file", "blob", f"{ref}:{rel}")
     return r.stdout if r.returncode == 0 else None
 
-head = out("rev-parse", "--verify", "refs/heads/main^{commit}")
+if mode == "advise":
+    resolved = git("rev-parse", "--verify", "refs/heads/main^{commit}")
+    if resolved.returncode != 0:
+        resolved = git("rev-parse", "--verify", "HEAD^{commit}")
+    if resolved.returncode != 0:
+        sys.exit(f"could not read {origin}'s current commit to say which starter files to add")
+    head = resolved.stdout.decode().strip()
+else:
+    head = out("rev-parse", "--verify", "refs/heads/main^{commit}")
 
 adds, replaces, handed = [], [], []
 for src in sorted(seed.rglob("*")):
     if not src.is_file():
         continue
     rel = src.relative_to(seed).as_posix()
+    # **THE MODE TRAVELS WITH THE FILE**, since a handful of seeded scripts
+    # (the knowledge repository's own CI scripts) are executable, and a plain
+    # 100644 tree entry for one of those would ship it without its execute
+    # bit, whether committed here or proposed to a hosted repository.
+    file_mode = "100755" if src.stat().st_mode & 0o111 else "100644"
     new = src.read_bytes().replace(b"@RELEASE@", commit.encode())
     current = blob(head, rel)
     if current == new:
@@ -612,21 +664,88 @@ for src in sorted(seed.rglob("*")):
                   "--grep=^The starter set", head, "--", rel)
     base = blob(shipped, rel) if shipped else None
     if current is None and base is None:
-        adds.append((rel, new))
+        adds.append((rel, file_mode, new))
     elif current is not None and current == base:
-        replaces.append((rel, new))
+        replaces.append((rel, file_mode, new))
     else:
         handed.append((rel, new, base, current))
 
 if mode == "plan":
-    for rel, _ in adds:
+    for rel, *_ in adds:
         print(f"  would add {rel} to the knowledge repository")
-    for rel, _ in replaces:
+    for rel, *_ in replaces:
         print(f"  would replace {rel}, which is as Builder shipped it, with this release's version")
     for rel, *_ in handed:
         print(f"  would leave {rel}, which differs from what Builder shipped, and hand this release's version to the steward")
     if not (adds or replaces or handed):
         print("  the starter set in the knowledge repository is already this release's")
+    sys.exit(0)
+
+# **A HOSTED REMOTE IS NEVER WRITTEN TO FROM HERE**, so `advise` prints the
+# files that differ from this release and the path where each belongs in the
+# checkout, leaving the repository and its index untouched. **IT ALSO
+# PROPOSES THOSE FILES AS ONE PULL REQUEST ON GITHUB ITSELF** -- a separate
+# process, `propose_starter_set.py`, reached entirely through the GitHub API
+# against the repository `origin`'s own remote names, never by writing here.
+# `review` files (ones the operator already changed) never go into it; they
+# stay this function's own hand-off, exactly as before. Skipped outright on a
+# dry run (`dry_run == "1"`), which must change nothing anywhere, including on
+# GitHub.
+if mode == "advise":
+    pending = ([(rel, "add") for rel, *_ in adds]
+               + [(rel, "replace") for rel, *_ in replaces]
+               + [(rel, "review") for rel, *_ in handed])
+    if not pending:
+        say("the starter set in the knowledge repository already matches this release's files")
+    else:
+        say("the knowledge repository's remote is hosted, so this install does not write to it; "
+            "add or update these files there at the paths shown:")
+        for rel, verb in pending:
+            print(f"  {verb} {rel} at {pathlib.Path(origin) / rel}")
+        if dry_run != "1" and (adds or replaces):
+            remote = git("remote", "get-url", "origin")
+            if remote.returncode != 0:
+                say("could not read the knowledge repository's own remote, so no pull request "
+                    "for the starter set was proposed")
+            else:
+                remote_url = remote.stdout.decode(errors="replace").strip()
+                request = json.dumps({
+                    "remote": remote_url,
+                    "commit": commit,
+                    "files": (
+                        [{"path": rel, "action": "add", "mode": file_mode,
+                          "content_b64": base64.b64encode(data).decode("ascii")}
+                         for rel, file_mode, data in adds]
+                        + [{"path": rel, "action": "replace", "mode": file_mode,
+                            "content_b64": base64.b64encode(data).decode("ascii")}
+                           for rel, file_mode, data in replaces]
+                    ),
+                }).encode()
+                proposed = subprocess.run(
+                    [sys.executable, "-I", os.path.join(bindir, "propose_starter_set.py")],
+                    input=request, capture_output=True)
+                if proposed.returncode == 0:
+                    line = proposed.stdout.decode(errors="replace").strip()
+                    if line:
+                        say(line)
+                else:
+                    reason = proposed.stderr.decode(errors="replace").strip() or \
+                        f"propose_starter_set.py exited {proposed.returncode}"
+                    say(f"could not open a pull request for the starter set: {reason}")
+                # **A WORKFLOW FILE IS NEVER IN THAT PULL REQUEST, WHATEVER IT SAYS
+                # ABOVE.** GitHub refuses it there regardless of how the proposal
+                # went, so it is named again here, in the same form as the pending
+                # list above, right beside the proposal's own result.
+                workflow_pending = (
+                    [(rel, "add") for rel, *_ in adds if rel.startswith(".github/workflows/")]
+                    + [(rel, "replace") for rel, *_ in replaces if rel.startswith(".github/workflows/")]
+                )
+                if workflow_pending:
+                    say("the install's own GitHub App may not write a file under "
+                        ".github/workflows/, so add these yourself:")
+                    for rel, verb in sorted(workflow_pending):
+                        print(f"  {verb} {rel} at {pathlib.Path(origin) / rel}, "
+                              f"copied from {pathlib.Path(payload_dir) / rel}")
     sys.exit(0)
 
 # **THE HAND-OFF FOLDER IS REPLACED ONLY WHEN IT CARRIES THIS SCRIPT'S MARKER**,
@@ -643,9 +762,9 @@ if writes:
     try:
         env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
         out("read-tree", head, env=env)
-        for rel, data in writes:
+        for rel, file_mode, data in writes:
             sha = out("hash-object", "-w", "--stdin", data=data)
-            out("update-index", "--add", "--cacheinfo", f"100644,{sha},{rel}", env=env)
+            out("update-index", "--add", "--cacheinfo", f"{file_mode},{sha},{rel}", env=env)
         tree = out("write-tree", env=env)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -655,9 +774,9 @@ if writes:
     if moved.returncode != 0:
         sys.exit("the knowledge repository's main moved while this install was updating it, "
                  "and nothing was committed: run the install again")
-    for rel, _ in adds:
+    for rel, *_ in adds:
         say(f"added {rel} to the knowledge repository")
-    for rel, _ in replaces:
+    for rel, *_ in replaces:
         say(f"replaced {rel}, which was as Builder shipped it, with this release's version")
 
 if os.path.lexists(handoff):
@@ -827,10 +946,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "  would create the knowledge repository at $KB_DIR with its remote at $KB_REMOTE, holding the starter set"
   elif $kb_origin_local; then
     echo "  $KB_DIR is already a git repository; this install would keep it and bring its starter set up to this release:"
-    update_seed plan "$STAGE/payload/knowledge-seed" "$(kb_origin_path)" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" \
+    update_seed plan "$STAGE/payload/knowledge-seed" "$(kb_origin_path)" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" "$REPO/bin" "$DEPLOY_DIR/knowledge-seed" 1 \
       || die "could not read the knowledge repository's origin at $kb_origin"
   else
     echo "  $KB_DIR is already a git repository whose origin is hosted at $kb_origin, and this install would leave it alone"
+    update_seed advise "$STAGE/payload/knowledge-seed" "$KB_DIR" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" "$REPO/bin" "$DEPLOY_DIR/knowledge-seed" 1 \
+      || die "could not read the knowledge repository at $KB_DIR"
   fi
   echo "  would use $STEWARD_DIR as the steward's directory, from $STEWARD_SOURCE"
   if [ -f "$STAGE/payload/steward/CHARTER.md" ]; then
@@ -1068,10 +1189,12 @@ fi
 # leaves a permanent config line waiting for somebody to create that directory.
 if [ "$KB_ACTION" = "keep" ] && $kb_origin_local; then
   echo "$PROG: kept the knowledge repository at $KB_DIR; bringing its starter set up to $COMMIT"
-  update_seed apply "$STAGE/payload/knowledge-seed" "$(kb_origin_path)" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" \
+  update_seed apply "$STAGE/payload/knowledge-seed" "$(kb_origin_path)" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" "$REPO/bin" "$DEPLOY_DIR/knowledge-seed" 0 \
     || die "could not update the starter set in the knowledge repository"
 elif [ "$KB_ACTION" = "keep" ]; then
   echo "$PROG: left the knowledge repository at $KB_DIR alone: its origin is hosted at $kb_origin, and this install updates the starter set only in a local one"
+  update_seed advise "$STAGE/payload/knowledge-seed" "$KB_DIR" "$COMMIT" "$STEWARD_DIR/builder-updates" "$PROG" "$REPO/bin" "$DEPLOY_DIR/knowledge-seed" 0 \
+    || die "could not read the knowledge repository at $KB_DIR"
 else
   KB_TEMPLATE="$STAGE/empty-git-template"
   mkdir -p "$KB_TEMPLATE"
@@ -1143,15 +1266,18 @@ PY
     -m "The Reference Room starts here" \
     || die "could not make the knowledge repository's first commit"
   # **THE STARTER SET IS THE SECOND COMMIT, SO THE FIRST STAYS FIXED.** Its
-  # documents are the four starter agents, their instruction blocks and the
-  # default profile a crew falls back to, and without them `co` in a new crew
-  # has no agent to start. Each records the release it shipped in: the payload
-  # holds `@RELEASE@` and this stamps the commit being installed. The same
-  # fixed identity and date as the first commit make this one depend only on
-  # that commit, so a retry of the same install converges on it too. A retry
-  # from a DIFFERENT commit, after an earlier attempt pushed and then failed,
-  # builds a different second commit, and git refuses that push as a
-  # non-fast-forward; moving the bare remote aside clears it (reviewer).
+  # documents are the five starter agents, their instruction blocks and the
+  # default profile a crew falls back to. Four of the five sit in that
+  # profile, and without them `co` in a new crew has no agent to start; the
+  # fifth, `co`'s own agent definition, the Library resolves directly for an
+  # operator session, outside any profile. Each records the release it
+  # shipped in: the payload holds `@RELEASE@` and this stamps the commit
+  # being installed. The same fixed identity and date as the first commit
+  # make this one depend only on that commit, so a retry of the same install
+  # converges on it too. A retry from a DIFFERENT commit, after an earlier
+  # attempt pushed and then failed, builds a different second commit, and
+  # git refuses that push as a non-fast-forward; moving the bare remote
+  # aside clears it (reviewer).
   python3 -I - "$STAGE/payload/knowledge-seed" "$KB_NEW" "$COMMIT" <<'PY' \
     || die "could not copy the starter set into the knowledge repository"
 import pathlib, shutil, sys
@@ -1162,6 +1288,9 @@ for src in sorted(seed.rglob("*")):
     out = dest / src.relative_to(seed)
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, out)
+    # The execute bit travels too, as it does on the update path, so the
+    # knowledge repository's own CI scripts are committed as 100755.
+    shutil.copymode(src, out)
     text = out.read_text(encoding="utf-8")
     if "@RELEASE@" in text:
         out.write_text(text.replace("@RELEASE@", commit), encoding="utf-8")

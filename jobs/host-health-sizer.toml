@@ -1,0 +1,37 @@
+name = "host-health-sizer"
+description = "Sizes every store an administrator's own root-owned path list names, for a store the collector's own account cannot read, and writes the result for the collector to pick up."
+label = "com.convivy.host-health-sizer"
+# THE ROOT-OWNED COPY AT /opt/builder/libexec, NEVER A PLACEHOLDER PATH: the
+# same reasoning jobs/backup-watch.toml's own comment gives for that job's
+# command, and `-I` for the same reason bin/install-privileged runs root's
+# own copies under it — an import outside the standard library fails
+# outright rather than running whatever an agent last wrote into a
+# live-on-edit checkout.
+command = ["/usr/bin/python3", "-I", "/opt/builder/libexec/host-health-sizer.py"]
+# macOS ONLY, the same reason jobs/host-health-collect.toml's own comment
+# gives.
+platforms = ["macos"]
+scope = "system"
+# `account = "root"`, NEVER LEFT UNNAMED, the same reason
+# jobs/backup-control.toml's own comment gives: naming it explicitly gives
+# this job an account `account-only` can act on.
+account = "root"
+# THERE IS NOTHING FOR THIS TO SIZE ON A SINGLE ACCOUNT: with one account
+# running everything, there is no other Builder account's store a root
+# sizer would be needed for (an empty root-owned path list sizes nothing),
+# so `--single-account` leaves this job out entirely rather than
+# converting it to run as the operator.
+account-only = true
+enabled-by-default = true
+
+[log]
+stdout = "{state}/host-health-sizer.log"
+stderr = "{state}/host-health-sizer.log"
+
+[environment]
+HOME = "{home}"
+PATH = "/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 600

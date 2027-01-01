@@ -9,13 +9,35 @@
 A real run exits 0 when Deck is installed, 2 when it refused, and 3 when Deck
 is installed but something still needs the operator's attention: another
 installed copy to remove (a Deck in /Applications, or an old `Deck.app` this
-could not delete), or, on a laptop install, the ssh config step below
-failing. A superseded bundle under a dotted name that could not be deleted is
-not counted; the next run sweeps it, as it does any leftover.
+could not delete), the ssh config step below failing, or the root-ca build
+below failing with a library checkout to build it from. A superseded bundle
+under a dotted name that could not be deleted is not counted; the next run
+sweeps it, as it does any leftover.
 No outcome of a real run is reported as 1. When one exits 1, an uncaught error
 ended it, such as a failed `git clone` or a filesystem error during placement,
 and Python printed the traceback. `--check` keeps the convention its sibling
 installers share, where 1 means work is left.
+
+## ROOT-CA, THE SIGNING TOOL DECK'S APPROVE, DECLINE AND SET-MODEL ACTS NEED
+
+Section 2.2 of the Library's protocol contract has Deck sign those three acts
+with a Secure Enclave key, under a certificate `root-ca` issues. That tool is
+a Swift package in the LIBRARY repository, not this one, so this builds it
+the same way it builds Deck — from a sibling checkout, `--library-source` or
+`--library-clone-from` naming another one — and `swift build -c release`
+rather than Deck's own `make-app.sh`, since `root-ca` carries no build
+contract of its own to call instead. The built binary is then linked into
+`~/.local/bin`, the same directory `bin/link-commands` links the operator's
+other Builder commands into on the server shapes, so the operator can run
+`root-ca generate-root` and `root-ca sign-signer` by name.
+
+**This step is OPPORTUNISTIC, unlike Deck's own build.** A bare `install-deck`
+call with no sibling `library` checkout and no `--library-clone-from` skips
+it quietly: root-ca is a second, Touch-ID-gated tool this installer also
+places, not the thing it exists to install. Through `builder-install`, the
+sibling checkout is already there, cloned at the same release as
+`convivy-deck`, so a laptop install gets both without asking for either
+source twice.
 
 ## THE SSH CONFIG DECK'S CREW SIDEBAR READS
 
@@ -83,6 +105,27 @@ refuses one outright, because `git rev-list --count HEAD` returns 1 there and
 exits 0, which would give every build `CFBundleVersion 1` and stop an updater
 ever ordering two builds. This checks first so the refusal names the cause.
 
+## --manifest: DOWNLOAD THE RELEASE'S OWN PREBUILT DECK, NEVER BUILD IT HERE
+
+`--manifest PATH` takes a release manifest a verifier OUTSIDE this clone has
+already checked — `bin/builder-install`'s own `--verify`, which hands this
+command the exact manifest its signature check just passed, never a path
+this command would have to fetch or verify itself, because a verifier is
+never read from the clone it checks. This is how
+`builder-install` calls this command now, and it is the only mode that
+needs no Swift toolchain: the deck-archive the manifest names is Deck's
+bundle and `root-ca`, already built, Developer ID signed and notarized by
+`tools/release` as a separate `builder-build` account, never the operator.
+
+With `--manifest`, this: reads the manifest's one `deck-archive <url>
+<sha256>` line; downloads `<url>`; refuses, before unpacking anything,
+unless its sha256 matches; unpacks into a private temporary directory;
+runs the same four shipped-bundle checks a local build's output gets; and
+places Deck and `root-ca` exactly where a built install would. Everything
+below `--ref`, `--source` and `--library-source` is the OLDER mode, building
+from a sibling checkout, kept for a direct, unreleased build; the two modes
+are never combined.
+
 ## WHY THERE IS NO DEADLOCK HERE, UNLIKE THE ORCHESTRATOR
 
 `bin/stand-up-backend` drains a step's stdout and had to move stderr to a file,
@@ -97,6 +140,7 @@ forbids.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import plistlib
 import shlex
@@ -105,6 +149,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 PROG = "install-deck"
@@ -161,6 +206,26 @@ MACH_O_MAGIC = (
     b"\xca\xfe\xba\xbe",  # universal
     b"\xbe\xba\xfe\xca",  # universal, byte-swapped
 )
+
+# `root-ca` is the Secure Enclave signing tool a Mac needs for Deck's
+# approve, decline and set-model acts to carry a proof (the Library protocol,
+# section 2.2, "The signing certificate" and "Signed item acts").
+# It is a Swift package in the LIBRARY repository, not this one, so it is
+# built from a sibling `library` checkout the same way Deck itself is built
+# from a sibling `convivy-deck` checkout — `builder-install` clones both into
+# the same source directory before either installer runs.
+LIBRARY_ROOT_CA_PACKAGE = Path("root-ca", "Package.swift")
+ROOT_CA_BIN = "root-ca"
+# Where the operator's other Builder commands are linked on this account —
+# the same default `bin/link-commands` uses on the server shapes.
+DEFAULT_ROOT_CA_BIN_DIR = Path.home() / ".local" / "bin"
+
+# The manifest key naming Deck's prebuilt, signed and notarized archive (see
+# tools/release), distinct from `archive` (the Homebrew archive's own line)
+# so bin/builder-install's older parsers, which keep only one `archive`
+# slot, are never silently overwritten by it. The parser here applies the
+# same "exactly one" rule that tool's own does.
+MANIFEST_DECK_ARCHIVE_KEY = "deck-archive"
 
 
 class Refused(Exception):
@@ -262,6 +327,133 @@ def run_crew_ssh_config(agent_platform: Path | None) -> bool:
         file=sys.stderr,
     )
     return True
+
+
+def resolve_library_source(args) -> Path | None:
+    """A sibling `library` checkout carrying the `root-ca` package.
+
+    None when there is no such tree and no `--library-clone-from` was
+    given — the ordinary case for a bare `install-deck` call never made
+    through `builder-install`, the same as `resolve_agent_platform` above:
+    the build-and-link step below is then simply skipped, since there is
+    nothing here for it to build. Unlike Deck's own `--source`, a tree that
+    does not carry the package is not refused outright: root-ca is a second,
+    opportunistic build this installer also does, not its main job.
+    """
+    candidate = (args.library_source or REPO.parent / "library").expanduser()
+    if (candidate / LIBRARY_ROOT_CA_PACKAGE).is_file():
+        return candidate.resolve()
+    if args.library_clone_from is None:
+        return None
+    print(f"{PROG}: cloning {args.library_clone_from} into {candidate}", file=sys.stderr)
+    try:
+        subprocess.run(["git", "clone", args.library_clone_from, str(candidate)], check=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise Refused(f"cloning {args.library_clone_from} into {candidate} failed: {exc}.")
+    return candidate.resolve() if (candidate / LIBRARY_ROOT_CA_PACKAGE).is_file() else None
+
+
+def build_root_ca(library_source: Path) -> Path:
+    """`swift build -c release` in `library_source/root-ca`, returning the
+    built binary's path.
+
+    **stderr is inherited**, as Deck's own build is, so a first build that
+    fetches its dependencies over HTTPS is seen live rather than arriving
+    silently minutes later.
+    """
+    package_dir = library_source / "root-ca"
+    result = subprocess.run(["swift", "build", "-c", "release"], cwd=str(package_dir), check=False)
+    if result.returncode != 0:
+        raise Refused(
+            f"root-ca's build failed (exit {result.returncode}). Its log is above. Nothing was linked."
+        )
+    binary = package_dir / ".build" / "release" / ROOT_CA_BIN
+    if not binary.is_file():
+        raise Refused(f"swift build did not produce {binary}. Nothing was linked.")
+    return binary
+
+
+def root_ca_link_state(bin_dir: Path, binary: Path | None) -> str:
+    """`"ours"` (already linked to `binary`), `"stale"` (a symlink this step
+    would have made, pointing elsewhere), `"occupied"` (something else
+    entirely) or `"absent"`. Pure inspection, for `--status`, `--dry-run`
+    and `--check`."""
+    link = bin_dir / ROOT_CA_BIN
+    if not os.path.lexists(link):
+        return "absent"
+    if not link.is_symlink():
+        return "occupied"
+    if binary is not None and Path(os.readlink(link)) == binary:
+        return "ours"
+    return "stale"
+
+
+def link_root_ca(binary: Path, bin_dir: Path) -> str:
+    """Point `bin_dir/root-ca` at `binary`, the same directory
+    `bin/link-commands` links the operator's other Builder commands into.
+
+    A single-operator tool, so this skips that command's protection against
+    a concurrent writer racing a predictable staging name — there is only
+    ever one of these running at a time on one laptop — but still replaces
+    the link atomically, via a rename rather than an unlink-then-symlink,
+    so a reader never sees a moment with no `root-ca` at all.
+    """
+    link = bin_dir / ROOT_CA_BIN
+    state = root_ca_link_state(bin_dir, binary)
+    if state == "ours":
+        return f"already linked to {binary}"
+    if state == "occupied":
+        raise Refused(f"{link} exists and is not a symlink this installer made. Move it aside; "
+                      f"nothing was linked.")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    tmp = bin_dir / f".{ROOT_CA_BIN}.install-deck.tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(binary, tmp)
+    os.replace(tmp, link)
+    return f"relinked to {binary}" if state == "stale" else f"linked to {binary}"
+
+
+def build_and_link_root_ca(args, bin_dir: Path, mode: str | None) -> bool:
+    """Build and link `root-ca`, reporting as it goes. Returns whether this
+    "needs attention" — a library checkout exists but the build or the link
+    failed — never raises `Refused`, so a problem here does not fail the
+    whole run: Deck itself is already installed by the time this is called.
+    """
+    try:
+        library_source = resolve_library_source(args)
+    except Refused as exc:
+        print(f"{PROG}: root-ca: {exc} Deck's approve, decline and set-model acts need it; "
+              f"fix this and rerun {PROG}, which is safe to rerun.", file=sys.stderr)
+        return True
+    if library_source is None:
+        print(f"{PROG}: root-ca: skipped — no sibling `library` checkout and no "
+              f"--library-clone-from, so there is nothing to build Deck's signing tool from")
+        return False
+    if mode == "status":
+        state = root_ca_link_state(bin_dir, None)
+        print(f"{PROG}: root-ca: "
+              f"{'linked' if state in ('ours', 'stale') else 'NOT linked'} at {bin_dir / ROOT_CA_BIN}")
+        return False
+    if mode == "dry-run":
+        print(f"{PROG}: would build root-ca from {library_source} and link it into {bin_dir}")
+        return False
+    if mode == "check":
+        binary = library_source / "root-ca" / ".build" / "release" / ROOT_CA_BIN
+        state = root_ca_link_state(bin_dir, binary)
+        print(f"{PROG}: root-ca: {'linked' if state == 'ours' else 'NOT linked'} at {bin_dir / ROOT_CA_BIN}")
+        return state != "ours"
+    try:
+        binary = build_root_ca(library_source)
+        report = link_root_ca(binary, bin_dir)
+    except Refused as exc:
+        print(f"{PROG}: root-ca: {exc} Deck's approve, decline and set-model acts need it; "
+              f"fix this and rerun {PROG}, which is safe to rerun.", file=sys.stderr)
+        return True
+    print(f"{PROG}: root-ca: {report}")
+    return False
 
 
 def check_full_clone(source: Path) -> None:
@@ -772,6 +964,218 @@ def report(applications: Path, source: Path, named: str, mode: str | None) -> No
     print()
 
 
+def read_manifest_deck_archive(manifest_path: Path) -> tuple[str, str]:
+    """The (url, sha256) named by `manifest_path`'s one `deck-archive` line.
+
+    Refuses when the manifest names none, or more than one — the same
+    "exactly one" rule bin/builder-install's own parser applies before ever
+    handing this path to install-deck, kept here too since a manifest given
+    by hand on the command line has not necessarily gone through that
+    parser.
+    """
+    found: list[tuple[str, str]] = []
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if not parts or parts[0] != MANIFEST_DECK_ARCHIVE_KEY:
+            continue
+        if len(parts) != 3:
+            raise Refused(
+                f"{manifest_path} names a {MANIFEST_DECK_ARCHIVE_KEY} line with "
+                f"{len(parts) - 1} field(s), and a url and a sha256 are expected: {line!r}. "
+                f"Nothing was downloaded."
+            )
+        found.append((parts[1], parts[2]))
+    if not found:
+        raise Refused(
+            f"{manifest_path} names no {MANIFEST_DECK_ARCHIVE_KEY} line. Nothing was downloaded."
+        )
+    if len(found) > 1:
+        raise Refused(
+            f"{manifest_path} names {len(found)} {MANIFEST_DECK_ARCHIVE_KEY} lines, and "
+            f"exactly one is expected. Nothing was downloaded."
+        )
+    return found[0]
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download(url: str, dest: Path) -> None:
+    """Fetch `url` into `dest`, over https only."""
+    if not url.startswith("https://"):
+        raise Refused(f"the manifest's {MANIFEST_DECK_ARCHIVE_KEY} url is not https: "
+                      f"{url!r}. Nothing was downloaded.")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:
+            dest.write_bytes(response.read())
+    except OSError as exc:
+        raise Refused(f"could not fetch {url}: {exc}. Nothing was downloaded.") from None
+
+
+def fetch_and_verify_deck_archive(manifest_path: Path, scratch: Path) -> Path:
+    """Download the deck-archive `manifest_path` names into `scratch`, refusing before
+    unpacking anything into place unless its sha256 matches the manifest's."""
+    url, expected_sha = read_manifest_deck_archive(manifest_path)
+    archive_path = scratch / "deck-archive.zip"
+    download(url, archive_path)
+    have = sha256_of(archive_path)
+    if have != expected_sha:
+        archive_path.unlink(missing_ok=True)
+        raise Refused(
+            f"{archive_path.name}: its sha256 is {have}, and {manifest_path} names "
+            f"{expected_sha}. This archive is not the release Convivy signed; nothing "
+            f"was unpacked or installed."
+        )
+    return archive_path
+
+
+def unpack_deck_archive(archive_path: Path, into: Path) -> tuple[Path, Path]:
+    """Extract `archive_path` into the private directory `into`; return (app, root_ca).
+
+    `ditto -x -k`, never `zipfile.extractall`: the archive is made with
+    `ditto -c -k` with Deck.app and root-ca at its top level, and
+    `zipfile.ZipFile.extractall` does not restore Unix mode bits, which would
+    place Contents/MacOS/Deck and root-ca unable to launch.
+    """
+    into.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(["ditto", "-x", "-k", str(archive_path), str(into)],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise Refused(f"ditto -x -k {archive_path} {into} failed:\n"
+                      f"{result.stderr.strip() or result.stdout.strip()}. "
+                      f"Nothing was installed.")
+    app = into / BUNDLE
+    root_ca = into / ROOT_CA_BIN
+    if not app.is_dir():
+        raise Refused(f"the deck archive carries no {BUNDLE} at its top level. "
+                      f"Nothing was installed.")
+    if not root_ca.is_file():
+        raise Refused(f"the deck archive carries no {ROOT_CA_BIN} at its top level. "
+                      f"Nothing was installed.")
+    executable = app / "Contents" / "MacOS" / "Deck"
+    for binary in (executable, root_ca):
+        if not os.access(binary, os.X_OK):
+            raise Refused(f"{binary} is not executable after unpacking {archive_path.name}. "
+                          f"Nothing was installed.")
+    return app, root_ca
+
+
+def install_root_ca_binary(binary: Path, bin_dir: Path) -> str:
+    """Copy `binary` (from the unpacked, verified archive) into `bin_dir/root-ca`,
+    replacing it atomically via a rename, so a reader never sees a moment with no
+    `root-ca` at all. A copy, never a symlink: the archive it comes from is unpacked
+    into a temporary directory this function's caller removes once it returns."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    dest = bin_dir / ROOT_CA_BIN
+    existed = dest.exists()
+    tmp = bin_dir / f".{ROOT_CA_BIN}.install-deck.tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    shutil.copy2(binary, tmp)
+    tmp.chmod(0o755)
+    os.replace(tmp, dest)
+    return "replaced" if existed else "installed"
+
+
+def install_from_manifest(args, manifest_path: Path, applications: Path, bin_dir: Path,
+                          mode: str | None) -> int:
+    """Download, verify and place Deck and root-ca named by `manifest_path`'s one
+    deck-archive line — see "--manifest" in the module docstring. Never builds, and
+    so needs no Swift toolchain."""
+    if mode == "status":
+        current = installed_version(applications)
+        print(f"{PROG}: {applications}")
+        print(f"  {'installed' if current else 'NOT INSTALLED':<14} "
+              f"{current or f'no {BUNDLE} in this directory'}")
+        report_orphans(applications)
+        root_ca_path = bin_dir / ROOT_CA_BIN
+        print(f"  {'root-ca':<14} "
+              f"{'installed' if root_ca_path.is_file() else 'NOT installed'} at {root_ca_path}")
+        return 0
+
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch_path = Path(scratch)
+        archive_path = fetch_and_verify_deck_archive(manifest_path, scratch_path)
+        app, root_ca = unpack_deck_archive(archive_path, scratch_path / "unpacked")
+        failures = flavor_failures(app)
+        if failures:
+            raise Refused(
+                "the downloaded archive's bundle is not a SHIPPED bundle, and a "
+                "`developer` bundle carries a launcher and an auto-updater and must "
+                "never be handed to another machine:\n"
+                + "\n".join(f"    {line}" for line in failures)
+                + "\nNothing was installed."
+            )
+
+        if mode == "dry-run":
+            print(f"{PROG}: downloaded and verified {archive_path.name} against {manifest_path}")
+            for line in would_recover(applications):
+                print(f"{PROG}: {line}")
+            legacy_line = would_remove_legacy(applications)
+            if legacy_line:
+                print(f"{PROG}: {legacy_line}")
+            shared = shared_deck(applications)
+            if shared is not None:
+                print(f"{PROG}: would leave the Deck at {shared}, which is in "
+                      f"the shared applications directory; a real run would exit 3")
+            print(f"{PROG}: would install {BUNDLE} into {applications} and "
+                  f"{ROOT_CA_BIN} into {bin_dir}")
+            print()
+            for line in outstanding(applications):
+                print(line)
+            return 0
+
+        if mode == "check":
+            current = installed_version(applications)
+            for line in outstanding(applications):
+                print(line)
+            if current is None:
+                print(f"{PROG}: Deck is not installed in {applications}")
+                return 1
+            print(f"{PROG}: Deck {current} is installed; this does not install, so "
+                  f"whether it matches the manifest is not established here")
+            return 1
+
+        recovery_notes = recover(applications)
+        for note in recovery_notes:
+            print(f"{PROG}: {note}")
+
+        what = install(app, applications)
+        print(f"{PROG}: {what} {applications / BUNDLE} from {manifest_path}")
+        legacy_note = remove_legacy(applications)
+        if legacy_note:
+            print(f"{PROG}: {legacy_note}")
+        stuck = [note for note in recovery_notes if note.startswith("could NOT")]
+        for note in stuck:
+            print(f"{PROG}: {note}")
+
+        root_ca_report = install_root_ca_binary(root_ca, bin_dir)
+        print(f"{PROG}: root-ca: {root_ca_report}")
+
+        print()
+        for line in outstanding(applications):
+            print(line)
+        ssh_config_failed = run_crew_ssh_config(resolve_agent_platform(args))
+
+        shared = shared_deck(applications)
+        if shared is not None:
+            for line in shared_deck_lines(shared):
+                print(line)
+            return 3
+        if legacy_note and legacy_note.startswith("could NOT"):
+            return 3
+        if ssh_config_failed:
+            return 3
+        return 0
+
+
 def main(argv: list[str]) -> int:
     global SYSTEM_APPLICATIONS
     parser = argparse.ArgumentParser(
@@ -779,6 +1183,14 @@ def main(argv: list[str]) -> int:
         description="Build Deck from a verified commit and install it in "
                     "~/Applications.",
     )
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help="a release manifest a verifier outside this clone has "
+                             "already checked (see bin/builder-install --verify); "
+                             "downloads and installs the deck-archive it names "
+                             "instead of building from source, and needs no Swift "
+                             "toolchain. Combines with none of --source, "
+                             "--clone-from, --ref, --library-source or "
+                             "--library-clone-from")
     parser.add_argument("--source", type=Path, default=None,
                         help="a convivy-deck checkout (default: beside this "
                              "repository)")
@@ -790,6 +1202,16 @@ def main(argv: list[str]) -> int:
                              f"{CREW_SSH_CONFIG_SCRIPT} (default: beside this "
                              "repository); absent, the crew ssh-config step "
                              "is skipped")
+    parser.add_argument("--library-source", type=Path, default=None,
+                        help="a library checkout carrying the root-ca package "
+                             "(default: beside this repository); absent and "
+                             "with no --library-clone-from, the root-ca "
+                             "build-and-link step is skipped")
+    parser.add_argument("--library-clone-from", default=None,
+                        help="clone the library checkout from this URL if "
+                             "--library-source is absent")
+    parser.add_argument("--bin-dir", type=Path, default=DEFAULT_ROOT_CA_BIN_DIR,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--ref", default=None,
                         help="the commit or tag to build (default: the "
                              "checkout's HEAD). A tag is reported with the "
@@ -824,6 +1246,28 @@ def main(argv: list[str]) -> int:
     applications = (
         args.applications or Path.home() / "Applications"
     ).expanduser().resolve()
+    bin_dir = args.bin_dir.expanduser().resolve()
+
+    if args.manifest is not None:
+        conflicting = [name for name, value in (
+            ("--source", args.source), ("--clone-from", args.clone_from),
+            ("--ref", args.ref), ("--library-source", args.library_source),
+            ("--library-clone-from", args.library_clone_from),
+            ("--build-dir", args.build_dir)) if value is not None]
+        try:
+            require_macos()
+            if conflicting:
+                raise Refused(
+                    f"--manifest combines with none of --source, --clone-from, --ref, "
+                    f"--library-source, --library-clone-from or --build-dir, and "
+                    f"{', '.join(conflicting)} {'was' if len(conflicting) == 1 else 'were'} "
+                    f"also given. Nothing was installed."
+                )
+            return install_from_manifest(
+                args, args.manifest.expanduser().resolve(), applications, bin_dir, chosen)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
 
     try:
         require_macos()
@@ -834,6 +1278,7 @@ def main(argv: list[str]) -> int:
             print(f"  {'installed' if current else 'NOT INSTALLED':<14} "
                   f"{current or f'no {BUNDLE} in this directory'}")
             report_orphans(applications)
+            build_and_link_root_ca(args, bin_dir, "status")
             return 0
 
         source = resolve_source(args)
@@ -853,6 +1298,7 @@ def main(argv: list[str]) -> int:
             current = installed_version(applications)
             for line in outstanding(applications):
                 print(line)
+            build_and_link_root_ca(args, bin_dir, "check")
             if current is None:
                 print(f"{PROG}: Deck is not installed in {applications}")
                 return 1
@@ -909,6 +1355,7 @@ def main(argv: list[str]) -> int:
             print()
             for line in outstanding(applications):
                 print(line)
+            build_and_link_root_ca(args, bin_dir, "dry-run")
             return 0
 
         with tempfile.TemporaryDirectory() as scratch:
@@ -950,6 +1397,11 @@ def main(argv: list[str]) -> int:
         # run and a laptop install's sidebar depends on it, not general
         # advice that applies every time.
         ssh_config_failed = run_crew_ssh_config(resolve_agent_platform(args))
+        # ALSO AFTER THE OUTSTANDING BOILERPLATE, and also non-fatal: a
+        # laptop with no library checkout handy still gets Deck installed,
+        # just without the signing tool its approve, decline and set-model
+        # acts need.
+        root_ca_failed = build_and_link_root_ca(args, bin_dir, None)
         # LAST, AND EXIT 3. Deck is installed, but something still needs the
         # operator's attention, so the run is not finished and its exit
         # status says so. Not 1, which is also what Python exits with on an
@@ -964,6 +1416,8 @@ def main(argv: list[str]) -> int:
         if legacy_note and legacy_note.startswith("could NOT"):
             return 3
         if ssh_config_failed:
+            return 3
+        if root_ca_failed:
             return 3
         return 0
 

@@ -4,7 +4,11 @@ label = "com.convivy.llm-gateway"
 command = ["{home}/.local/lib/llm-gateway/llm-gateway-run.sh"]
 platforms = ["macos", "linux"]
 scope = "system"
-account = "agents"
+# The Bosun's shared-service account, because every entity uses one gateway and
+# none of them controls that account. `--single-account` drops the account and
+# runs the gateway as the operator.
+account = "bosun"
+account-macos = "_bosun"
 enabled-by-default = false
 working-directory = "{home}/.local/lib/llm-gateway"
 

@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""check-library-interpreter — the exact ownership walk the Library's own
+serve.sh makes before it exits 78, run against one interpreter path, before
+any backend step installs anything.
+
+    bin/check-library-interpreter PATH UID PLATFORM
+
+PLATFORM is `macos` or `linux`. Exits 0, printing nothing, when the Library's
+own check would accept PATH as an interpreter it may run, as the account
+whose uid is UID (or root). Exits 2, naming the failing component, its owner
+and mode, and what to do, when it would not. Exits 2, naming PATH, when any
+component cannot be stat'd.
+
+## WHY THIS EXISTS, AND WHY IT IS NOT STRICTER
+
+On a Mac where the Homebrew prefix belongs to another account, the Library
+refuses to start (`serve.sh` exits 78, `EX_CONFIG`) because its own
+interpreter — the venv's `bin/python`, which resolves to a base interpreter —
+fails an ownership walk serve.sh makes before it imports anything. Before
+this command, that refusal surfaced only once `stand-up-backend`'s
+`knowledge-index` step gave up waiting for the Library to answer, long after
+`provision`, `place` and every other backend step had already run.
+`bin/builder-install` runs this first, against the interpreter the Library's
+own job will use on this shape and platform, so the same refusal is named
+before anything is installed.
+
+**THIS MAKES EXACTLY THE CHECK serve.sh MAKES, AND NOTHING STRICTER.** It
+does not ask whether the installing account owns the interpreter — on the
+two- and three-account shapes the Library runs as its own account, which may
+legitimately differ from the operator's, and a check that asked for the
+operator's ownership would refuse installs that work. UID names the account
+the Library will actually run as (or will come to run as): the operator's
+own uid on the single-account shape, where the Library runs as the
+operator; 0 (root) on the shapes whose interpreter is root's own, extracted
+or already installed by root before the Library ever runs under it.
+
+## THE WALK ITSELF
+
+Every component from `/` down to PATH is read with `lstat`, never `stat`, so
+a symlink is seen as what it is rather than silently followed by the C
+library. A directory component is walked in the ordinary way. A component
+that is itself a symlink is followed to its target — relative to the
+symlink's own directory when the target is relative — and the walk
+continues from there; the symlink's own entry is judged like any other
+component first.
+
+A component is refused when:
+
+  (a) its owner uid is neither UID nor 0 (root);
+  (b) it is world-writable. A sticky directory such as `/tmp` is NOT
+      exempt: serve.sh refuses it too, so an interpreter reached through
+      `/tmp` is refused here as the Library would refuse it;
+  (c) it is group-writable and its gid is not 0 or 80 on macOS, not 0 on Linux
+      (80 is `admin`, the group a stock Homebrew prefix is group-owned by and
+      group-writable to).
+
+**ON LINUX, A SYMLINK COMPONENT IS JUDGED ON OWNER ALONE.** A symlink's own
+permission bits are always 777 there, so asking about its world- or
+group-write bit would refuse every symlink in the path, on every machine,
+for a bit that governs nothing: Linux never consults them when following the
+link, only the bits of what it names.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import sys
+
+PROG = "check-library-interpreter"
+
+# `/opt/homebrew`'s own group on a stock Mac (`admin`), the one group a
+# group-writable component is still trusted at, beside root's own (`gid 0`).
+# Named by number, never by `grp.getgrnam("admin")`, since this never runs as
+# the account that owns the component it is judging, and need not: the gid
+# is read straight off the stat result.
+MACOS_TRUSTED_GID = 80
+# How many symlinks this follows before refusing, the same ceiling Linux's
+# own path resolution uses (`MAXSYMLINKS`), so a cycle refuses by name rather
+# than looping forever.
+MAX_SYMLINK_FOLLOWS = 40
+
+
+def _judged(component: str, st: os.stat_result, run_as_uid: int, platform: str,
+            is_symlink: bool) -> str | None:
+    """Why `component` fails the Library's own walk, or None when it passes.
+
+    `st` is already an `lstat` result; this never follows anything itself.
+    """
+    mode = stat.S_IMODE(st.st_mode)
+    if platform != "macos" and is_symlink:
+        # Linux: a symlink's own mode is always 777 and names nothing; only its owner counts.
+        if st.st_uid not in (run_as_uid, 0):
+            return (f"{component} is a symlink owned by uid {st.st_uid}, which is neither "
+                    f"the uid the Library runs as ({run_as_uid}) nor root. Make it root's, "
+                    f"or that account's own.")
+        return None
+    if st.st_uid not in (run_as_uid, 0):
+        return (f"{component} is owned by uid {st.st_uid} (mode {oct(mode)}), which is "
+                f"neither the uid the Library runs as ({run_as_uid}) nor root. Make it "
+                f"root's, or that account's own.")
+    # NO STICKY-DIRECTORY EXEMPTION. serve.sh refuses a sticky world-writable
+    # directory such as /tmp ("A sticky world-writable directory is not
+    # carved out"), and this check must never pass what the Library refuses.
+    if mode & stat.S_IWOTH:
+        return f"{component} is world-writable (mode {oct(mode)}, owner uid {st.st_uid}). Clear the world write bit."
+    if mode & stat.S_IWGRP:
+        trusted = (0, MACOS_TRUSTED_GID) if platform == "macos" else (0,)
+        if st.st_gid not in trusted:
+            return (f"{component} is group-writable by gid {st.st_gid} (mode {oct(mode)}, "
+                    f"owner uid {st.st_uid}), and that group is not one the Library trusts "
+                    f"to write it. Clear the group write bit, or change its group.")
+    return None
+
+
+def interpreter_problem(path: str, run_as_uid: int, platform: str) -> str | None:
+    """Why the Library's own walk would refuse `path`, or None when it would not.
+
+    `path` need not exist yet beyond its first missing component: a missing
+    component is itself a refusal, naming it, since the Library's own
+    `lstat` walk refuses one exactly the same way.
+    """
+    remaining = [part for part in os.path.abspath(path).split("/") if part]
+    resolved = ""  # the directory the next component is read from; "" means "/"
+    follows = 0
+    while remaining:
+        name = remaining.pop(0)
+        current = f"{resolved}/{name}" if resolved else f"/{name}"
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            return f"{current} cannot be stat'd ({exc.strerror})."
+        is_symlink = stat.S_ISLNK(st.st_mode)
+        problem = _judged(current, st, run_as_uid, platform, is_symlink)
+        if problem:
+            return problem
+        if is_symlink:
+            follows += 1
+            if follows > MAX_SYMLINK_FOLLOWS:
+                return f"{current} is more than {MAX_SYMLINK_FOLLOWS} symlinks deep. Refusing."
+            target = os.readlink(current)
+            target_parts = [part for part in target.split("/") if part]
+            if target.startswith("/"):
+                resolved = ""
+            remaining = target_parts + remaining
+        else:
+            resolved = current
+    return None
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print(f"usage: {PROG} PATH UID PLATFORM", file=sys.stderr)
+        return 1
+    path, uid_text, platform = argv
+    if platform not in ("macos", "linux"):
+        print(f"{PROG}: PLATFORM must be 'macos' or 'linux', not {platform!r}.", file=sys.stderr)
+        return 1
+    try:
+        run_as_uid = int(uid_text)
+    except ValueError:
+        print(f"{PROG}: UID must be an integer, not {uid_text!r}.", file=sys.stderr)
+        return 1
+    problem = interpreter_problem(path, run_as_uid, platform)
+    if problem is None:
+        return 0
+    print(f"{PROG}: the Library would refuse {path} as an interpreter: {problem}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -2,6 +2,8 @@
 """sync-knowledge-index — wait for the Library to answer, then build its knowledge index.
 
     bin/sync-knowledge-index                wait for the Library, then run `agentctl kb sync`
+    bin/sync-knowledge-index --shared-deploy AREA
+                                            run the sync from a shared agent-platform area
     bin/sync-knowledge-index --soft         a sync refusal warns on stderr and exits 0
     bin/sync-knowledge-index --dry-run      say what would happen, change nothing
     bin/sync-knowledge-index --check        report only; 1 if the Library is not answering now
@@ -13,7 +15,13 @@ job's `prepare` step: `prepare` runs before the job's service starts, and the
 Library is not yet serving anything. Run there, every document was refused
 with "the project registry could not be read", the index stayed at 0 docs,
 and prepare's own marker stopped it from ever being retried — a rehearsal on
-a fresh, clean machine hit exactly that. `bin/stand-up-backend` now runs this
+a fresh, clean machine hit exactly that. The wait below probes `/whoami` with
+`agent-platform-registry-reader-token`, the credential `agentctl kb sync`
+itself presents for that same registry read, so "the Library answers" means
+"the Library answers the sync" on every shape — a three-account rehearsal
+(2026-11-19) found this script probing with Orient's own credential instead,
+which `agents` cannot read once Orient has its own account.
+`bin/stand-up-backend` now runs this
 after `supervise` has started the Library (with `--activate`), and
 `payload/bin/builder-update` runs it after its own restart step, passing
 `--soft`: an update's index is usually already built, and a sync that
@@ -24,6 +32,15 @@ The wait and the Library's address are duplicated from
 imported — that command's own module docstring gives the reason for its
 deploy-stamp reader, and the same reason applies here: a small, stable
 contract is cheaper to repeat than a shared module.
+
+**`--shared-deploy` RUNS THE SYNC FROM AN AGENT-PLATFORM SHARED DEPLOY
+AREA** (`<area>/venv/bin/python3 <area>/bin/agentctl`), rather than from a
+deploy root's `agent-platform/bin/agentctl`. On the two- and three-account
+shapes with a GitHub knowledge origin, `bin/stand-up-backend` runs this
+command as `_bosun` with that option pointing at `_bosun`'s own shared area,
+so the sync reads `_bosun`'s own `~/.orient-control` credential and its own
+knowledge checkout; on a local origin it keeps running as the agents account
+with `--deploy`.
 
 Exit codes: 0 synced (or warned, under --soft), 1 under --check or --status
 when the Library is not answering now, 2 the Library never answered within
@@ -55,23 +72,35 @@ def default_deploy_root() -> Path:
     return root.expanduser()
 
 
-def orient_token_path() -> Path:
-    """Orient's own Library credential, minted by `jobs/library.toml`'s prepare steps."""
-    return Path.home() / ".orient-control" / "library-token"
+REGISTRY_READER_TOKEN_NAME = "agent-platform-registry-reader-token"
+
+
+def registry_reader_token_path() -> Path:
+    """The credential `agentctl kb sync` itself presents to the Library when it
+    reads the project registry — minted by `jobs/library.toml`'s `prepare`
+    steps into the account that runs this script on every shape: the shared
+    operator home on a single-account install, and `agents`' own home on the
+    two- and three-account shapes, where `bin/deliver-library-credentials`
+    copies it out of the Library's own account. Orient's own credential,
+    `library-token`, is never read here: on the two- and three-account shapes
+    it stays in Orient's own account, which `agents` cannot read, and probing
+    with it is what the three-account rehearsal (2026-11-19) refused on."""
+    return Path.home() / ".orient-control" / REGISTRY_READER_TOKEN_NAME
 
 
 def library_answers(timeout: float, url: str = LIBRARY_URL, token_path: Path | None = None) -> str | None:
-    """None once the Library answers `/whoami` for Orient's credential, else why not.
+    """None once the Library answers `/whoami` for the credential `agentctl kb
+    sync` itself presents, else why not.
 
     `timeout` of 0 makes this a single probe, with no wait — what --check and
     --status run. The credential reaches `curl` on its standard input, never
     on its command line, the way `payload/docs/after-installing.md` passes it.
     """
-    token_path = token_path or orient_token_path()
+    token_path = token_path or registry_reader_token_path()
     try:
         token = token_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        return f"cannot read Orient's Library credential at {token_path}: {exc}"
+        return f"cannot read {REGISTRY_READER_TOKEN_NAME} at {token_path}: {exc}"
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -84,14 +113,20 @@ def library_answers(timeout: float, url: str = LIBRARY_URL, token_path: Path | N
         except OSError as exc:
             why = f"curl could not run: {exc}"
         if why is None or time.monotonic() >= deadline:
-            return None if why is None else f"the Library did not answer /whoami for Orient's credential: {why}"
+            return (None if why is None
+                    else f"the Library did not answer /whoami for {REGISTRY_READER_TOKEN_NAME}: {why}")
         time.sleep(2)
 
 
-def run_sync(agentctl: Path) -> tuple[int, str]:
-    """`agentctl kb sync`'s exit code and its combined, stripped output."""
+def run_sync(agentctl_argv: list[str]) -> tuple[int, str]:
+    """`agentctl kb sync`'s exit code and its combined, stripped output.
+
+    `agentctl_argv` is the command that runs agentctl — either the installed
+    executable alone, or an area's venv interpreter followed by its agentctl
+    script. Both forms end with `kb sync`.
+    """
     try:
-        done = subprocess.run([str(agentctl), "kb", "sync"], capture_output=True, text=True,
+        done = subprocess.run([*agentctl_argv, "kb", "sync"], capture_output=True, text=True,
                               timeout=300, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
@@ -106,6 +141,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--deploy", type=Path, default=None,
                         help="deploy root, where agent-platform's agentctl is found "
                              "(default: $BUILDER_DEPLOY_ROOT or ~/.local/deploy)")
+    parser.add_argument("--shared-deploy", type=Path, default=None,
+                        help="an agent-platform shared deploy area, with bin/agentctl and "
+                             "venv/bin/python3, to run the sync from instead of a deploy "
+                             "root's agent-platform/bin/agentctl")
     parser.add_argument("--timeout", type=float, default=WAIT_SECONDS,
                         help=f"seconds to wait for the Library to answer (default {WAIT_SECONDS:.0f})")
     parser.add_argument("--soft", action="store_true",
@@ -119,8 +158,14 @@ def main(argv: list[str]) -> int:
                       help="report only; 1 if the Library is not answering now")
     args = parser.parse_args(argv)
 
-    deploy = args.deploy or default_deploy_root()
-    agentctl = deploy / "agent-platform" / "bin" / "agentctl"
+    if args.shared_deploy is not None:
+        area = args.shared_deploy.expanduser()
+        agentctl = area / "bin" / "agentctl"
+        sync_argv = [str(area / "venv" / "bin" / "python3"), str(agentctl)]
+    else:
+        deploy = args.deploy or default_deploy_root()
+        agentctl = deploy / "agent-platform" / "bin" / "agentctl"
+        sync_argv = [str(agentctl)]
 
     if args.status or args.check:
         why = library_answers(0.0)
@@ -132,9 +177,13 @@ def main(argv: list[str]) -> int:
 
     if args.dry_run:
         print(f"{PROG}: would wait up to {args.timeout:.0f}s for {LIBRARY_URL}/whoami, "
-              f"then run {agentctl} kb sync")
+              f"then run {' '.join(sync_argv)} kb sync")
         return 0
 
+    if args.shared_deploy is not None and not Path(sync_argv[0]).is_file():
+        print(f"{PROG}: refusing — no Python interpreter at {sync_argv[0]}; place the "
+              f"shared agent-platform area first. Nothing was changed.", file=sys.stderr)
+        return 2
     if not agentctl.is_file():
         print(f"{PROG}: refusing — no agentctl at {agentctl}; place agent-platform first "
               f"with bin/install-backend. Nothing was changed.", file=sys.stderr)
@@ -145,7 +194,7 @@ def main(argv: list[str]) -> int:
         print(f"{PROG}: refusing — {why}. Nothing was changed.", file=sys.stderr)
         return 2
 
-    code, output = run_sync(agentctl)
+    code, output = run_sync(sync_argv)
     if output:
         print(output)
     if code == 0:

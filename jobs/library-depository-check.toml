@@ -1,0 +1,39 @@
+name = "library-depository-check"
+description = "Checks that the Library's Depository volume still holds what it should, on the first of each month. Off until the Library account is handed that volume, because not every adopter has one."
+label = "com.convivy.library.depository-check"
+command = [
+  "{deploy}/library/.venv/bin/python3",
+  "{deploy}/library/depository_tier.py",
+  "--check",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+account = "library"
+# `_library` on macOS: see jobs/library.toml's own account-macos comment.
+account-macos = "_library"
+enabled-by-default = false
+working-directory = "{deploy}/library"
+
+[log]
+stdout = "{state}/library-depository-check.log"
+stderr = "{state}/library-depository-check.log"
+
+# THE SAME PATHS library-depository.toml GIVES THE MOVER, because this is
+# the same command with --check appended, opening the same volume read-only.
+# `tools/test_install_jobs.py` pins all of these to library.toml's own.
+[environment]
+HOME = "{home}"
+LIBRARY_DB = "{state}/library/library.db"
+LIBRARY_COLD_DB = "{state}/library/cold.db"
+LIBRARY_VECTORS_DB = "{state}/library/vectors.db"
+LIBRARY_BLOB_DIR = "{state}/library/blobs"
+LIBRARY_WRITES_ENABLED = "1"
+LIBRARY_DEPOSITORY_DIR_FILE = "{state}/library/depository-dir"
+LIBRARY_DEPOSITORY_KEY_FILE = "{state}/library/depository.key"
+LIBRARY_DEPOSITORY_CACHE_DIR = "{state}/library/depository-cache"
+PATH = "{bin}:/usr/bin:/bin"
+
+[[schedule.calendar]]
+day = 1
+hour = 4
+minute = 10

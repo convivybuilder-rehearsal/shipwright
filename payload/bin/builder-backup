@@ -2,8 +2,70 @@
 """Write a verified copy of what this machine's Builder cannot rebuild.
 
     builder-backup                     take a backup now
+    builder-backup --library-only      take only the Library's own three pieces
+    builder-backup --orient-only       take only Orient's database
+    builder-backup --skip-library      take everything except the Library's three pieces
+    builder-backup --skip-orient       take everything except Orient's database
     builder-backup --status            when the last backup succeeded; 1 if too long ago
     builder-backup --session-hook      the same check, said only when it is STALE
+
+**OFF-SITE SETTINGS, KEYS, BUCKET CREDENTIALS, AND THE RUN THAT USES THEM.** These commands are
+separate from the local backup above, through `payload/lib/builder_backup/settings.py`,
+`crypt.py`, `s3.py`, `sets.py` and `engine.py`.
+
+    builder-backup key new                 make a key, shown once; keep only its public half
+    builder-backup key use <file>          accept a public key made elsewhere
+    builder-backup credential add <bucket> --access-key K   add a bucket's credential
+    builder-backup credential list                          list this account's bucket ids
+    builder-backup credential remove <bucket>                remove a bucket's credential
+    builder-backup set bucket <id> --region R --name NAME    define a bucket's connection
+    builder-backup set on <set-id> --bucket <id>             turn a set on
+    builder-backup set off <set-id>                          turn a set off
+    builder-backup set retention <set-id> --daily-days N --monthly-months N
+    builder-backup set include-patterns <set-id> --pattern P [--pattern P ...]
+                                           replace an agent-runs set's own include patterns
+    builder-backup set size-cap <set-id> --bytes N
+                                           an agent-runs set's own size cap
+    builder-backup bucket-setup <bucket-id>   the bucket settings and policies to apply by hand
+    builder-backup run                        build, encrypt and upload this account's own sets
+    builder-backup offsite-wake               what each off-site job's own schedule runs: this
+                                               account's own sets, at most once a day, and the
+                                               backup-run signal
+    builder-backup --status --json            this account's own report, from its last run
+    builder-backup retention <bucket-id> --access-key K
+                                           apply retention: each assigned set's own lifecycle
+                                           rules and the bucket's shortest-daily default lock.
+                                           The secret is read from the terminal, never the
+                                           command line, and never stored: the stored bucket
+                                           credential is denied this on purpose
+    builder-backup prune <bucket-id> --access-key K --private-key <file>
+                                           delete archives blobs no retained manifest names.
+                                           The secret and the key's passphrase are both read
+                                           from the terminal
+    builder-backup pg-cluster add <key> --account A --socket-dir D --port P --role R
+                                   --bin-dir B [--password-file F]
+                                           record a Postgres cluster a project may declare a
+                                           database on, after checking it can be reached and
+                                           read
+    builder-backup pg-cluster list            list the configured cluster keys
+    builder-backup pg-cluster remove <key>    forget a cluster
+    builder-backup sqlite-db add <key> --account A --file F
+                                           record a project's own SQLite file a project may
+                                           declare a database on, after checking it is owned by
+                                           A and can be opened
+    builder-backup sqlite-db list              list the configured SQLite source keys
+    builder-backup sqlite-db remove <key>      forget a SQLite source
+    builder-backup project-db accept <project> <database>
+                                           accept a registered project's own declared database,
+                                           reading the project registry fresh
+    builder-backup project-db remove <set>    forget an accepted project-db set
+
+On a single account these run as the operator, under `--offsite-state`
+(default `{state}/builder-offsite`). On an install with an administrator they
+run as root, from `/opt/builder/libexec/builder-backup`, under `--prefix`
+(default `/opt/builder`): the settings are root-owned, and `credential`
+commands take `--set <set-id>` to resolve, then drop to, the account that
+owns it — never root's own directory, and never another account's.
 
 **WHAT IT COPIES.** Five things, into one backup directory on this machine,
 which the machine's own backups (a VM snapshot, a disk image) carry off it:
@@ -15,6 +77,36 @@ which the machine's own backups (a VM snapshot, a disk image) carry off it:
 - Orient's database, `control.db`;
 - the Library's blobs, the files those records point at;
 - the knowledge repository, as a git bundle of every ref.
+
+**ON THE SHAPES WITH A LIBRARY ACCOUNT AND AN ORIENT ACCOUNT, THE FIVE PIECES
+ARE THREE SEPARATE RUNS, AS THREE DIFFERENT ACCOUNTS.** `agents` must never
+get a readable copy of the Library's database, cold store or blobs, nor of
+Orient's database, so on those shapes `jobs/builder-backup.toml` passes both
+`--skip-library` and `--skip-orient` (by way of `BUILDER_BACKUP_SKIP_LIBRARY`
+and `BUILDER_BACKUP_SKIP_ORIENT` — see that declaration) and backs up only the
+knowledge repository; `jobs/library-backup.toml` runs as the Library's own
+account and passes `--library-only`, backing up only the Library's three
+pieces, into a destination under that account's own home; `jobs/
+orient-backup.toml` runs as Orient's own account and passes `--orient-only`,
+backing up only Orient's database, into a destination under Orient's own
+home. None of these flags changes `--status` or `--session-hook`: each still
+reports on whatever `--dest` it is pointed at, so agents' own check means
+"what agents backs up is fresh", not "the Library's or Orient's backup is
+fresh" — nothing on those shapes runs an interactive session as either
+account, so nothing surfaces its staleness to an operator the way the session
+hook does for agents'. The single-account shape passes none of these flags
+and keeps backing up everything in one pass, as it always has.
+
+**THE OFF-SITE SCHEDULE IS A SEPARATE WAKE, NOT THIS COMMAND'S OWN TIMER.**
+`jobs/offsite-backup.toml` and its three account-only siblings
+(`jobs/library-offsite-backup.toml`, `jobs/orient-offsite-backup.toml`,
+`jobs/bosun-offsite-backup.toml`) wake
+every five minutes and run `builder-backup offsite-wake`, which runs this
+account's own off-site sets only once a day has passed since its last
+attempt and, when it does run them, posts one `backup-run` signal to the
+Library, in the off-site status contract's report shape. An account
+with no key set, or with no set turned on with a bucket, does nothing on
+every wake: no run, no signal, nothing written beyond what a no-op needs.
 
 **ALL THREE DATABASES MUST BE THERE.** The install creates `cold.db` with
 `init_cold.py` (jobs/library.toml), and the Library refuses to start without it,
@@ -75,10 +167,17 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
+import re
+import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tarfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -89,9 +188,18 @@ DEFAULT_DEST = Path.home() / ".local" / "state" / "builder-backup"
 # Orient's own default (`ORIENT_CONTROL_DB` in convivy-orient's control_db.py),
 # which jobs/orient.toml does not override.
 DEFAULT_ORIENT_DB = Path.home() / ".orient-control" / "control.db"
+# The model gateway's own default spend record path, under whichever account's home this
+# process runs as -- the gateway's own account for `run`/`offsite-wake` (which always execute
+# as the set's own owning account; see `run_layout`'s own docstring), the operator's on a
+# single account, where `--single-account` runs the gateway itself.
+DEFAULT_GATEWAY_SPEND_DB = Path.home() / ".local" / "state" / "gateway-spend" / "spend.db"
 # The schedule runs every six hours, so a day without a success is four missed
 # runs rather than one late one.
 DEFAULT_MAX_AGE_HOURS = 24
+# Where the single-account install's own clones live, the same default `payload/bin/
+# builder-update`'s own DEFAULT_SRC_DIR names, for `default_builder_version`'s own read of the
+# shipwright clone below.
+DEFAULT_SRC_DIR = Path.home() / "src"
 
 DB_NAME = "library.db"
 # Tables whose rows are removed from Orient's copy; see the docstring.
@@ -123,17 +231,132 @@ def private_file(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def default_knowledge() -> Path:
-    """The knowledge repository under the Builder root that `builder-root` prints."""
+def builder_root() -> Path:
+    """The Builder root `builder-root` prints, raising `Failed` by name when it cannot be
+    found — shared by `default_knowledge` and `default_builder_version` below, which each name
+    their own flag to pass instead."""
     try:
         out = subprocess.run(["builder-root"], capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise Failed(f"cannot find the Builder root: `builder-root` did not answer ({exc}); "
-                     f"pass --knowledge") from exc
+        raise Failed(f"cannot find the Builder root: `builder-root` did not answer ({exc})") from exc
     root = out.stdout.strip()
     if not root:
-        raise Failed("`builder-root` printed nothing; pass --knowledge")
-    return Path(root) / "knowledge"
+        raise Failed("`builder-root` printed nothing")
+    return Path(root)
+
+
+def default_knowledge() -> Path:
+    """The knowledge repository under the Builder root that `builder-root` prints."""
+    try:
+        return builder_root() / "knowledge"
+    except Failed as exc:
+        raise Failed(f"{exc}; pass --knowledge") from exc
+
+
+def default_agent_runs_root() -> Path:
+    """This account's own `agent-runs/` directory, under the Builder root `default_knowledge`
+    resolves its own parent from. `builder-root` already honours BUILDER_ROOT, the same override
+    agent-platform reads when it chooses where to write a run."""
+    try:
+        return builder_root() / "agent-runs"
+    except Failed as exc:
+        raise Failed(f"{exc}; pass --agent-runs-root") from exc
+
+
+# The root-owned, world-readable copy of the release version `bin/install-privileged` places
+# at `{prefix}/release.json` on an administered install, on install and on update, removed with
+# the rest of `{prefix}` by the uninstaller's own wholesale removal of that tree. The shipwright
+# tree `_root_builder_tree` extracts is a `git archive` of this repository at one commit, never
+# a release checkout, and carries no `release.json` of its own (`bin/builder-install`'s own
+# comment: that file ships beside a release CHECKOUT's `bin/`).
+ADMINISTERED_RELEASE_NAME = "release.json"
+
+
+def _version_from_release_file(path: Path) -> str:
+    """The `version` key a release.json-shaped file names at `path` — shared by the
+    single-account read below and the administered install's own copy."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Failed(f"{path} cannot be read ({exc}); pass --builder-version") from exc
+    version = data.get("version") if isinstance(data, dict) else None
+    if not isinstance(version, str) or not version:
+        raise Failed(f"{path} names no version; pass --builder-version")
+    return version
+
+
+# Duplicated from `payload/bin/builder-update`'s own TAG_VERSION, for the same reason every such
+# constant in this codebase is duplicated across the files that ship separately: both ship
+# under `payload/bin/`, each a standalone script with no package to import the other through.
+TAG_VERSION = re.compile(
+    r"^v(?P<maj>[0-9]+)\.(?P<min>[0-9]+)\.(?P<patch>[0-9]+)"
+    r"(-(?P<kind>alpha|beta|rc)(\.?(?P<n>[0-9]+))?)?$"
+)
+
+
+def _shipwright_clone_tag(clone: Path) -> str:
+    """The release the shipwright clone at `clone` is checked out at, read the way
+    `payload/bin/builder-update`'s own `find_installed_release` (by way of `inspect_clone`)
+    reads it: the one release tag pointing at its checked-out commit, with the leading `v`
+    dropped to match `release.json`'s own `version`. Raises `Failed`, naming --builder-version,
+    on anything else: no checkout, no tag at its commit, or more than one."""
+    git = ["git", "-C", str(clone)]
+    try:
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True)
+    except OSError as exc:
+        raise Failed(f"cannot read {clone}'s commit ({exc}); pass --builder-version") from exc
+    if commit.returncode != 0:
+        raise Failed(f"cannot read {clone}'s commit ({commit.stderr.strip()}); "
+                     f"pass --builder-version")
+    sha = commit.stdout.strip()
+    try:
+        tagged = subprocess.run([*git, "tag", "--points-at", sha], capture_output=True, text=True)
+    except OSError as exc:
+        raise Failed(f"cannot read {clone}'s tags ({exc}); pass --builder-version") from exc
+    if tagged.returncode != 0:
+        raise Failed(f"cannot read {clone}'s tags ({tagged.stderr.strip()}); "
+                     f"pass --builder-version")
+    tags = sorted({t for t in tagged.stdout.splitlines() if TAG_VERSION.fullmatch(t)})
+    if len(tags) != 1:
+        raise Failed(
+            f"{clone} is checked out at {sha[:9]}, which carries "
+            f"{'no' if not tags else 'more than one'} release tag; pass --builder-version")
+    return tags[0][1:]
+
+
+def _single_account_builder_version(src_dir: Path) -> str:
+    """The release this single-account install names, for `default_builder_version` below: the
+    shipwright clone `payload/bin/builder-update`'s own `find_installed_release` already reads
+    at `src_dir`/"shipwright" — its own `release.json`, the file a release checkout carries
+    beside `bin/` (`bin/builder-install`'s own `RELEASE` resolution), or, failing that, the
+    release tag `_shipwright_clone_tag` reads its checked-out commit at. Raises `Failed`, naming
+    --builder-version, when neither can be read."""
+    clone = src_dir / "shipwright"
+    try:
+        return _version_from_release_file(clone / "release.json")
+    except Failed:
+        return _shipwright_clone_tag(clone)
+
+
+def default_builder_version(shape: str, prefix: Path | None, src_dir: Path = DEFAULT_SRC_DIR) -> str:
+    """The release this copy of Builder names, for the off-site report's `builder_version`
+    field.
+
+    On a single account, `_single_account_builder_version`'s own read of the shipwright clone
+    under `src_dir`.
+
+    On an administered install (`shape` "two" or "three"), when `builder-root` cannot answer —
+    true for root, which must never execute it (`_install_jobs_argv`'s own comment), and for
+    every service account, which has neither the command nor an agents account's own Builder
+    root in reach — the version comes instead from the root-owned, world-readable copy named by
+    `ADMINISTERED_RELEASE_NAME`, at `prefix`."""
+    if shape == "single":
+        return _single_account_builder_version(src_dir)
+    try:
+        root = builder_root()
+    except Failed:
+        return _version_from_release_file(prefix / ADMINISTERED_RELEASE_NAME)
+    return _version_from_release_file(root / "release.json")
 
 
 def ordinary_tables(conn: sqlite3.Connection) -> list[str]:
@@ -157,6 +380,38 @@ def count_rows(conn: sqlite3.Connection, tables: list[str]) -> dict[str, int]:
     return {t: conn.execute(f"SELECT count(*) FROM {quoted(t)}").fetchone()[0] for t in tables}
 
 
+def open_live(src: Path) -> sqlite3.Connection:
+    """A connection to the live database at `src`, opened read-only and read once, retried once as a
+    read-write open that never creates the file (`mode=rw`) when SQLite refuses the read-only
+    one. A WAL-mode database whose last connection has closed has neither `-wal` nor `-shm`
+    beside it, and some SQLite builds refuse a `mode=ro` open of it ("unable to open database
+    file") because that open cannot create the `-shm` file; a plain open creates it, as any
+    reader of a WAL database may, and changes none of the source's pages. The off-site sets'
+    `_open_live` in `builder_backup.sets` follows the same rule."""
+    live = None
+    try:
+        live = sqlite3.connect(f"file:{src}?mode=ro", uri=True, isolation_level=None, timeout=30)
+        live.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        return live
+    except BaseException as exc:
+        if live is not None:
+            live.close()
+        # Only the refusal described above is retried. Any other error, a busy database's
+        # "database is locked" included, is raised as it stands.
+        if not (isinstance(exc, sqlite3.OperationalError)
+                and "unable to open database file" in str(exc)):
+            raise
+    # mode=rw, never a bare URI: a bare open may create a missing file, so a source removed
+    # between the caller's check and this retry would be backed up as an empty database.
+    live = sqlite3.connect(f"file:{src}?mode=rw", uri=True, isolation_level=None, timeout=30)
+    try:
+        live.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except BaseException:
+        live.close()
+        raise
+    return live
+
+
 def copy_database(src: Path, dst: Path, what: str = "Library database",
                   drop: tuple[str, ...] = ()) -> dict:
     """Copy the live database into `dst` and verify the copy against the snapshot.
@@ -168,7 +423,7 @@ def copy_database(src: Path, dst: Path, what: str = "Library database",
         raise Failed(f"no {what} at {src}")
     copy = sqlite3.connect(":memory:" if drop else dst, isolation_level=None)
     try:
-        live = sqlite3.connect(f"file:{src}?mode=ro", uri=True, isolation_level=None, timeout=30)
+        live = open_live(src)
         try:
             live.execute("BEGIN")
             tables = ordinary_tables(live)
@@ -291,23 +546,38 @@ def lock_and_clear(dest: Path) -> int:
     return lock
 
 
-def take(library_state: Path, knowledge: Path, dest: Path, orient_db: Path) -> dict:
-    """One backup; the caller holds the lock `lock_and_clear` took."""
+def take(library_state: Path, knowledge: Path | None, dest: Path, orient_db: Path | None,
+        *, library_only: bool = False, skip_library: bool = False,
+        orient_only: bool = False, skip_orient: bool = False) -> dict:
+    """One backup; the caller holds the lock `lock_and_clear` took.
+
+    With no flag, every piece is taken, as always. `library_only` takes only
+    the Library's database, cold store and blobs. `orient_only` takes only
+    Orient's database. `skip_library` and `skip_orient` each take everything
+    except the piece they name. Any combination that would take nothing —
+    `library_only` with `skip_library` or `orient_only`, or `orient_only`
+    with `skip_orient` — is refused together by `main`, never here.
+    """
+    do_library = not skip_library and not orient_only
+    do_orient = not library_only and not skip_orient
+    do_knowledge = not library_only and not orient_only
     started = now()
     staging = dest / f".staging-{os.getpid()}"
     staging.mkdir(mode=0o700)
     try:
-        manifest = {
-            "started": stamp(started),
-            "database": copy_database(library_state / DB_NAME, staging / DB_NAME),
-            "cold_store": copy_database(library_state / COLD_NAME, staging / COLD_NAME,
-                                        "Library cold store"),
-            "orient": copy_database(orient_db, staging / ORIENT_NAME, "Orient database",
-                                    drop=ORIENT_DROPPED),
+        manifest = {"started": stamp(started)}
+        if do_library:
+            manifest["database"] = copy_database(library_state / DB_NAME, staging / DB_NAME)
+            manifest["cold_store"] = copy_database(library_state / COLD_NAME, staging / COLD_NAME,
+                                                    "Library cold store")
+        if do_orient:
+            manifest["orient"] = copy_database(orient_db, staging / ORIENT_NAME, "Orient database",
+                                               drop=ORIENT_DROPPED)
+        if do_library:
             # After the database, so each blob a copied row names already exists.
-            "blobs": copy_blobs(library_state / "blobs", dest / "blobs"),
-            "knowledge": bundle_knowledge(knowledge, staging / BUNDLE_NAME),
-        }
+            manifest["blobs"] = copy_blobs(library_state / "blobs", dest / "blobs")
+        if do_knowledge:
+            manifest["knowledge"] = bundle_knowledge(knowledge, staging / BUNDLE_NAME)
         manifest["finished"] = stamp(now())
         private_file(staging / MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
 
@@ -398,21 +668,107 @@ def main(argv: list[str]) -> int:
                         help=f"the Library's state directory (default {DEFAULT_LIBRARY_STATE})")
     parser.add_argument("--knowledge", type=Path, default=None,
                         help="the knowledge repository (default: `builder-root`/knowledge)")
+    parser.add_argument("--agent-runs-root", type=Path, default=None,
+                        help="this account's own agent-runs directory, for `run`'s agent-runs "
+                             "sets (default: `builder-root`/agent-runs)")
     parser.add_argument("--orient-db", type=Path, default=DEFAULT_ORIENT_DB,
                         help=f"Orient's database (default {DEFAULT_ORIENT_DB})")
+    parser.add_argument("--gateway-spend-db", type=Path, default=DEFAULT_GATEWAY_SPEND_DB,
+                        help=f"the model gateway's own spend record, for `run`'s and "
+                             f"`restore`'s gateway-spend set (default {DEFAULT_GATEWAY_SPEND_DB})")
     parser.add_argument("--dest", type=Path, default=DEFAULT_DEST,
                         help=f"where backups are written (default {DEFAULT_DEST})")
     parser.add_argument("--status", action="store_true",
                         help="report the last success; exit 1 if it is too old or absent")
+    parser.add_argument(
+        "--json", action="store_true",
+        help="with --status, print the off-site contract's report object for this account's "
+             "last `run`, instead of the text above — unchanged by --json when there is no "
+             "off-site report to print")
     parser.add_argument("--session-hook", action="store_true",
                         help="the --status check as a Claude Code SessionStart hook: "
                              "silent when fresh, JSON when STALE, always exit 0")
     parser.add_argument("--max-age-hours", type=int, default=DEFAULT_MAX_AGE_HOURS,
                         help=f"how old the last success may be under --status "
                              f"(default {DEFAULT_MAX_AGE_HOURS})")
+    # --skip-library and --skip-orient are deliberately NOT mutually exclusive
+    # with each other: the agents job on a shape with both a Library and an
+    # Orient account sets both defaults at once (by way of their own
+    # environment variables), taking the knowledge repository alone, and that
+    # is a real mode, not a contradiction. Each is still refused together with
+    # ITS OWN "only" flag below, since that pairing always takes nothing.
+    only_mode = parser.add_mutually_exclusive_group()
+    only_mode.add_argument("--library-only", action="store_true",
+                           help="take only the Library's database, cold store and blobs — for "
+                                "the job that runs as the Library's own account on the shapes "
+                                "where it has one")
+    only_mode.add_argument("--orient-only", action="store_true",
+                           help="take only Orient's database — for the job that runs as "
+                                "Orient's own account on the shapes where it has one")
+    parser.add_argument(
+        "--skip-library", action="store_true",
+        # BUILDER_BACKUP_SKIP_LIBRARY IS THE DEFAULT, NEVER A SEPARATE PATH: on
+        # the shapes with a Library account, jobs/builder-backup.toml sets it
+        # in `[account-environment]`, which applies only while `agents` is in
+        # force (FORMAT.md, "account-environment") — so --single-account, which
+        # drops that entry with the account, gets the same default this flag
+        # has always had, and the command this job runs stays byte-identical
+        # there. An explicit --skip-library on the command line always wins.
+        default=os.environ.get("BUILDER_BACKUP_SKIP_LIBRARY") == "1",
+        help="take everything except the Library's database, cold store and blobs — for the "
+             "job that runs as agents on the shapes where the Library has its own account, "
+             "which agents must never read a copy of. Defaults to true when "
+             "BUILDER_BACKUP_SKIP_LIBRARY=1 is set")
+    parser.add_argument(
+        "--skip-orient", action="store_true",
+        # BUILDER_BACKUP_SKIP_ORIENT IS THE DEFAULT, NEVER A SEPARATE PATH, the
+        # same reasoning as BUILDER_BACKUP_SKIP_LIBRARY above: set in
+        # [account-environment], dropped with the account under
+        # --single-account, which keeps the command byte-identical there.
+        default=os.environ.get("BUILDER_BACKUP_SKIP_ORIENT") == "1",
+        help="take everything except Orient's database — for the job that runs as agents on "
+             "the shapes where Orient has its own account, which agents must never read a "
+             "copy of. Defaults to true when BUILDER_BACKUP_SKIP_ORIENT=1 is set")
+    parser.add_argument("--offsite-state", type=Path, default=DEFAULT_OFFSITE_STATE,
+                        help=f"the off-site settings and credentials directory on a single "
+                             f"account (default {DEFAULT_OFFSITE_STATE})")
+    parser.add_argument("--prefix", type=Path, default=None,
+                        help="the root install's own prefix, for an off-site command run as "
+                             "root on a two- or three-account install (default /opt/builder, "
+                             "or $BUILDER_BACKUP_PRIVILEGED_PREFIX)")
+    parser.add_argument("--src-dir", type=Path, default=DEFAULT_SRC_DIR,
+                        help=f"on a single account, where the shipwright clone named in the "
+                             f"off-site report's `builder_version` field lives (default "
+                             f"{DEFAULT_SRC_DIR}; ignored on an administered install, which "
+                             f"reads --prefix instead)")
+    parser.add_argument("--builder-version", default=None,
+                        help="the release named in `run`'s report and object names (default: "
+                             "the shipwright clone's own release.json or release tag on a "
+                             "single account, found via --src-dir; --prefix's release.json on "
+                             "an administered install)")
+    sub = parser.add_subparsers(dest="command")
+    add_offsite_subparsers(sub)
     args = parser.parse_args(argv)
+    # library_only with orient_only is already refused by the group above,
+    # since both are always explicit flags, never environment defaults. Each
+    # "only" flag with ITS OWN skip flag is refused here instead, since the
+    # skip side may be an environment default the group above cannot see, and
+    # either way the pairing would take nothing.
+    if args.library_only and args.skip_library:
+        parser.error("--library-only cannot run with --skip-library "
+                     "(BUILDER_BACKUP_SKIP_LIBRARY=1 sets it): together they take nothing")
+    if args.orient_only and args.skip_orient:
+        parser.error("--orient-only cannot run with --skip-orient "
+                     "(BUILDER_BACKUP_SKIP_ORIENT=1 sets it): together they take nothing")
+
+    if args.command is not None:
+        return run_offsite(args)
 
     if args.status:
+        if args.json:
+            printed = print_offsite_status(args)
+            if printed:
+                return 0
         return status(args.dest, args.max_age_hours)
     if args.session_hook:
         return session_hook(args.dest, args.max_age_hours)
@@ -421,8 +777,10 @@ def main(argv: list[str]) -> int:
     lock = None
     try:
         lock = lock_and_clear(args.dest)
-        knowledge = args.knowledge or default_knowledge()
-        manifest = take(args.library_state, knowledge, args.dest, args.orient_db)
+        knowledge = None if (args.library_only or args.orient_only) else (args.knowledge or default_knowledge())
+        manifest = take(args.library_state, knowledge, args.dest, args.orient_db,
+                        library_only=args.library_only, skip_library=args.skip_library,
+                        orient_only=args.orient_only, skip_orient=args.skip_orient)
     # A database or disk error is a failed run like any check that fails, and it
     # is recorded the same way: a traceback left no last-failure behind, so
     # --status could not say why the backup had stopped.
@@ -440,15 +798,2005 @@ def main(argv: list[str]) -> int:
     finally:
         if lock is not None:
             os.close(lock)
-    db, blobs = manifest["database"], manifest["blobs"]
-    cold, orient = manifest["cold_store"], manifest["orient"]
     print(f"{PROG}: backed up to {args.dest / 'latest'} at {manifest['finished']}: "
-          f"{db['tables']} tables and {db['rows']} rows, integrity_check ok; "
-          f"cold store {cold['rows']} rows and Orient {orient['rows']} rows, both integrity_check ok"
-          f"{''.join(f', {n} {t} row(s) dropped' for t, n in orient['dropped'].items())}; "
-          f"{blobs['copied']} blob(s) added, {blobs['held']} held; "
-          f"knowledge at {manifest['knowledge']['head'][:12]}, bundle verified")
+          f"{'; '.join(summary_parts(manifest))}")
     return 0
+
+
+def _ensure_builder_backup_on_path() -> None:
+    """Off-site commands alone need `builder_backup` on `sys.path`, never the local-backup
+    commands above: `hand-library-inputs` and `place-orient` carry this file alone, with no
+    library beside it, and those copies keep working for local backups because nothing in
+    them calls this function. The root-owned copy at `/opt/builder/libexec` carries
+    `builder_backup` directly beside it; every other deploy carries it at `lib/builder_backup`,
+    one level up — see `bin/install-privileged`'s own `stage_backup_tool`."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "lib", here):
+        if (candidate / "builder_backup").is_dir():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            return
+    raise SystemExit(f"{PROG}: no builder_backup library found beside {__file__}; "
+                     f"off-site commands need it. Nothing was done.")
+
+
+def _load_offsite_settings():
+    """Import `builder_backup.settings`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import settings  # noqa: E402
+    return settings
+
+
+def _load_offsite_engine():
+    """Import `builder_backup.engine`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import engine  # noqa: E402
+    return engine
+
+
+def _load_offsite_sets():
+    """Import `builder_backup.sets`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import sets  # noqa: E402
+    return sets
+
+
+def _load_offsite_restore():
+    """Import `builder_backup.restore`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import restore  # noqa: E402
+    return restore
+
+
+def _load_offsite_s3():
+    """Import `builder_backup.s3`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import s3  # noqa: E402
+    return s3
+
+
+def _load_offsite_retention():
+    """Import `builder_backup.retention`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import retention  # noqa: E402
+    return retention
+
+
+def _load_offsite_prune():
+    """Import `builder_backup.prune`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import prune  # noqa: E402
+    return prune
+
+
+def _load_offsite_requests():
+    """Import `builder_backup.requests`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import requests  # noqa: E402
+    return requests
+
+
+def _load_offsite_project_db():
+    """Import `builder_backup.project_db`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import project_db  # noqa: E402
+    return project_db
+
+
+def _load_offsite_watch():
+    """Import `builder_backup.watch`, found beside this file."""
+    _ensure_builder_backup_on_path()
+    from builder_backup import watch  # noqa: E402
+    return watch
+
+
+DEFAULT_OFFSITE_STATE = Path.home() / ".local" / "state" / "builder-offsite"
+
+# `offsite_wake`'s own record of when it last attempted a run, beside the status file
+# `engine.run` writes, in the same `status_dir`: plain text, the same shape `last-success`
+# and `last-failure` already take, stamped with `stamp()`/read with `datetime.strptime`.
+LAST_ATTEMPT_NAME = "last-attempt"
+DEFAULT_OFFSITE_WAKE_INTERVAL_HOURS = 24
+
+# Marks a catch-up report (`_offsite_catch_up_wake`) owed but not yet posted: written before that
+# report is built and removed once its signal succeeds, so a job stopped anywhere in between
+# leaves a later wake something to find. That wake rebuilds the report if the last one is still
+# out of date, and otherwise posts the one already built.
+FINAL_REPORT_PENDING_NAME = "final-report-pending"
+
+# Where the Library takes a signal, as `bin/orient-deploy`'s own `post_signal` already posts
+# one — the off-site status contract fixes these three.
+LIBRARY_URL = "http://127.0.0.1:8100"
+SIGNAL_SOURCE = "builder-backup"
+SIGNAL_KIND = "backup-run"
+SIGNAL_PRODUCT = "platform"
+
+# The narrow `signal.create` credential `jobs/library.toml`'s own `prepare` mints and
+# `bin/deliver-library-credentials` carries to every account that runs an off-site job,
+# under that account's own `~/.orient-control`.
+SIGNAL_TOKEN_NAME = "builder-backup-signal-token"
+
+# File names under the Library's state directory, named by `jobs/library.toml`'s own
+# `[environment]` table, which this function mirrors (see `library_export_inputs`).
+LIBRARY_VECTORS_NAME = "vectors.db"
+LIBRARY_API_TOKENS_NAME = "api-tokens.json"
+LIBRARY_CLIENT_TOKENS_NAME = "client-tokens.json"
+LIBRARY_TLS_DIR_NAME = "tls"
+LIBRARY_TLS_CERT_NAME = "server.crt"
+LIBRARY_TLS_KEY_NAME = "server.key"
+LIBRARY_TLS_CA_NAME = "ca.crt"
+
+
+def default_library_deploy() -> Path:
+    """The Library's own deploy area, `{deploy}/library`, where its own `.venv/bin/python` and
+    `backup_export.py` live — the same default a job declaration's own `{deploy}` resolves to
+    (`tools/jobs/FORMAT.md`, "{deploy}": `{home}/.local/deploy`), overridable the same way
+    `payload/bin/builder-update`'s own `default_deploy_root` is, for the same reason this
+    module cannot import that one: both ship under `payload/`, which cannot import `bin/`."""
+    from_env = os.environ.get("BUILDER_DEPLOY_ROOT")
+    root = Path(from_env) if from_env else (Path.home() / ".local" / "deploy")
+    return root.expanduser() / "library"
+
+
+def library_export_inputs(sets_mod, library_state: Path, knowledge: Path | None):
+    """The `sets.LibraryExportInputs` the `library` and `archives` sets share: every `LIBRARY_*`
+    variable `jobs/library.toml`'s own `[environment]` table sets, which the Library's
+    `identity.py` and `mtls.py` read for its credential stores and its TLS files — never only
+    the four `LIBRARY_*_DB`/`LIBRARY_BLOB_DIR` variables, which leaves `identity.py` to fall back
+    to `~/.library`, not where an install keeps them, and a restore would then carry the wrong
+    token stores or none.
+
+    Resolved the same way `jobs/library.toml`'s own `{state}` and `{root}` already are:
+    `library_state` is that table's own `{state}/library` (`--library-state`, default
+    `DEFAULT_LIBRARY_STATE`), and `knowledge` is its own `{root}/knowledge`, already resolved by
+    the caller (`run_the_backup`'s own `default_knowledge`) before this is called — never a path
+    this module invents on its own. An environment variable already set in this process's own
+    environment wins over the value computed here, since the job declaration that will run this
+    off-site backup sets these from the same `[environment]` table. `knowledge` is `None` only
+    when that resolution failed; `LIBRARY_KNOWLEDGE_ROOT` is then left to this process's own
+    environment, set or not, rather than guessed."""
+    deploy = default_library_deploy()
+    computed = {
+        "LIBRARY_DB": str(library_state / DB_NAME),
+        "LIBRARY_COLD_DB": str(library_state / COLD_NAME),
+        "LIBRARY_VECTORS_DB": str(library_state / LIBRARY_VECTORS_NAME),
+        "LIBRARY_BLOB_DIR": str(library_state / "blobs"),
+        "LIBRARY_API_TOKENS": str(library_state / LIBRARY_API_TOKENS_NAME),
+        "LIBRARY_CLIENT_TOKENS": str(library_state / LIBRARY_CLIENT_TOKENS_NAME),
+        "LIBRARY_TLS_CERT": str(library_state / LIBRARY_TLS_DIR_NAME / LIBRARY_TLS_CERT_NAME),
+        "LIBRARY_TLS_KEY": str(library_state / LIBRARY_TLS_DIR_NAME / LIBRARY_TLS_KEY_NAME),
+        "LIBRARY_TLS_CA": str(library_state / LIBRARY_TLS_DIR_NAME / LIBRARY_TLS_CA_NAME),
+        "LIBRARY_DEPOSITORY_DIR_FILE": str(library_state / "depository-dir"),
+        "LIBRARY_DEPOSITORY_KEY_FILE": str(library_state / "depository.key"),
+        "LIBRARY_DEPOSITORY_CACHE_DIR": str(library_state / "depository-cache"),
+        "LIBRARY_STATE_DIR": str(library_state),
+        "LIBRARY_WRITES_ENABLED": "1",
+        "LIBRARY_KNOWLEDGE_ROOT": None if knowledge is None else str(knowledge),
+    }
+    env = {}
+    for key, value in computed.items():
+        if key in os.environ:
+            env[key] = os.environ[key]
+        elif value is not None:
+            env[key] = value
+    return sets_mod.LibraryExportInputs(
+        python=deploy / ".venv" / "bin" / "python",
+        export_script=deploy / "backup_export.py",
+        env=env,
+        orient_control_dir=Path.home() / ".orient-control",
+        bosun_client_token=library_state / "bosun-client-token",
+    )
+
+
+def add_offsite_subparsers(sub: argparse._SubParsersAction) -> None:
+    key_parser = sub.add_parser("key", help="manage the operator's off-site encryption key")
+    key_sub = key_parser.add_subparsers(dest="key_command", required=True)
+    key_sub.add_parser("new", help="create a key, shown once, and keep only its public half")
+    use_parser = key_sub.add_parser("use", help="accept a public key made elsewhere")
+    use_parser.add_argument("file", type=Path)
+
+    cred_parser = sub.add_parser("credential", help="manage one bucket's own credential")
+    cred_sub = cred_parser.add_subparsers(dest="credential_command", required=True)
+    add_parser = cred_sub.add_parser("add", help="add a bucket's credential (the secret is "
+                                     "read from the terminal, never the command line)")
+    add_parser.add_argument("bucket_id")
+    add_parser.add_argument("--access-key", required=True)
+    add_parser.add_argument("--set", dest="set_id", default=None,
+                            help="the set this credential is for, so its owning account can be "
+                                 "resolved; required on a root-administered install, ignored "
+                                 "on a single account")
+    list_parser = cred_sub.add_parser("list", help="list the bucket ids a set's own account holds a credential for")
+    list_parser.add_argument("--set", dest="set_id", default=None,
+                             help="required on a root-administered install, ignored on a single account")
+    remove_parser = cred_sub.add_parser("remove", help="remove a bucket's credential")
+    remove_parser.add_argument("bucket_id")
+    remove_parser.add_argument("--set", dest="set_id", default=None,
+                               help="required on a root-administered install, ignored on a single account")
+
+    set_parser = sub.add_parser("set", help="the sets, buckets and retention values")
+    set_sub = set_parser.add_subparsers(dest="set_command", required=True)
+    bucket_parser = set_sub.add_parser("bucket", help="define or update a bucket's connection settings")
+    bucket_parser.add_argument("bucket_id")
+    bucket_parser.add_argument("--endpoint", default=None, help="a custom S3-compatible endpoint "
+                               "(default: Amazon's own, for --region)")
+    bucket_parser.add_argument("--region", required=True)
+    bucket_parser.add_argument("--name", required=True, help="the bucket's own name at the provider")
+    bucket_parser.add_argument("--address-style", choices=("virtual", "path"), default="virtual")
+    bucket_parser.add_argument("--limit-bytes", type=int, default=None)
+    on_parser = set_sub.add_parser("on", help="turn a set on, writing to a bucket")
+    on_parser.add_argument("set_id")
+    on_parser.add_argument("--bucket", required=True, dest="bucket_id")
+    off_parser = set_sub.add_parser("off", help="turn a set off")
+    off_parser.add_argument("set_id")
+    retention_parser = set_sub.add_parser(
+        "retention", help="record retention values; `builder-backup retention` applies them later")
+    retention_parser.add_argument("set_id")
+    retention_parser.add_argument("--daily-days", type=int, required=True)
+    retention_parser.add_argument("--monthly-months", type=int, required=True)
+    include_patterns_parser = set_sub.add_parser(
+        "include-patterns", help="replace an agent-runs set's own include patterns")
+    include_patterns_parser.add_argument("set_id")
+    include_patterns_parser.add_argument(
+        "--pattern", dest="patterns", action="append", default=[],
+        help="an fnmatch pattern, matched against a file's path relative to its run or "
+             "session directory; repeat for more. Replaces the set's own list")
+    size_cap_parser = set_sub.add_parser(
+        "size-cap", help="the size, in bytes, over which an agent-runs set's own files are "
+                         "left out unless an include pattern names them")
+    size_cap_parser.add_argument("set_id")
+    size_cap_parser.add_argument("--bytes", type=int, required=True, dest="size_cap_bytes")
+
+    setup_parser = sub.add_parser(
+        "bucket-setup", help="print the bucket settings and the two policy documents for a bucket")
+    setup_parser.add_argument("bucket_id")
+
+    retention_cmd_parser = sub.add_parser(
+        "retention", help="apply retention: each of the bucket's own assigned sets' lifecycle "
+                          "rules, and the bucket's shortest-daily default object lock")
+    retention_cmd_parser.add_argument("bucket_id")
+    retention_cmd_parser.add_argument(
+        "--access-key", required=True,
+        help="an elevated credential for this bucket, able to change its lifecycle and lock "
+             "rules (the stored bucket credential is denied this); its secret is read from "
+             "the terminal, never the command line, and never stored")
+    retention_cmd_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="print the lifecycle document and lock this would write, changing nothing")
+
+    prune_parser = sub.add_parser(
+        "prune", help="delete archives blobs no retained manifest names")
+    prune_parser.add_argument("bucket_id")
+    prune_parser.add_argument(
+        "--access-key", required=True,
+        help="an elevated credential for this bucket, able to delete a version (the stored "
+             "bucket credential is denied this); its secret is read from the terminal, never "
+             "the command line, and never stored")
+    prune_parser.add_argument(
+        "--private-key", required=True, type=Path,
+        help="the operator's own private key file, to decrypt each retained manifest; its "
+             "passphrase is read from the terminal, never the command line")
+    prune_parser.add_argument(
+        "--dry-run", action="store_true", help="list what this would delete, deleting nothing")
+
+    run_parser = sub.add_parser(
+        "run", help="build, encrypt and upload this account's own sets, and print the report")
+    run_parser.add_argument("--trigger", choices=("schedule", "request", "command"),
+                            default="command",
+                            help="how this run started, for the report's own 'trigger' field "
+                                 "(default command, for a run made by hand)")
+
+    restore_parser = sub.add_parser(
+        "restore", help="restore this account from an off-site backup, or one project-db "
+                        "set's own database (--project-db)")
+    restore_parser.add_argument(
+        "bucket_ids", nargs="*", metavar="[account=]bucket_id",
+        help="every bucket this install's own backup lives in, and any bucket a set was given of "
+             "its own. On an install with an administrator, name the account each bucket belongs "
+             "to, as in _library=my-bucket: a set is read only from its own account's buckets "
+             "(omit with --project-db, which reads its own bucket from settings)")
+    restore_parser.add_argument(
+        "--list", action="store_true",
+        help="list the backups in these buckets by set and date, each one's release named from "
+             "its own folder name. Needs the operator's credential, never the private key")
+    restore_parser.add_argument(
+        "--private-key", type=Path, default=None,
+        help="the private key's own file, by path (required unless --list; the passphrase is "
+             "read from the terminal, never this option)")
+    restore_parser.add_argument(
+        "--access-key", default=None,
+        help="the operator's own credential for this bucket (the secret key is always read "
+             "from the terminal); prompted when not given")
+    restore_parser.add_argument(
+        "--at", default=None,
+        help="the backup folder to restore, as --list prints it (default: the library set's "
+             "own latest)")
+    restore_parser.add_argument(
+        "--without", action="append", choices=("archives",), default=[],
+        help="skip a set entirely; only 'archives' is supported in this release")
+    restore_parser.add_argument(
+        "--project-db", dest="project_db_set", default=None, metavar="set",
+        help="restore this project-db set's own database instead of the whole install; "
+             "bucket_id must then be omitted (its bucket is read from settings), and "
+             "--into/--port/--role/--database/--bin-dir/--key are all required")
+    restore_parser.add_argument(
+        "--date", default=None,
+        help="--project-db only: the backup taken on this UTC calendar date (YYYY-MM-DD); "
+             "default the newest")
+    restore_parser.add_argument(
+        "--into", default=None,
+        help="--project-db only: the target server's socket directory or host")
+    restore_parser.add_argument(
+        "--port", type=int, default=None, help="--project-db only: the target server's port")
+    restore_parser.add_argument(
+        "--role", default=None, help="--project-db only: the LOGIN role to restore as")
+    restore_parser.add_argument(
+        "--database", default=None,
+        help="--project-db only: the already-created, empty database to restore into")
+    restore_parser.add_argument(
+        "--bin-dir", type=Path, default=None,
+        help="--project-db only, PostgreSQL only: the target server's own pg_restore/psql "
+             "directory")
+    restore_parser.add_argument(
+        "--into-file", type=Path, default=None,
+        help="--project-db only, SQLite only: the absolute path to write the restored "
+             "database; refused together with --into/--port/--role/--database/--bin-dir")
+    restore_parser.add_argument(
+        "--key", type=Path, default=None, dest="project_db_key_file",
+        help="--project-db only: the operator's private key file (the passphrase is read "
+             "from the terminal, never this option)")
+
+    wake_parser = sub.add_parser(
+        "offsite-wake", help="what each off-site job's own schedule runs: this account's own "
+                             "sets, at most once a day, and the backup-run signal")
+    wake_parser.add_argument(
+        "--min-interval-hours", type=int, default=DEFAULT_OFFSITE_WAKE_INTERVAL_HOURS,
+        help=f"how long to wait since the last attempt before running again "
+             f"(default {DEFAULT_OFFSITE_WAKE_INTERVAL_HOURS})")
+    wake_parser.add_argument(
+        "--signal-token-file", type=Path, default=None,
+        help=f"the signal.create credential to present (default "
+             f"~/.orient-control/{SIGNAL_TOKEN_NAME})")
+    wake_parser.add_argument("--library-url", default=None,
+                             help=f"the Library's own listener (default {LIBRARY_URL})")
+
+    apply_parser = sub.add_parser(
+        "apply-requests", help="poll Orient for pending off-site backup requests, apply each "
+                               "behind its own check of agent requests, hand a run_now to the "
+                               "set's own account, and report every result")
+    apply_parser.add_argument(
+        "--orient-url", default=None,
+        help="override Orient's own loopback address, for a single-account install (default "
+             "http://127.0.0.1:8099); never used on a root-administered install, which always "
+             "addresses Orient's own Unix socket")
+    apply_parser.add_argument(
+        "--orient-socket", type=Path, default=None,
+        help="override Orient's own Unix socket path, on a root-administered install (default "
+             "{prefix}/run/orient/orient.sock)")
+
+    cluster_parser = sub.add_parser(
+        "pg-cluster", help="a Postgres cluster a registered project may declare a database on")
+    cluster_sub = cluster_parser.add_subparsers(dest="pg_cluster_command", required=True)
+    cluster_add = cluster_sub.add_parser(
+        "add", help="record a cluster, after checking it can be reached and read")
+    cluster_add.add_argument("key")
+    cluster_add.add_argument("--account", required=True,
+                             help="the OS account the dump runs as (a later slice runs it)")
+    cluster_add.add_argument("--socket-dir", required=True, type=Path)
+    cluster_add.add_argument("--port", required=True, type=int)
+    cluster_add.add_argument("--role", required=True,
+                             help="the LOGIN role, already granted pg_read_all_data, this "
+                                  "connects as")
+    cluster_add.add_argument("--password-file", type=Path, default=None,
+                             help="a file in --account's own home, mode 0600, PGPASSFILE for a "
+                                  "later dump; omit it under peer authentication")
+    cluster_add.add_argument("--bin-dir", required=True, type=Path,
+                             help="the server's own pg_dump directory")
+    cluster_sub.add_parser("list", help="list the configured cluster keys")
+    cluster_remove = cluster_sub.add_parser("remove", help="forget a cluster")
+    cluster_remove.add_argument("key")
+
+    sqlite_db_parser = sub.add_parser(
+        "sqlite-db", help="a project's own SQLite file a registered project may declare a "
+                          "database on")
+    sqlite_db_sub = sqlite_db_parser.add_subparsers(dest="sqlite_db_command", required=True)
+    sqlite_db_add = sqlite_db_sub.add_parser(
+        "add", help="record a SQLite source, after checking its account owns it and it opens")
+    sqlite_db_add.add_argument("key")
+    sqlite_db_add.add_argument("--account", required=True,
+                               help="the OS account that owns the file and runs its off-site job")
+    sqlite_db_add.add_argument("--file", required=True, type=Path,
+                               help="the database file's own absolute path")
+    sqlite_db_sub.add_parser("list", help="list the configured SQLite source keys")
+    sqlite_db_remove = sqlite_db_sub.add_parser("remove", help="forget a SQLite source")
+    sqlite_db_remove.add_argument("key")
+
+    project_db_parser = sub.add_parser(
+        "project-db", help="accept or forget a registered project's own declared database")
+    project_db_sub = project_db_parser.add_subparsers(dest="project_db_command", required=True)
+    accept_parser = project_db_sub.add_parser(
+        "accept", help="accept a project's declared database, reading the registry fresh")
+    accept_parser.add_argument("project")
+    accept_parser.add_argument("database")
+    remove_project_db = project_db_sub.add_parser(
+        "remove", help="forget an accepted project-db set (its declaration may still stand)")
+    remove_project_db.add_argument("set_id", metavar="set")
+
+    sub.add_parser(
+        "watch", help="open or resolve one alert card per set that is over its bucket's limit "
+                      "or has had no successful run within its age limit; on a single account, "
+                      "also applies any pending off-site backup requests, as apply-requests "
+                      "does on an install with an administrator")
+
+
+def offsite_layout(st, args: argparse.Namespace):
+    """`(entities, system, settings_dir, settings_dir_mode, file_mode)` for
+    this process: a root-administered install's settings when run as root
+    (`system` is `platform.system()`, read from `--prefix`'s `install.json`),
+    or the operator's own single-account layout otherwise (`system` is
+    `None`, `entities` is always `["default"]` — a single-account install
+    never writes an `entities` list; see `bin/builder-install`'s own check)."""
+    if os.geteuid() == 0:
+        import platform
+        prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+        entities = st.read_entities(prefix / "install.json")
+        system = platform.system()
+        settings_dir = st.privileged_settings_dir(prefix)
+        return entities, system, settings_dir, 0o755, 0o644
+    return ["default"], None, args.offsite_state, 0o700, 0o600
+
+
+def run_layout(st, args: argparse.Namespace):
+    """`(entities, system, install_shape, settings_dir, status_dir)` for `run` and
+    `--status --json`, which — unlike every other off-site command — run AS the owning
+    account itself, never as root, even on a two- or three-account install. So this cannot
+    use `offsite_layout`'s own `os.geteuid() == 0` check: it reads `--prefix`'s own
+    `install.json` for its `shape` instead (`st.installed_shape`), which is only ever written
+    by `bin/install-privileged`, on exactly the installs where an account other than the one
+    running this needs to be considered at all.
+
+    On a two- or three-account install, the settings and public key are root-owned but
+    world-readable (`st.privileged_settings_dir`), so this account reads them directly; its
+    own status and bucket credentials live under its own home (`st.account_offsite_dir`),
+    never under root's. On a single account both are the same directory, `--offsite-state`."""
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    shape = st.installed_shape(prefix / "install.json")
+    if shape is not None:
+        import platform
+        entities = st.read_entities(prefix / "install.json")
+        system = platform.system()
+        settings_dir = st.privileged_settings_dir(prefix)
+        status_dir = st.account_offsite_dir(Path.home())
+        return entities, system, shape, settings_dir, status_dir
+    return ["default"], None, "single", args.offsite_state, args.offsite_state
+
+
+def print_offsite_status(args: argparse.Namespace) -> bool:
+    """`--status --json`: print the account's own last `run` report and return `True`, or
+    return `False` with nothing printed when there is none — the caller then falls back to
+    the local-backup `--status` text, unchanged by `--json`."""
+    st = _load_offsite_settings()
+    engine = _load_offsite_engine()
+    try:
+        _entities, _system, _shape, _settings_dir, status_dir = run_layout(st, args)
+    except st.SettingsError:
+        return False
+    report = engine.read_status(status_dir / "status.json")
+    if report is None:
+        return False
+    print(json.dumps(report, indent=2))
+    return True
+
+
+def offsite_credential_dir(st, args: argparse.Namespace, entities: list[str], system: str | None,
+                           settings_path: Path | None = None):
+    """Where the credential named by `args.set_id`'s own account lives, and
+    the `(uid, gid)` to drop to before writing it — `None` in operator mode,
+    where this process is already that account. `--set` resolves the
+    account directly, with no dependency on a bucket already being assigned
+    to a set: refused, naming `--set`, when it is required and missing. A
+    `project-db` set's account is its cluster's, read from the settings at
+    `settings_path`."""
+    if system is None:
+        return st.credential_dir_under(args.offsite_state), None
+    if args.set_id is None:
+        raise st.SettingsError("--set names which set this credential is for, to resolve its "
+                               "owning account; it is required on a root-administered install")
+    if st.parse_project_db_set_id(args.set_id) is not None:
+        account = st.project_db_owning_account(st.load_settings(settings_path), args.set_id)
+    else:
+        account = st.owning_account(args.set_id, entities, system=system)
+    uid, gid, home = st.account_ids(account)
+    return st.credential_dir_under(st.account_offsite_dir(Path(home))), (uid, gid)
+
+
+def _offsite_report(st, engine, sets_mod, args: argparse.Namespace, entities: list[str],
+                    system: str | None, shape: str, settings_dir: Path, status_dir: Path, *,
+                    trigger: str, request_id: str | None = None) -> dict:
+    """Build, encrypt and upload every set this account owns that is on and has a bucket, and
+    return the contract's report object — shared by `run` (`trigger` from `--trigger`) and
+    `offsite-wake` (`schedule`, or `request` with `request_id` set, once a `run_now` hand-off
+    names one it has not yet run). The caller has already confirmed settings and a key
+    exist; this re-reads the settings file itself, so a change between that check and this call
+    is never applied from a stale copy."""
+    settings_path = settings_dir / st.SETTINGS_FILENAME
+    settings = st.load_settings(settings_path)
+    public_key_file = settings_dir / st.PUBLIC_KEY_FILENAME
+    credential_dir = st.credential_dir_under(status_dir)
+    account = pwd.getpwuid(os.getuid()).pw_name
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    version = args.builder_version or default_builder_version(shape, prefix, args.src_dir)
+    try:
+        knowledge = args.knowledge or default_knowledge()
+    except Failed:
+        # Not fatal here: a set that actually needs the knowledge repository fails on its
+        # own, by name, and the account's other sets still run.
+        knowledge = None
+    try:
+        agent_runs_root = args.agent_runs_root or default_agent_runs_root()
+    except Failed:
+        # Not fatal here either: an agent-runs set with no root to read simply finds
+        # nothing new to upload, the same way a knowledge set with no repository fails on
+        # its own instead of stopping the run.
+        agent_runs_root = None
+    return engine.run(
+        account=account, entities=entities, system=system, install_shape=shape,
+        settings=settings, public_key_file=public_key_file, credential_dir=credential_dir,
+        status_path=status_dir / "status.json", size_history_path=status_dir / "size-history.json",
+        builder_version=version, trigger=trigger, request_id=request_id,
+        orient_db=args.orient_db, knowledge=knowledge,
+        gateway_spend_db=args.gateway_spend_db,
+        agent_runs_root=agent_runs_root,
+        library_export_inputs=library_export_inputs(sets_mod, args.library_state, knowledge))
+
+
+def run_the_backup(args: argparse.Namespace) -> int:
+    """`run`: unlike every other off-site command, dispatched before `offsite_layout`'s own
+    root/operator split, since `run` always executes as the owning account itself — see
+    `run_layout`'s own docstring."""
+    st = _load_offsite_settings()
+    engine = _load_offsite_engine()
+    sets_mod = _load_offsite_sets()
+    try:
+        entities, system, shape, settings_dir, status_dir = run_layout(st, args)
+        settings_path = settings_dir / st.SETTINGS_FILENAME
+        if not settings_path.is_file():
+            print(f"{PROG}: no settings at {settings_path}; run `builder-backup set bucket` "
+                 f"and `set on` first. Nothing was done.", file=sys.stderr)
+            return 1
+        public_key_file = settings_dir / st.PUBLIC_KEY_FILENAME
+        if not public_key_file.is_file():
+            print(f"{PROG}: no key set; run `builder-backup key new` or `key use` first. "
+                 f"Nothing was done.", file=sys.stderr)
+            return 1
+        report = _offsite_report(st, engine, sets_mod, args, entities, system, shape,
+                                 settings_dir, status_dir, trigger=args.trigger)
+        print(json.dumps(report, indent=2))
+        return 0
+    except (st.SettingsError, Failed) as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+
+# -- `restore`: job control and the Library's own counterparts, called and never reimplemented -
+
+# Duplicated from `payload/bin/builder-update`'s own constants, for the same reason every such
+# constant in this codebase is duplicated across the files that ship separately: `ORIENT_TOKEN`
+# and `LIBRARY_URL` name this machine's own paths, read the same way after a restore as after
+# an update.
+RESTORE_ORIENT_TOKEN = Path.home() / ".orient-control" / "library-token"
+RESTORE_LIBRARY_URL = "http://127.0.0.1:8100"
+RESTORE_WHOAMI_WAIT_SECONDS = 30
+RESTORE_LIBRARY_LABEL = "com.convivy.library"
+
+
+# Duplicated from `bin/stand-up-backend`'s own `root_tool`, for the same reason every such
+# helper in this codebase is: `payload/` ships to adopters and cannot import `bin/`. Root is
+# never given a login shell to run `link-commands` for, so it has no `~/.local/bin/builder-root`
+# link the way the operator does -- `builder_root()` above, which shells out to that link, is
+# the wrong tool for anything this file runs as root. This instead reads the same record
+# `install-privileged` writes, naming the shipwright commit root's own copy of `install-jobs`
+# and `deliver-library-credentials` already run from.
+ROOT_SHIPWRIGHT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# The trees beside root's tools whose files root imports or executes, as `bin/stand-up-backend`'s
+# own ROOT_OWNED_TREES names them.
+ROOT_OWNED_TREES = ("bin", "tools", "jobs")
+
+
+def _owned_by(path: Path, owner: int) -> str | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return f"{path} is missing"
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+        return f"{path} is not owned by uid {owner} alone, or another account can write it"
+    return None
+
+
+def _root_tree_problem(tree: Path, owner: int, top: Path) -> str | None:
+    """Why root must not run anything from `tree`, or None when it may: `bin/stand-up-backend`'s
+    own `tree_problem`, duplicated here for the reason above.
+
+    **ROOT RUNS ONLY FILES THAT AN ACCOUNT RUNNING AGENT SESSIONS CANNOT CHANGE.** Every component
+    from `tree` up to `top` must belong to `owner` with no group or other write bit and must not be
+    a symlink. So must everything under the `bin`, `tools` and `jobs` trees in it."""
+    for part in [tree, *tree.parents]:
+        if part == top or top in part.parents:
+            problem = _owned_by(part, owner)
+            if problem:
+                return problem
+    for name in ROOT_OWNED_TREES:
+        base = tree / name
+        problem = _owned_by(base, owner)
+        if problem:
+            return problem
+        # A directory that cannot be listed is not skipped: os.walk would drop it and its entries unchecked.
+        unlistable: list[OSError] = []
+        for dirpath, dirs, files in os.walk(base, onerror=unlistable.append):
+            for entry in [*dirs, *files]:
+                problem = _owned_by(Path(dirpath, entry), owner)
+                if problem:
+                    return problem
+        if unlistable:
+            return (f"{unlistable[0].filename} cannot be listed, so its entries cannot be checked "
+                    f"({unlistable[0].strerror})")
+    return None
+
+
+def _root_builder_tree(prefix: Path, *, owner: int = 0, top: Path = Path("/")) -> Path:
+    """Root's own shipwright tree, which `install-privileged` extracted and recorded, checked
+    the way `bin/stand-up-backend`'s `root_tool` checks it before root runs anything in it.
+    `owner` and `top` exist for the tests alone."""
+    record = prefix / "src" / "installed"
+    try:
+        record_text = record.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failed(f"{record} could not be read ({exc}); re-run install-privileged") from exc
+    sha = None
+    for line in record_text.splitlines():
+        fields = line.split()
+        if (len(fields) == 2 and fields[0] == "shipwright"
+                and ROOT_SHIPWRIGHT_SHA_RE.fullmatch(fields[1])):
+            sha = fields[1]
+    if sha is None:
+        raise Failed(f"{record} names no shipwright commit; re-run install-privileged")
+    tree = prefix / "src" / f"shipwright@{sha}"
+    if not tree.is_dir():
+        raise Failed(f"{tree} is missing; re-run install-privileged")
+    problem = _root_tree_problem(tree, owner, top)
+    if problem:
+        raise Failed(f"{tree} is not a copy root may run: {problem}; re-run install-privileged")
+    return tree
+
+
+# Duplicated from `bin/install-privileged`'s own `_crews_root`, for the same reason every such
+# root helper in this file is duplicated: `payload/` cannot import `bin/`. This reads
+# CREWS_ROOT directly from the account's own session-agent settings, rather than duplicating
+# `bin/stand-up-backend`'s own `agents_builder_root`, which asks the account's own `builder-root`
+# link through sudo -- a run as root here must never execute a program another account could
+# have placed (`_install_jobs_argv`'s own comment below).
+CREWS_ROOT_RE = re.compile(r"^\s*CREWS_ROOT\s*=\s*(.*?)\s*$")
+
+
+def _agents_builder_root(home: Path) -> Path:
+    """`home`'s own CREWS_ROOT, read the way `bin/install-privileged`'s own `_crews_root`
+    reads it, falling back to `home/builder` when the account has never set one, or when the
+    value does not collapse (`os.path.normpath`) to `home` or a path below it."""
+    path = home / ".config" / "convivy" / "session-agent.env"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        m = CREWS_ROOT_RE.match(line)
+        if m:
+            value = m.group(1).strip().strip("\"'")
+            if value:
+                normalized = Path(os.path.normpath(value))
+                home_norm = Path(os.path.normpath(str(home)))
+                if normalized.is_absolute() and (
+                        normalized == home_norm or home_norm in normalized.parents):
+                    return normalized
+            break
+    return home / "builder"
+
+
+def _administered_root(st, entities: list[str], system: str) -> tuple[Path, Path]:
+    """The home and the Builder root `_install_jobs_argv` passes `install-jobs` as `--home` and
+    `--root`: the first entity's own agents account's, the one pair every job declaration on one
+    install renders `{home}` and `{root}` against (`bin/stand-up-backend`'s own `root_supervise`,
+    which always asks `agents_home` and `agents_builder_root` for a single value, never one per
+    entity). Raises `st.SettingsError`, naming the account, when it does not exist on this
+    machine -- the one way this fails."""
+    account = st.owning_account(f"knowledge:{entities[0]}", entities, system=system)
+    _uid, _gid, home = st.account_ids(account)
+    return Path(home), _agents_builder_root(Path(home))
+
+
+def _install_jobs_argv(*extra_args: str, prefix: Path | None = None, st=None,
+                       entities: list[str] | None = None, system: str | None = None) -> list[str]:
+    """The exact `install-jobs` invocation `_install_jobs` runs: the single-account shape's own
+    `--single-account` (`payload/bin/builder-update`'s own `install_jobs_argv`, duplicated here
+    for the same reason every such helper in this codebase is) when this process is not root, or,
+    on an install with an administrator -- where `restore` always runs as root, since placing
+    every account's own sets means dropping into each of them in turn, which only root may do
+    (`restore.py`'s own module docstring) -- the bare command against root's own tree
+    (`_root_builder_tree`), with `--root` naming the Builder root every job declaration renders
+    `{root}` against (`_administered_root`), since a run as root never executes `builder-root`,
+    the account's own link, the way `install-jobs` itself already resolves every other flag
+    against every account's own jobs. `prefix`, `st`, `entities` and `system`, all required on
+    an administered install alone, are this install's own `--prefix` (default `/opt/builder`)
+    and the layout `restore_layout` already resolved. Also what a restore that stops jobs and
+    then fails tells the operator to run by hand, to start them again.
+
+    The root run also passes the three flags `root_supervise` passes beside `--root`: `--home`,
+    so `{home}` renders for the agents account rather than root; `--log-dir`, because
+    `install-jobs` refuses a system-scope job that runs as an account without one (the
+    three-account rehearsal's restore stopped there); and `--record`, so this run reads and
+    writes the same root-owned record of units the install wrote."""
+    if os.geteuid() == 0:
+        pfx = prefix or Path("/opt/builder")
+        root = _root_builder_tree(pfx)
+        admin_home, admin_root = _administered_root(st, entities, system)
+        return [sys.executable, str(root / "bin" / "install-jobs"),
+                "--home", str(admin_home), "--root", str(admin_root),
+                "--jobs", str(root / "jobs"), "--log-dir", str(pfx / "var" / "log"),
+                "--record", str(pfx / "var" / "install-jobs" / "units.json"), *extra_args]
+    root = builder_root()
+    return [sys.executable, str(root / "bin" / "install-jobs"), "--single-account",
+           "--jobs", str(root / "jobs"), *extra_args]
+
+
+def _install_jobs(*extra_args: str, prefix: Path | None = None, st=None,
+                  entities: list[str] | None = None, system: str | None = None) -> str:
+    """Run `install-jobs` from this install's own root and return its stdout. Raises `Failed`,
+    naming no path under a home directory, on anything but a clean exit."""
+    argv = _install_jobs_argv(*extra_args, prefix=prefix, st=st, entities=entities, system=system)
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True)
+    except OSError as exc:
+        raise Failed(f"could not run install-jobs: {exc}") from exc
+    if result.returncode != 0:
+        raise Failed(f"install-jobs {' '.join(extra_args)} failed: {result.stderr.strip()[-600:]}")
+    return result.stdout
+
+
+# `install-jobs --running` prints one label per line, and two fixed prose notes ahead of them
+# when its bookkeeping drops a job (`payload/bin/builder-update`'s own `running_labels`,
+# duplicated here for the same reason `_install_jobs_argv` is). A line that is neither fails
+# the read, so a note can never reach `--start` as a label.
+JOB_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+RUNNING_NOTE_PREFIXES = (
+    "Left out, since this ran as root:",
+    "Left out under --single-account:",
+)
+
+
+def _running_labels(stdout: str) -> list[str] | None:
+    """Only the job labels in `stdout`, or None when a line is neither a label nor one of
+    `install-jobs --running`'s two known notes."""
+    labels = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if JOB_LABEL.match(line):
+            labels.append(line)
+        elif not line.startswith(RUNNING_NOTE_PREFIXES):
+            return None
+    return labels
+
+
+def _sync_knowledge_index_now() -> None:
+    root = builder_root()
+    deploy_root = default_library_deploy().parent
+    try:
+        result = subprocess.run(
+            [sys.executable, str(root / "bin" / "sync-knowledge-index"), "--deploy", str(deploy_root),
+             "--soft"], capture_output=True, text=True)
+    except OSError as exc:
+        raise Failed(f"could not run sync-knowledge-index: {exc}") from exc
+    if result.returncode != 0:
+        raise Failed(f"sync-knowledge-index failed: {result.stderr.strip()[-600:]}")
+
+
+def _sync_knowledge_index_as(st, account: str) -> None:
+    """`_sync_knowledge_index_now`, run inside a child dropped to `account`, an entity's own
+    agents account, with that account's own `HOME` and `PATH` set first: `sync-knowledge-index`
+    presents the registry-reader credential under that account's own `~/.orient-control`, and
+    `builder_root` and `default_library_deploy` both resolve from `HOME` -- the same identity and
+    `--deploy` `bin/stand-up-backend` and `payload/bin/builder-update` run it with there. Raises
+    `Failed` with the child's own message."""
+    uid, gid, home = st.account_ids(account)
+
+    def action():
+        os.environ["HOME"] = str(home)
+        os.environ["PATH"] = f"{home}/.local/bin:/usr/bin:/bin"
+        try:
+            _sync_knowledge_index_now()
+        except Failed as exc:
+            return str(exc)
+        return None
+
+    failed = st.run_as_account(uid, gid, action)
+    if failed:
+        raise Failed(failed)
+
+
+def _import_archives_now(sets_mod, library_state: Path, knowledge: Path | None,
+                         archives_dir: Path) -> dict:
+    """Calls the Library's own counterpart to `backup_export.py` against the staged export at
+    `archives_dir`, with the same interpreter and `LIBRARY_*` environment as the export side
+    (`library_export_inputs`, `LIBRARY_WRITES_ENABLED=1` included) — this file's own half of the
+    boundary `restore.RestoreHooks` names; the Library's own import tool is what actually does
+    the work, run as `<library python> backup_import.py <set_dir>`, `archives_dir` given
+    positionally, never by a flag."""
+    inputs = library_export_inputs(sets_mod, library_state, knowledge)
+    import_script = inputs.export_script.parent / "backup_import.py"
+    env = {**os.environ, **inputs.env}
+    try:
+        result = subprocess.run([str(inputs.python), str(import_script), str(archives_dir)],
+                                capture_output=True, text=True, env=env)
+    except OSError as exc:
+        raise Failed(f"could not run the Library's import of the Archives: {exc}") from exc
+    if result.returncode != 0:
+        raise Failed(f"the Library's import of the Archives failed: {result.stderr.strip()[-600:]}")
+    return {"imported": True}
+
+
+def _resolve_as_account(st, account: str, resolver) -> Path | None:
+    """`resolver()` -- `default_knowledge` or `default_agent_runs_root`, each of which calls
+    `builder_root()` -- run inside a child dropped to `account` (`settings.run_as_account`),
+    with `account`'s own `HOME` and `PATH` set first, the same environment its own jobs run
+    under (`jobs/*.toml`'s own `[environment]` table), so `builder_root()` resolves `account`'s
+    own `~/.local/bin/builder-root` link rather than root's. `None`, never raised, when
+    `resolver` fails: that account's own set then fails on its own, by name, the same way a
+    missing `--knowledge` already does on a single account (`_offsite_report`'s own comment)."""
+    uid, gid, home = st.account_ids(account)
+
+    def action():
+        os.environ["HOME"] = str(home)
+        os.environ["PATH"] = f"{home}/.local/bin:/usr/bin:/bin"
+        try:
+            return str(resolver())
+        except Failed:
+            return None
+
+    result = st.run_as_account(uid, gid, action)
+    return Path(result) if result is not None else None
+
+
+def _administered_restore_targets(st, restore_mod, entities: list[str], system: str):
+    """One `restore_mod.RestoreTargets` per account `settings.owning_account` names for
+    `entities` on an install with an administrator: the Library's own account, Orient's own,
+    the model gateway's own, and each entity's own agents account -- see `restore.py`'s own
+    module docstring."""
+    targets: dict[str, "restore_mod.RestoreTargets"] = {}
+
+    library_account = st.owning_account("library", entities, system=system)
+    _uid, _gid, library_home = st.account_ids(library_account)
+    library_home = Path(library_home)
+    library_state = library_home / ".local" / "state" / "library"
+    targets[library_account] = restore_mod.RestoreTargets(
+        library_state=library_state, orient_control_dir=library_home / ".orient-control",
+        person_save_dir=library_home / ".library" / "person-save",
+        bosun_client_token=library_state / "bosun-client-token",
+        operator_config=library_home / ".config" / "convivy" / "operator.json")
+
+    orient_account = st.owning_account("orient", entities, system=system)
+    _uid, _gid, orient_home = st.account_ids(orient_account)
+    targets[orient_account] = restore_mod.RestoreTargets(
+        orient_db=Path(orient_home) / ".orient-control" / "control.db")
+
+    gateway_account = st.owning_account("gateway-spend", entities, system=system)
+    _uid, _gid, gateway_home = st.account_ids(gateway_account)
+    targets[gateway_account] = restore_mod.RestoreTargets(
+        gateway_spend_db=Path(gateway_home) / ".local" / "state" / "gateway-spend" / "spend.db")
+
+    for entity in entities:
+        account = st.owning_account(f"knowledge:{entity}", entities, system=system)
+        _uid, _gid, home = st.account_ids(account)
+        targets[account] = restore_mod.RestoreTargets(
+            operator_config=Path(home) / ".config" / "convivy" / "operator.json",
+            knowledge_repo=_resolve_as_account(st, account, default_knowledge),
+            agent_runs_root=_resolve_as_account(st, account, default_agent_runs_root))
+    return targets
+
+
+def _import_archives_administered(st, sets_mod, library_account: str, library_state: Path,
+                                   archives_dir: Path) -> dict:
+    """`_import_archives_now`, run inside a child dropped to `library_account` -- only it may
+    read or write its own home, mode 0700 (`runs_as`'s own docstring, `bin/stand-up-backend`) --
+    with its own `HOME` and `PATH` set first, the same reason `_resolve_as_account` sets them.
+    An administered install's own Library carries no separate knowledge repository of its own
+    (`library_export_inputs`'s own `knowledge` is used only to read the Library's live
+    knowledge-origin setting, which the Archives export does not need), so `knowledge` is
+    always `None` here."""
+    uid, gid, home = st.account_ids(library_account)
+
+    def action():
+        os.environ["HOME"] = str(home)
+        os.environ["PATH"] = f"{home}/.local/bin:/usr/bin:/bin"
+        try:
+            return _import_archives_now(sets_mod, library_state, None, archives_dir)
+        except Failed as exc:
+            return {"__failed__": str(exc)}
+
+    result = st.run_as_account(uid, gid, action)
+    if isinstance(result, dict) and "__failed__" in result:
+        raise Failed(result["__failed__"])
+    return result
+
+
+def _deliver_library_credentials_now(prefix: Path) -> None:
+    """Step 9, on an install with an administrator alone: re-run `deliver-library-credentials`
+    as root, from root's own tree (`_root_builder_tree`; this never has a `~/.local/bin/
+    builder-root` link to shell out to, the same reason `_install_jobs_argv` reads it there),
+    so every account's own already-delivered tokens are replaced by the ones this restore just
+    placed under the Library's own account -- it compares contents, not existence (see
+    `restore.py`'s own module docstring)."""
+    root = _root_builder_tree(prefix or Path("/opt/builder"))
+    try:
+        result = subprocess.run([sys.executable, str(root / "bin" / "deliver-library-credentials")],
+                                capture_output=True, text=True)
+    except OSError as exc:
+        raise Failed(f"could not run deliver-library-credentials: {exc}") from exc
+    if result.returncode != 0:
+        raise Failed(f"deliver-library-credentials failed: {result.stderr.strip()[-600:]}")
+
+
+def _check_whoami_now(token_path: Path = RESTORE_ORIENT_TOKEN) -> dict:
+    """`payload/bin/builder-update`'s own `library_answers`, duplicated here: whether the
+    Library answers `/whoami` for the restored crew token at `token_path` --
+    `RESTORE_ORIENT_TOKEN` on a single account, the Library's own account's copy on an
+    administered install, where this runs as root and its own home holds no such file."""
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return {"ok": False, "why": f"cannot read the restored credential: {exc}"}
+    import time
+    deadline = time.monotonic() + RESTORE_WHOAMI_WAIT_SECONDS
+    while True:
+        try:
+            result = subprocess.run(
+                ["curl", "-fsS", "--max-time", "5", "-H", "Library-Protocol: 1", "-H", "@-",
+                 f"{RESTORE_LIBRARY_URL}/whoami"],
+                input=f"Authorization: Bearer {token}\n", capture_output=True, text=True, check=False)
+            why = None if result.returncode == 0 else (result.stderr.strip() or
+                                                        f"curl exited {result.returncode}")
+        except OSError as exc:
+            why = f"curl could not run: {exc}"
+        if why is None or time.monotonic() >= deadline:
+            return {"ok": why is None, "why": why}
+        time.sleep(2)
+
+
+def restore_layout(st, args: argparse.Namespace):
+    """`(entities, system, shape, settings_dir, prefix)` for `restore`: unlike `run`
+    (`run_layout`'s own docstring), which always executes as the owning account itself,
+    `restore` places every account's own sets in turn on an install with an administrator,
+    which only root may do (`restore.py`'s own module docstring) -- so it runs as root there,
+    the same split `offsite_layout` already makes for every other off-site command but `run`.
+    `prefix` is `None` on a single account, where root's own tree (`_root_builder_tree`) is
+    never read at all."""
+    if os.geteuid() == 0:
+        import platform
+        prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+        entities = st.read_entities(prefix / "install.json")
+        system = platform.system()
+        shape = st.installed_shape(prefix / "install.json") or "two"
+        settings_dir = st.privileged_settings_dir(prefix)
+        return entities, system, shape, settings_dir, prefix
+    return ["default"], None, "single", args.offsite_state, None
+
+
+def restore_buckets(st, arguments: list[str], entities: list[str],
+                    system: str | None) -> list[tuple[str | None, str]]:
+    """`restore`'s own bucket arguments as `(account, bucket_id)` pairs. On an install with an
+    administrator each must say which account the bucket belongs to: an account can write
+    anything to its own bucket, so a set may be read only from its owner's, and a freshly
+    installed machine's settings do not record whose each bucket was. `account` is `None` on a
+    single account, where `system` is `None` and every set is the operator's own."""
+    if system is None:
+        return [(None, bucket_id) for bucket_id in arguments]
+    accounts = list(dict.fromkeys(st.owning_account(set_id, entities, system=system)
+                                  for set_id in st.all_set_ids(entities)))
+    pairs = []
+    for argument in arguments:
+        account, separator, bucket_id = argument.partition("=")
+        if not separator or account not in accounts:
+            raise st.SettingsError(
+                f"{argument!r} does not say which account its bucket belongs to; write it as "
+                f"<account>=<bucket_id>, where the account is one of {', '.join(accounts)}. "
+                f"Nothing was done.")
+        pairs.append((account, bucket_id))
+    return pairs
+
+
+def run_the_restore(args: argparse.Namespace) -> int:
+    """`restore`: on a single account this runs as the operator, exactly like `run`
+    (`run_layout`'s own docstring); on an install with an administrator it runs as root instead
+    (`sudo /opt/builder/libexec/builder-backup restore ...`), dropping into each account's own
+    identity to place that account's own sets (`restore_layout`, `restore.py`'s own module
+    docstring)."""
+    st = _load_offsite_settings()
+    sets_mod = _load_offsite_sets()
+    restore_mod = _load_offsite_restore()
+    import getpass
+
+    if not args.bucket_ids:
+        print(f"{PROG}: bucket_id is required (omit it only with --project-db). Nothing was "
+             f"done.", file=sys.stderr)
+        return 1
+
+    try:
+        entities, system, shape, settings_dir, prefix = restore_layout(st, args)
+        settings_path = settings_dir / st.SETTINGS_FILENAME
+        settings = st.load_settings(settings_path)
+        buckets = restore_buckets(st, args.bucket_ids, entities, system)
+        for _account, bucket_id in buckets:
+            if bucket_id not in settings["buckets"]:
+                print(f"{PROG}: no bucket {bucket_id!r} is defined here. Nothing was done.",
+                     file=sys.stderr)
+                return 1
+        clients: dict[str | None, list] = {}
+        for account, bucket_id in buckets:
+            bucket_cfg = settings["buckets"][bucket_id]
+            access_key = args.access_key or input(f"access key for bucket {bucket_id!r}: ")
+            secret_key = getpass.getpass(f"secret key for bucket {bucket_id!r}: ")
+            clients.setdefault(account, []).append(sets_mod.s3.Client(
+                bucket=bucket_cfg["name"], access_key=access_key, secret_key=secret_key,
+                region=bucket_cfg["region"], endpoint=bucket_cfg.get("endpoint"),
+                path_style=(bucket_cfg.get("address_style") == "path")))
+    except (st.SettingsError, ValueError) as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.list:
+        backups = [backup for account, account_clients in clients.items()
+                   for client in account_clients
+                   for backup in restore_mod.list_backups(client, entities)
+                   if account is None
+                   or st.owning_account(backup.set_id, entities, system=system) == account]
+        for backup in sorted(backups, key=lambda b: (b.set_id, b.cadence, b.folder)):
+            print(f"{backup.set_id} {backup.cadence} {backup.folder} release {backup.release}")
+        return 0
+
+    if args.private_key is None:
+        print(f"{PROG}: --private-key is required. Nothing was done.", file=sys.stderr)
+        return 1
+    passphrase = getpass.getpass("passphrase for the private key: ")
+
+    try:
+        version = args.builder_version or default_builder_version(shape, prefix, args.src_dir)
+    except Failed as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+    knowledge = None
+    try:
+        if shape == "single":
+            try:
+                knowledge = args.knowledge or default_knowledge()
+            except Failed:
+                knowledge = None
+            try:
+                agent_runs_root = args.agent_runs_root or default_agent_runs_root()
+            except Failed:
+                agent_runs_root = None
+            home = Path.home()
+            operator_config = Path(os.environ.get("CONVIVY_OPERATOR_CONFIG") or
+                                   (home / ".config" / "convivy" / "operator.json"))
+            targets = restore_mod.RestoreTargets(
+                library_state=args.library_state,
+                orient_control_dir=home / ".orient-control",
+                orient_db=args.orient_db,
+                person_save_dir=home / ".library" / "person-save",
+                bosun_client_token=args.library_state / "bosun-client-token",
+                operator_config=operator_config,
+                knowledge_repo=knowledge,
+                agent_runs_root=agent_runs_root,
+                gateway_spend_db=args.gateway_spend_db,
+            )
+            library_account, library_state = None, args.library_state
+        else:
+            targets = _administered_restore_targets(st, restore_mod, entities, system)
+            library_account = st.owning_account("library", entities, system=system)
+            library_state = targets[library_account].library_state
+    except st.SettingsError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+    # Whether jobs are stopped right now, tracked across the hooks below -- so a failure that
+    # reaches the except clause after `stop_jobs` but before `start_everything_else` can tell
+    # the operator plainly that Builder's jobs are stopped, and how to start them again.
+    # `labels` are the jobs that were running when the restore stopped them: `install-jobs
+    # --start` takes labels and nothing else, so the restore starts exactly these again, the way
+    # `payload/bin/builder-update` restarts the jobs its own `--stop` stopped.
+    jobs_stopped = {"now": False, "labels": []}
+
+    # `_install_jobs` and `_install_jobs_argv` take `prefix`, `st`, `entities` and `system` only
+    # to resolve root's own tree and `--root` on an administered install (`_root_builder_tree`,
+    # `_administered_root`); passing them at all on a single account, where they are never
+    # needed, would be a needless keyword every caller would have to accept.
+    layout = {} if shape == "single" else {
+        "prefix": prefix, "st": st, "entities": entities, "system": system}
+
+    def _mark_stopped():
+        labels = _running_labels(_install_jobs("--running", **layout))
+        if labels is None:
+            raise Failed("could not read which of Builder's jobs are running from "
+                         "`install-jobs --running`; nothing was stopped")
+        _install_jobs("--stop", **layout)
+        jobs_stopped["labels"] = labels
+        jobs_stopped["now"] = True
+
+    def _mark_started():
+        # The Library is already running: the restore started it itself, before importing the
+        # Archives, and `--start` would boot it out and in again.
+        labels = [label for label in jobs_stopped["labels"] if label != RESTORE_LIBRARY_LABEL]
+        if labels:
+            _install_jobs("--start", *labels, **layout)
+        jobs_stopped["now"] = False
+
+    if shape == "single":
+        run_job_preparation_and_start_library = lambda: (
+            _install_jobs(), _install_jobs("--start", RESTORE_LIBRARY_LABEL))
+        import_archives = lambda archives_dir: _import_archives_now(
+            sets_mod, library_state, knowledge, archives_dir)
+        deliver_library_credentials = lambda: None
+        sync_knowledge_index = lambda _account: _sync_knowledge_index_now()
+        check_whoami = lambda: _check_whoami_now()
+    else:
+        run_job_preparation_and_start_library = lambda: (
+            _install_jobs(prefix=prefix, st=st, entities=entities, system=system),
+            _install_jobs("--start", RESTORE_LIBRARY_LABEL, prefix=prefix, st=st,
+                          entities=entities, system=system))
+        import_archives = lambda archives_dir: _import_archives_administered(
+            st, sets_mod, library_account, library_state, archives_dir)
+        deliver_library_credentials = lambda: _deliver_library_credentials_now(prefix)
+        sync_knowledge_index = lambda account: _sync_knowledge_index_as(st, account)
+        library_token = targets[library_account].orient_control_dir / "library-token"
+        check_whoami = lambda: _check_whoami_now(library_token)
+
+    hooks = restore_mod.RestoreHooks(
+        stop_jobs=_mark_stopped,
+        run_job_preparation_and_start_library=run_job_preparation_and_start_library,
+        import_archives=import_archives,
+        sync_knowledge_index=sync_knowledge_index,
+        start_everything_else=_mark_started,
+        check_whoami=check_whoami,
+        deliver_library_credentials=deliver_library_credentials,
+    )
+
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="builder-backup-restore-") as work_dir:
+        try:
+            report = restore_mod.restore(
+                clients=clients[None] if shape == "single" else clients,
+                entities=entities, private_key_file=args.private_key,
+                passphrase=passphrase, installed_version=version, installed_shape=shape,
+                installed_entities=entities, targets=targets, hooks=hooks,
+                work_dir=Path(work_dir), at=args.at, without=tuple(args.without))
+        # `restore_mod.crypt.Failed` is gpg's own refusal (a mistyped passphrase, a damaged
+        # object) and is a different class from this file's own `Failed`; `OSError` is a full
+        # disk or a permission refusal while a file is placed or the Archives are staged;
+        # `st.SettingsError` is an administered install's own account lookup failing partway,
+        # for instance an account `bin/provision-accounts` has not created yet.
+        except (restore_mod.RestoreError, Failed, restore_mod.crypt.Failed,
+               sets_mod.s3.S3Error, sqlite3.DatabaseError, tarfile.TarError, OSError,
+               st.SettingsError) as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            if jobs_stopped["now"] and jobs_stopped["labels"]:
+                restart = " ".join(_install_jobs_argv("--start", *jobs_stopped["labels"],
+                                                      **layout))
+                print(f"{PROG}: Builder's jobs are stopped. Run `{restart}` to start them "
+                     f"again.", file=sys.stderr)
+            return 1
+    print(json.dumps(report, indent=2))
+    if report["not_found"]:
+        print(f"{PROG}: not restored, because the buckets named hold no backup of them from this "
+              f"release: {', '.join(report['not_found'])}", file=sys.stderr)
+    print(f"{PROG}: restored. Left to do: add each bucket's credential again (`builder-backup "
+         f"credential add <bucket_id>`), reconnect GitHub, then run `builder-update`.")
+    return 0
+
+
+# -- `restore --project-db`: one accepted set's own database, never the whole install ----------
+
+def run_the_project_db_restore(args: argparse.Namespace) -> int:
+    """`restore --project-db`: restore one accepted project-db set's own copy, never the whole
+    install. Reads the same settings every other off-site command does (`offsite_layout`) to
+    find the set's own bucket, then either restores a PostgreSQL dump into the target server
+    named by `--into`/`--port`/`--role`/`--database`/`--bin-dir` directly (never a configured
+    `pg-cluster`; `restore.restore_project_db`), or writes a SQLite copy to the file named by
+    `--into-file` instead (never a configured `sqlite-db`; `restore.restore_project_db_sqlite`).
+    `--into-file` and the PostgreSQL target options are mutually exclusive, so the options for
+    whichever engine's copy this is not are always refused. Runs as whichever account invokes
+    it; unlike `run_the_restore`'s own install restore, it never runs as root and never places
+    a Builder file or drops into another account."""
+    st = _load_offsite_settings()
+    sets_mod = _load_offsite_sets()
+    restore_mod = _load_offsite_restore()
+    import getpass
+
+    if args.bucket_ids:
+        print(f"{PROG}: --project-db reads its own bucket from settings; omit bucket_id. "
+             f"Nothing was done.", file=sys.stderr)
+        return 1
+
+    sqlite_target = args.into_file is not None
+    pg_options = {"--into": args.into, "--port": args.port, "--role": args.role,
+                 "--database": args.database, "--bin-dir": args.bin_dir}
+    pg_given = [name for name, value in pg_options.items() if value is not None]
+    if sqlite_target and pg_given:
+        print(f"{PROG}: --into-file cannot be combined with {', '.join(pg_given)} (one "
+             f"project-db set is one engine's copy). Nothing was done.", file=sys.stderr)
+        return 1
+    if sqlite_target:
+        required = {"--into-file": args.into_file, "--key": args.project_db_key_file}
+    else:
+        required = {**pg_options, "--key": args.project_db_key_file}
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        print(f"{PROG}: --project-db also needs {', '.join(missing)}. Nothing was done.",
+             file=sys.stderr)
+        return 1
+
+    try:
+        _entities, _system, settings_dir, _dir_mode, _file_mode = offsite_layout(st, args)
+        settings_path = settings_dir / st.SETTINGS_FILENAME
+        settings = st.load_settings(settings_path)
+        if st.parse_project_db_set_id(args.project_db_set) is None:
+            print(f"{PROG}: {args.project_db_set!r} is not a project-db set. Nothing was done.",
+                 file=sys.stderr)
+            return 1
+        entry = settings["sets"].get(args.project_db_set)
+        if entry is None:
+            print(f"{PROG}: no such set {args.project_db_set!r}. Nothing was done.",
+                 file=sys.stderr)
+            return 1
+        bucket_id = entry.get("bucket")
+        if bucket_id is None:
+            print(f"{PROG}: {args.project_db_set!r} has no bucket assigned; run `builder-backup "
+                 f"set on {args.project_db_set} --bucket <id>` first. Nothing was done.",
+                 file=sys.stderr)
+            return 1
+        bucket_cfg = settings["buckets"].get(bucket_id)
+        if bucket_cfg is None:
+            print(f"{PROG}: no bucket {bucket_id!r} is defined here. Nothing was done.",
+                 file=sys.stderr)
+            return 1
+        access_key = args.access_key or input(f"access key for bucket {bucket_id!r}: ")
+        secret_key = getpass.getpass(f"secret key for bucket {bucket_id!r}: ")
+        client = sets_mod.s3.Client(
+            bucket=bucket_cfg["name"], access_key=access_key, secret_key=secret_key,
+            region=bucket_cfg["region"], endpoint=bucket_cfg.get("endpoint"),
+            path_style=(bucket_cfg.get("address_style") == "path"))
+    except (st.SettingsError, ValueError) as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+    passphrase = getpass.getpass("passphrase for the private key: ")
+
+    import tempfile
+    if sqlite_target:
+        with tempfile.TemporaryDirectory(prefix="builder-backup-restore-project-db-") as work_dir:
+            try:
+                report = restore_mod.restore_project_db_sqlite(
+                    client=client, set_id=args.project_db_set, date=args.date,
+                    private_key_file=args.project_db_key_file, passphrase=passphrase,
+                    into_file=args.into_file, work_dir=Path(work_dir))
+            except (restore_mod.RestoreError, restore_mod.crypt.Failed, sets_mod.s3.S3Error,
+                   OSError) as exc:
+                print(f"{PROG}: {exc}", file=sys.stderr)
+                return 1
+
+        if report["integrity_check"] != ["ok"]:
+            print(f"{PROG}: integrity_check reported {report['integrity_check']}",
+                 file=sys.stderr)
+        for name, counts in sorted(report["mismatched_tables"].items()):
+            print(f"{name}: expected {counts['expected']}, restored {counts['restored']}")
+        print(json.dumps(report, indent=2))
+        if report["mismatched_tables"] or report["integrity_check"] != ["ok"]:
+            print(f"{PROG}: restored, but the copy does not match the manifest's own "
+                 f"integrity_check or table counts.", file=sys.stderr)
+            return 1
+        print(f"{PROG}: restored {args.project_db_set} from {report['folder']} "
+             f"({report['cadence']}) into file {report['restored_into']!r}")
+        return 0
+
+    db_password = getpass.getpass(
+        f"password for role {args.role!r} on the target server (leave blank for peer "
+        f"authentication): ")
+
+    with tempfile.TemporaryDirectory(prefix="builder-backup-restore-project-db-") as work_dir:
+        try:
+            report = restore_mod.restore_project_db(
+                client=client, set_id=args.project_db_set, date=args.date,
+                private_key_file=args.project_db_key_file, passphrase=passphrase,
+                into=args.into, port=args.port, role=args.role, database=args.database,
+                bin_dir=args.bin_dir, db_password=db_password or None, work_dir=Path(work_dir))
+        except (restore_mod.RestoreError, restore_mod.crypt.Failed, sets_mod.s3.S3Error,
+               OSError) as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return 1
+
+    for name, counts in sorted(report["mismatched_tables"].items()):
+        print(f"{name}: expected {counts['expected']}, restored {counts['restored']}")
+    print(json.dumps(report, indent=2))
+    if report["mismatched_tables"]:
+        print(f"{PROG}: restored, but {len(report['mismatched_tables'])} table(s) do not "
+             f"match the manifest's own counts.", file=sys.stderr)
+        return 1
+    print(f"{PROG}: restored {args.project_db_set} from {report['folder']} "
+         f"({report['cadence']}) into database {report['restored_into']!r}")
+    return 0
+
+
+def _owned_set_ids(sets_mod, st, entities: list[str], system: str | None, account: str,
+                   settings: dict) -> list[str]:
+    """Every set id `account` owns, the same test `engine.run`'s own per-set loop applies:
+    project-db sets included, each owned through its cluster, and none owned when its cluster
+    is gone."""
+    specs = sets_mod.all_set_specs(entities) + sets_mod.project_db_specs(settings)
+
+    def owns(set_id: str) -> bool:
+        if system is None:
+            return True
+        try:
+            return st.set_owning_account(settings, set_id, entities, system=system) == account
+        except st.SettingsError:
+            return False
+
+    return [spec.id for spec in specs if owns(spec.id)]
+
+
+def _offsite_configured(settings: dict, owned_ids: list[str]) -> bool:
+    """Whether at least one of `owned_ids` is turned on with a bucket — the contract's own
+    "no key, or no set enabled with a bucket" test for whether a wake has anything to do."""
+    return any(bool((settings["sets"].get(set_id) or {}).get("enabled"))
+              and (settings["sets"].get(set_id) or {}).get("bucket") is not None
+              for set_id in owned_ids)
+
+
+def _offsite_report_owed(previous: dict | None, settings: dict, owned_ids: list[str]) -> bool:
+    """Whether an account with nothing left to back up still owes Orient's page one report: its
+    last report shows one of `owned_ids` as `enabled`, and that is no longer the whole truth.
+    Called only when `_offsite_configured` is false, so each owned set is now off or has no
+    bucket. One that is still on and was last reported `no_bucket` has nothing new to say;
+    counting it would post the same report at every wake."""
+    if not isinstance(previous, dict):
+        return False
+    return any(bool(s.get("enabled"))
+              and not (s.get("result") == "no_bucket"
+                       and (settings["sets"].get(s["id"]) or {}).get("enabled"))
+              for s in (previous.get("sets") or []) if s.get("id") in owned_ids)
+
+
+def _read_last_attempt(path: Path) -> datetime | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_last_attempt(path: Path, when: datetime) -> None:
+    private_file(path, stamp(when) + "\n")
+
+
+def post_backup_run_signal(report: dict, token_file: Path, library_url: str) -> None:
+    """POST one `backup-run` signal to the Library's `/signals` route, body the report itself —
+    per the off-site status contract: `source` `builder-backup`, `kind`
+    `backup-run`, `product` `platform`. Raises `Failed` on any problem; the caller logs it and
+    leaves the backup's own result and status file untouched."""
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise Failed(f"no signal token at {token_file} ({exc})") from exc
+    if not token:
+        raise Failed(f"{token_file} is empty")
+    # The Library's POST /signals refuses with 400 any signal without `actor`, as it does
+    # one without `source` or `kind`; a macOS rehearsal of this job found that.
+    body = json.dumps({
+        "source": SIGNAL_SOURCE, "kind": SIGNAL_KIND, "product": SIGNAL_PRODUCT,
+        "actor": f"{SIGNAL_SOURCE}:{report.get('account') or 'unknown'}",
+        "body": json.dumps(report),
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"{library_url}/signals", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Library-Protocol": "1",
+                "Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+    except urllib.error.URLError as exc:
+        raise Failed(f"the Library could not be reached: {exc}") from exc
+    if status not in (200, 201):
+        raise Failed(f"the Library answered {status} to the backup-run signal")
+
+
+def _offsite_catch_up_wake(st, engine, sets_mod, args: argparse.Namespace, entities: list[str],
+                           system: str | None, shape: str, settings_dir: Path, status_dir: Path,
+                           settings: dict, owned_ids: list[str], pending_path: Path) -> int:
+    """What an unconfigured wake does instead of nothing, when Orient's own Backups page would
+    otherwise go on showing a set this account no longer runs: build and post one more report,
+    so the page catches up, then stop — the next unconfigured wake finds every owned set already
+    reported as it now stands and does nothing (`_offsite_report_owed`). Never touches
+    `LAST_ATTEMPT_NAME`: a set turned back on must not be delayed by this.
+
+    `pending_path` marks a report not yet posted. It is written before the report is built, so
+    a job stopped between building and posting, as every update stops it, leaves a later wake
+    something to find. That wake builds the report if the last one is still out of date, and
+    otherwise posts the one already built."""
+    report = engine.read_status(status_dir / "status.json")
+    if _offsite_report_owed(report, settings, owned_ids):
+        st.ensure_dir(status_dir, 0o700)
+        pending_path.write_text("")
+        try:
+            report = _offsite_report(st, engine, sets_mod, args, entities, system, shape,
+                                     settings_dir, status_dir, trigger="schedule", request_id=None)
+        except (st.SettingsError, Failed) as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+            return 1
+    elif not pending_path.is_file():
+        return 0
+    elif report is None:
+        # The status file this would retry is gone or unreadable: nothing left to post.
+        pending_path.unlink(missing_ok=True)
+        return 0
+    token_file = args.signal_token_file or (Path.home() / ".orient-control" / SIGNAL_TOKEN_NAME)
+    try:
+        post_backup_run_signal(report, token_file, args.library_url or LIBRARY_URL)
+    except Failed as exc:
+        print(f"{PROG}: could not post the backup-run signal: {exc}", file=sys.stderr)
+        return 0
+    pending_path.unlink(missing_ok=True)
+    return 0
+
+
+def offsite_wake(args: argparse.Namespace) -> int:
+    """`offsite-wake`: what each off-site job's own schedule runs
+    (`jobs/offsite-backup.toml` and its two account-only siblings). Runs this account's own
+    sets once a `run_now` hand-off names a request it has not yet run (trigger `request`, that
+    request's own id), or otherwise at most once a day (trigger `schedule`), and posts one
+    `backup-run` signal per run that ran at least one set, per the off-site status contract. An
+    unconfigured account (no key, or no set enabled with a bucket) usually does nothing: exit 0,
+    write nothing beyond what a no-op needs, post nothing — except when its own last report
+    names an owned set as `enabled` that no longer runs, in which case it runs once more, so
+    Orient's own Backups page is not left showing a set this account no longer backs up (see
+    `_offsite_catch_up_wake`). A settings file that cannot be read right now — read mid-write, or
+    holding something this reads as invalid — is logged and treated the same as unconfigured: a
+    failed wake, exit 0, nothing posted.
+
+    **PENDING REQUESTS ARE APPLIED ELSEWHERE, NEVER HERE.** `apply-requests`'s own job runs
+    separately, as root, on a root-administered install (`jobs/backup-control.toml`); on a
+    single account, `builder-backup watch` applies them itself, right before its own pass over
+    this account's own alert conditions (`jobs/backup-watch.toml`'s own single-account command,
+    and `watch.run_watch`'s own docstring) — moved there from this function's own old place, so
+    that account does both in one job rather than two."""
+    st = _load_offsite_settings()
+    engine = _load_offsite_engine()
+    sets_mod = _load_offsite_sets()
+    requests_mod = _load_offsite_requests()
+    try:
+        entities, system, shape, settings_dir, status_dir = run_layout(st, args)
+    except st.SettingsError:
+        return 0
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    account = pwd.getpwuid(os.getuid()).pw_name
+    settings_path = settings_dir / st.SETTINGS_FILENAME
+    public_key_file = settings_dir / st.PUBLIC_KEY_FILENAME
+    if not settings_path.is_file() or not public_key_file.is_file():
+        return 0
+    try:
+        settings = st.load_settings(settings_path)
+    except st.SettingsError as exc:
+        print(f"{PROG}: could not read the off-site settings; treating this wake as failed: "
+             f"{exc}", file=sys.stderr)
+        return 0
+    owned_ids = _owned_set_ids(sets_mod, st, entities, system, account, settings)
+    pending_path = status_dir / FINAL_REPORT_PENDING_NAME
+    if not _offsite_configured(settings, owned_ids):
+        return _offsite_catch_up_wake(st, engine, sets_mod, args, entities, system, shape,
+                                      settings_dir, status_dir, settings, owned_ids, pending_path)
+    st.ensure_dir(status_dir, 0o700)
+    # Any catch-up report still waiting to be posted is superseded by this real, configured run.
+    pending_path.unlink(missing_ok=True)
+
+    previous = engine.read_status(status_dir / "status.json")
+    previous_request_id = previous.get("request_id") if isinstance(previous, dict) else None
+    hand_off_path = requests_mod.run_now_hand_off_path(system, prefix, args.offsite_state, account)
+    pending_request_id = requests_mod.read_hand_off(hand_off_path)
+    due_to_request = pending_request_id is not None and pending_request_id != previous_request_id
+
+    attempt_path = status_dir / LAST_ATTEMPT_NAME
+    last_attempt = _read_last_attempt(attempt_path)
+    started = now()
+    if due_to_request:
+        trigger, request_id = "request", pending_request_id
+    else:
+        if last_attempt is not None and started - last_attempt < timedelta(hours=args.min_interval_hours):
+            return 0
+        trigger, request_id = "schedule", None
+    _write_last_attempt(attempt_path, started)
+    try:
+        report = _offsite_report(st, engine, sets_mod, args, entities, system, shape,
+                                 settings_dir, status_dir, trigger=trigger, request_id=request_id)
+    except (st.SettingsError, Failed) as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+    token_file = args.signal_token_file or (Path.home() / ".orient-control" / SIGNAL_TOKEN_NAME)
+    try:
+        post_backup_run_signal(report, token_file, args.library_url or LIBRARY_URL)
+    except Failed as exc:
+        print(f"{PROG}: could not post the backup-run signal: {exc}", file=sys.stderr)
+    return 0
+
+
+def apply_requests_command(args: argparse.Namespace) -> int:
+    """`apply-requests`: what `jobs/backup-control.toml` runs as root every five minutes on a
+    root-administered install (`jobs/backup-watch.toml`'s own single-account command calls the
+    library function directly, before its own pass over this account's own alert conditions —
+    see `watch_command`). Uses the same layout `key`, `credential`, `set` and `bucket-setup`
+    already do (`offsite_layout`): root on a root-administered install, the operator
+    otherwise."""
+    st = _load_offsite_settings()
+    requests_mod = _load_offsite_requests()
+    pd = _load_offsite_project_db()
+    entities, system, settings_dir, _dir_mode, file_mode = offsite_layout(st, args)
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    current_account = pwd.getpwuid(os.getuid()).pw_name
+    if system is None:
+        token_path = args.offsite_state / requests_mod.ORIENT_TOKEN_FILENAME
+    else:
+        token_path = prefix / "etc" / requests_mod.ORIENT_TOKEN_FILENAME
+    if args.orient_socket is not None:
+        address = ("socket", str(args.orient_socket))
+    elif args.orient_url is not None:
+        address = ("loopback", args.orient_url)
+    else:
+        address = requests_mod.orient_address(system, prefix)
+    install_shape = st.installed_shape(prefix / "install.json")
+    registry_token = pd.registry_token_path(system, prefix, install_shape)
+    requests_mod.apply_requests(
+        entities=entities, system=system, settings_dir=settings_dir, settings_file_mode=file_mode,
+        prefix=prefix, offsite_state=args.offsite_state, token_path=token_path, address=address,
+        current_account=current_account, registry_fetch=pd.make_registry_fetch(registry_token),
+        project_db_status_path=settings_dir / "project-db-waiting.json")
+    return 0
+
+
+def pg_cluster_command(st, settings_path: Path, system: str | None, file_mode: int,
+                       entities: list[str], args: argparse.Namespace) -> int:
+    """`pg-cluster add/list/remove`: record, list or forget a Postgres cluster a project-db
+    set's own dump may later connect to. Uses the same layout every other off-site command
+    does (`offsite_layout`, already resolved by the caller)."""
+    if args.pg_cluster_command == "list":
+        settings = st.load_settings(settings_path)
+        for key, entry in sorted(settings.get("clusters", {}).items()):
+            if st.cluster_engine(entry) == "postgres":
+                print(key)
+        return 0
+    if args.pg_cluster_command == "remove":
+        settings = st.load_settings(settings_path)
+        try:
+            removed = st.remove_cluster(settings, args.key)
+        except st.SettingsError as exc:
+            print(f"{PROG}: refusing — {exc}. Nothing was changed.", file=sys.stderr)
+            return 1
+        if not removed:
+            print(f"{PROG}: no cluster {args.key!r}", file=sys.stderr)
+            return 1
+        st.save_settings(settings_path, settings, file_mode)
+        print(f"{PROG}: removed cluster {args.key!r}")
+        return 0
+
+    # add
+    pd = _load_offsite_project_db()
+    prefix = getattr(args, "prefix", None) or st.PRIVILEGED_PREFIX
+    operator_account = (None if system is None
+                        else st.read_operator_offsite_account(prefix / "install.json"))
+    account_reason = pd.check_offsite_account(args.account, entities, system,
+                                              operator_account=operator_account)
+    if account_reason is not None:
+        print(f"{PROG}: refusing — {account_reason}. Nothing was saved.", file=sys.stderr)
+        return 1
+    password_file = args.password_file
+    if password_file is not None:
+        _uid, _gid, home = st.account_ids(args.account)
+        home_resolved = Path(home).resolve()
+        resolved = password_file.resolve()
+        if home_resolved != resolved and home_resolved not in resolved.parents:
+            print(f"{PROG}: --password-file must be inside {args.account}'s own home "
+                 f"({home}). Nothing was done.", file=sys.stderr)
+            return 1
+        try:
+            found_mode = stat.S_IMODE(password_file.stat().st_mode)
+        except OSError as exc:
+            print(f"{PROG}: --password-file {exc}. Nothing was done.", file=sys.stderr)
+            return 1
+        if found_mode != 0o600:
+            print(f"{PROG}: --password-file must be mode 0600 (found {oct(found_mode)}). "
+                 f"Nothing was done.", file=sys.stderr)
+            return 1
+
+    password = secrets.token_urlsafe(24)
+    create_role, grant_role = pd.role_creation_sql(args.role, password)
+    print(f"{PROG}: run these as the cluster's own superuser, with a password of your "
+         f"choosing (this one is shown once, for convenience, and is never stored):")
+    print(create_role)
+    print(grant_role)
+    if password_file is not None:
+        print(f"{PROG}: whatever password the role gets must also be in {password_file}, "
+             f"a pgpass file (host:port:database:{args.role}:<password>), which the check "
+             f"below and every later dump read.")
+
+    def run_check():
+        return pd.check_cluster_connection(args.bin_dir, args.socket_dir, args.port, args.role,
+                                           password_file)
+
+    if system is not None:
+        uid, gid, _home = st.account_ids(args.account)
+        check = st.run_as_account(uid, gid, run_check)
+    else:
+        check = run_check()
+    if check is not None:
+        print(f"{PROG}: refusing — {check}. Nothing was saved.", file=sys.stderr)
+        return 1
+
+    settings = st.load_settings(settings_path)
+    st.define_cluster(settings, args.key, account=args.account, socket_dir=str(args.socket_dir),
+                      port=args.port, role=args.role,
+                      password_file=str(password_file) if password_file else None,
+                      bin_dir=str(args.bin_dir))
+    st.save_settings(settings_path, settings, file_mode)
+    print(f"{PROG}: cluster {args.key!r} saved, account {args.account!r}")
+    return 0
+
+
+def sqlite_db_command(st, settings_path: Path, system: str | None, file_mode: int,
+                      entities: list[str], args: argparse.Namespace) -> int:
+    """`sqlite-db add/list/remove`: record, list or forget a project's own SQLite file a
+    project-db set's own copy may later read. Uses the same layout every other off-site
+    command does (`offsite_layout`, already resolved by the caller)."""
+    if args.sqlite_db_command == "list":
+        settings = st.load_settings(settings_path)
+        for key, entry in sorted(settings.get("clusters", {}).items()):
+            if st.cluster_engine(entry) == "sqlite":
+                print(key)
+        return 0
+    if args.sqlite_db_command == "remove":
+        settings = st.load_settings(settings_path)
+        try:
+            removed = st.remove_cluster(settings, args.key)
+        except st.SettingsError as exc:
+            print(f"{PROG}: refusing — {exc}. Nothing was changed.", file=sys.stderr)
+            return 1
+        if not removed:
+            print(f"{PROG}: no source {args.key!r}", file=sys.stderr)
+            return 1
+        st.save_settings(settings_path, settings, file_mode)
+        print(f"{PROG}: removed {args.key!r}")
+        return 0
+
+    # add
+    pd = _load_offsite_project_db()
+    prefix = getattr(args, "prefix", None) or st.PRIVILEGED_PREFIX
+    operator_account = (None if system is None
+                        else st.read_operator_offsite_account(prefix / "install.json"))
+    account_reason = pd.check_offsite_account(args.account, entities, system,
+                                              operator_account=operator_account)
+    if account_reason is not None:
+        print(f"{PROG}: refusing — {account_reason}. Nothing was saved.", file=sys.stderr)
+        return 1
+    if not args.file.is_absolute():
+        print(f"{PROG}: --file must be an absolute path. Nothing was saved.", file=sys.stderr)
+        return 1
+
+    def run_check():
+        return pd.check_sqlite_source(args.file, args.account)
+
+    if system is not None:
+        uid, gid, _home = st.account_ids(args.account)
+        check = st.run_as_account(uid, gid, run_check)
+    else:
+        check = run_check()
+    if check is not None:
+        print(f"{PROG}: refusing — {check}. Nothing was saved.", file=sys.stderr)
+        return 1
+
+    settings = st.load_settings(settings_path)
+    try:
+        st.define_sqlite_source(settings, args.key, account=args.account, file=str(args.file))
+    except st.SettingsError as exc:
+        print(f"{PROG}: refusing — {exc}. Nothing was saved.", file=sys.stderr)
+        return 1
+    st.save_settings(settings_path, settings, file_mode)
+    print(f"{PROG}: source {args.key!r} saved, account {args.account!r}, file {args.file}")
+    return 0
+
+
+def project_db_command(st, settings_path: Path, system: str | None, file_mode: int,
+                       args: argparse.Namespace) -> int:
+    """`project-db accept/remove`. Uses the same layout every other off-site command does
+    (`offsite_layout`, already resolved by the caller)."""
+    pd = _load_offsite_project_db()
+    if args.project_db_command == "remove":
+        settings = st.load_settings(settings_path)
+        if st.parse_project_db_set_id(args.set_id) is None:
+            print(f"{PROG}: {args.set_id!r} is not a project-db set", file=sys.stderr)
+            return 1
+        if settings["sets"].pop(args.set_id, None) is None:
+            print(f"{PROG}: no such set {args.set_id!r}", file=sys.stderr)
+            return 1
+        st.save_settings(settings_path, settings, file_mode)
+        print(f"{PROG}: forgot {args.set_id}")
+        return 0
+
+    # accept
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    install_shape = st.installed_shape(prefix / "install.json")
+    token_path = pd.registry_token_path(system, prefix, install_shape)
+    if token_path is None:
+        print(f"{PROG}: this install's root has no copy of the registry-reader credential "
+             f"yet (the two-account shape never gets one placed at a root path). Nothing "
+             f"was done; see payload/lib/builder_backup/project_db.py's own "
+             f"registry_token_path.", file=sys.stderr)
+        return 1
+    try:
+        registry_rows = pd.fetch_registry(token_path)
+    except pd.RegistryUnreachable as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+    settings = st.load_settings(settings_path)
+    try:
+        set_id = pd.accept(settings, registry_rows, args.project, args.database)
+    except st.SettingsError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+    st.save_settings(settings_path, settings, file_mode)
+
+    try:
+        if system is None:
+            tokens_path = pd.orient_tokens_path(Path.home())
+            added = pd.add_backup_set(tokens_path, set_id)
+        else:
+            account_name = st.ORIENT_ACCOUNT_NAMES[system]
+            uid, gid, home = st.account_ids(account_name)
+            tokens_path = pd.orient_tokens_path(Path(home))
+            added = st.run_as_account(uid, gid, lambda: pd.add_backup_set(tokens_path, set_id))
+    except st.SettingsError as exc:
+        print(f"{PROG}: accepted {set_id}, but Orient's backup token could not be updated: "
+             f"{exc}. Run `bin/place-backup-token` first, then `project-db accept` again.",
+             file=sys.stderr)
+        return 1
+    print(f"{PROG}: accepted {set_id}" + (" and added it to Orient's backup token" if added else ""))
+    return 0
+
+
+def watch_command(args: argparse.Namespace) -> int:
+    """`watch`: what `jobs/backup-watch.toml` runs every five minutes, as root on a
+    root-administered install and as the operator on a single account (where it also applies
+    any pending off-site backup requests itself — see `watch.run_watch`'s own docstring). Uses
+    the same layout `apply-requests` does (`offsite_layout`)."""
+    st = _load_offsite_settings()
+    watch_mod = _load_offsite_watch()
+    entities, system, settings_dir, _dir_mode, _file_mode = offsite_layout(st, args)
+    prefix = args.prefix if args.prefix is not None else st.PRIVILEGED_PREFIX
+    current_account = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        return watch_mod.run_watch(
+            entities=entities, system=system, settings_dir=settings_dir, prefix=prefix,
+            offsite_state=args.offsite_state, current_account=current_account)
+    except st.SettingsError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+
+def run_offsite(args: argparse.Namespace) -> int:
+    if args.command == "run":
+        return run_the_backup(args)
+    if args.command == "restore":
+        if args.project_db_set is not None:
+            return run_the_project_db_restore(args)
+        return run_the_restore(args)
+    if args.command == "offsite-wake":
+        return offsite_wake(args)
+    if args.command == "apply-requests":
+        return apply_requests_command(args)
+    if args.command == "watch":
+        return watch_command(args)
+    st = _load_offsite_settings()
+    try:
+        entities, system, settings_dir, dir_mode, file_mode = offsite_layout(st, args)
+        st.ensure_dir(settings_dir, dir_mode)
+        settings_path = settings_dir / st.SETTINGS_FILENAME
+
+        if args.command == "key":
+            if args.key_command == "new":
+                public, private, passphrase = st.key_new(settings_dir, file_mode)
+                print(public)
+                print(private)
+                print(f"passphrase: {passphrase}")
+                print(f"{PROG}: this is the only time the private key and passphrase are shown. "
+                      f"Keep them somewhere safe and off this machine.", file=sys.stderr)
+            else:
+                fingerprint = st.key_use(settings_dir, args.file, file_mode)
+                print(f"{PROG}: accepted the public key, fingerprint {fingerprint}")
+            return 0
+
+        if args.command == "credential":
+            credential_dir, drop_to = offsite_credential_dir(st, args, entities, system,
+                                                             settings_path)
+            if args.credential_command == "list":
+                names = (st.list_credentials(credential_dir) if drop_to is None
+                         else st.run_as_account(*drop_to, lambda: st.list_credentials(credential_dir)))
+                for bucket_id in names:
+                    print(bucket_id)
+                return 0
+            if args.credential_command == "add":
+                import getpass
+                secret_key = getpass.getpass(f"secret key for bucket {args.bucket_id!r}: ")
+                if drop_to is None:
+                    st.write_credential(credential_dir, args.bucket_id, args.access_key, secret_key)
+                else:
+                    st.run_as_account(*drop_to, lambda: st.write_credential(
+                        credential_dir, args.bucket_id, args.access_key, secret_key))
+                print(f"{PROG}: added the credential for bucket {args.bucket_id!r}")
+            else:
+                removed = (st.remove_credential(credential_dir, args.bucket_id) if drop_to is None
+                          else st.run_as_account(*drop_to, lambda: st.remove_credential(
+                              credential_dir, args.bucket_id)))
+                if not removed:
+                    print(f"{PROG}: no credential for bucket {args.bucket_id!r}", file=sys.stderr)
+                    return 1
+                print(f"{PROG}: removed the credential for bucket {args.bucket_id!r}")
+            return 0
+
+        if args.command == "set":
+            settings = st.load_settings(settings_path)
+            if args.set_command == "bucket":
+                st.define_bucket(settings, args.bucket_id, endpoint=args.endpoint, region=args.region,
+                                 name=args.name, address_style=args.address_style,
+                                 limit_bytes=args.limit_bytes)
+                print(f"{PROG}: bucket {args.bucket_id!r} set to {args.name!r} in {args.region!r}")
+            elif args.set_command == "on":
+                st.assign_bucket(settings, args.set_id, args.bucket_id, entities, system=system)
+                st.enable_set(settings, args.set_id, True)
+                print(f"{PROG}: {args.set_id} is on, writing to bucket {args.bucket_id!r}")
+            elif args.set_command == "off":
+                st.enable_set(settings, args.set_id, False)
+                print(f"{PROG}: {args.set_id} is off")
+            elif args.set_command == "retention":
+                st.record_retention(settings, args.set_id, daily_days=args.daily_days,
+                                    monthly_months=args.monthly_months)
+                print(f"{PROG}: retention for {args.set_id} recorded; run `builder-backup retention` "
+                      f"to apply it")
+            elif args.set_command == "include-patterns":
+                st.record_include_patterns(settings, args.set_id, args.patterns)
+                print(f"{PROG}: include patterns for {args.set_id} recorded: {args.patterns}")
+            else:
+                st.record_size_cap(settings, args.set_id, args.size_cap_bytes)
+                print(f"{PROG}: size cap for {args.set_id} recorded: {args.size_cap_bytes} bytes")
+            st.save_settings(settings_path, settings, file_mode)
+            return 0
+
+        if args.command in ("retention", "prune"):
+            settings = st.load_settings(settings_path)
+            bucket = settings["buckets"].get(args.bucket_id)
+            if bucket is None:
+                print(f"{PROG}: no bucket {args.bucket_id!r} is defined; run `set bucket` first",
+                      file=sys.stderr)
+                return 1
+            if args.command == "prune" and not args.private_key.is_file():
+                print(f"{PROG}: no private key file at {args.private_key}", file=sys.stderr)
+                return 1
+            s3 = _load_offsite_s3()
+            import getpass
+            secret_key = getpass.getpass(f"secret key for bucket {args.bucket_id!r}: ")
+            try:
+                client = s3.Client(bucket=bucket["name"], access_key=args.access_key,
+                                   secret_key=secret_key, region=bucket["region"],
+                                   endpoint=bucket.get("endpoint"),
+                                   path_style=(bucket.get("address_style") == "path"))
+            except ValueError as exc:
+                print(f"{PROG}: {exc}", file=sys.stderr)
+                return 1
+
+            if args.command == "retention":
+                retention_mod = _load_offsite_retention()
+                try:
+                    plan = retention_mod.plan_retention(client, settings, args.bucket_id, entities)
+                except (retention_mod.RetentionError, s3.S3Error) as exc:
+                    print(f"{PROG}: {exc}", file=sys.stderr)
+                    return 1
+                if args.dry_run:
+                    print(retention_mod.describe_plan(plan))
+                    return 0
+                try:
+                    retention_mod.write_plan(client, settings, plan)
+                except (retention_mod.RetentionError, s3.S3Error) as exc:
+                    print(f"{PROG}: {exc}", file=sys.stderr)
+                    return 1
+                st.save_settings(settings_path, settings, file_mode)
+                lock_desc = (f"default lock {plan.lock_days} day(s), set by "
+                             f"{', '.join(retention_mod.lock_setters(plan))}"
+                             if plan.lock_days is not None else "default lock left unchanged")
+                print(f"{PROG}: retention applied to bucket {args.bucket_id!r}: "
+                      f"{len(plan.retentions)} set(s), {lock_desc}")
+                return 0
+
+            # prune
+            prune_mod = _load_offsite_prune()
+            passphrase = getpass.getpass("passphrase for the private key: ")
+            try:
+                report = prune_mod.run_prune(client, args.private_key, passphrase,
+                                             dry_run=args.dry_run)
+            except (prune_mod.PruneError, s3.S3Error) as exc:
+                print(f"{PROG}: {exc}", file=sys.stderr)
+                return 1
+            verb = "would delete" if args.dry_run else "deleted"
+            print(f"{PROG}: {len(report.kept)} blob(s) kept, {verb} {len(report.deleted)}")
+            for key in report.deleted:
+                print(f"  {verb}: {key}")
+            return 0
+
+        if args.command == "pg-cluster":
+            return pg_cluster_command(st, settings_path, system, file_mode, entities, args)
+
+        if args.command == "sqlite-db":
+            return sqlite_db_command(st, settings_path, system, file_mode, entities, args)
+
+        if args.command == "project-db":
+            return project_db_command(st, settings_path, system, file_mode, args)
+
+        # bucket-setup
+        settings = st.load_settings(settings_path)
+        bucket = settings["buckets"].get(args.bucket_id)
+        if bucket is None:
+            print(f"{PROG}: no bucket {args.bucket_id!r} is defined; run `set bucket` first",
+                  file=sys.stderr)
+            return 1
+        report = st.bucket_setup_report(args.bucket_id, bucket)
+        for n, step in enumerate(report["steps"], 1):
+            print(f"{n}. {step}")
+        print("\ncredential policy (attach to the limited credential's user or role):")
+        print(json.dumps(report["credential_policy"], indent=2))
+        print("\nbucket policy (apply to the bucket itself):")
+        print(json.dumps(report["bucket_policy"], indent=2))
+        return 0
+    except st.SettingsError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+
+def summary_parts(manifest: dict) -> list[str]:
+    """One phrase per piece `take` actually ran, in the same order the old,
+    unconditional summary always printed them — each piece is present in
+    `manifest` only when the run that produced it was asked for it."""
+    parts = []
+    if "database" in manifest:
+        db = manifest["database"]
+        parts.append(f"{db['tables']} tables and {db['rows']} rows, integrity_check ok")
+    if "cold_store" in manifest:
+        cold = manifest["cold_store"]
+        parts.append(f"cold store {cold['rows']} rows, integrity_check ok")
+    if "orient" in manifest:
+        orient = manifest["orient"]
+        parts.append(
+            f"Orient {orient['rows']} rows, integrity_check ok"
+            f"{''.join(f', {n} {t} row(s) dropped' for t, n in orient['dropped'].items())}"
+        )
+    if "blobs" in manifest:
+        blobs = manifest["blobs"]
+        parts.append(f"{blobs['copied']} blob(s) added, {blobs['held']} held")
+    if "knowledge" in manifest:
+        parts.append(f"knowledge at {manifest['knowledge']['head'][:12]}, bundle verified")
+    return parts
 
 
 if __name__ == "__main__":

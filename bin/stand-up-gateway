@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+"""stand-up-gateway — run the model gateway as the Bosun's account, with its own database.
+
+    sudo bin/stand-up-gateway                      both phases, starting the jobs between them
+    sudo bin/stand-up-gateway --before-jobs        phase 1: the files, the cluster, the database
+    sudo bin/stand-up-gateway --after-jobs         phase 2: mint and deliver each entity's key
+    sudo bin/stand-up-gateway --check-postgres     exit 2 if the gateway needs a PostgreSQL, or on
+                                                   macOS a Node.js, that this machine lacks;
+                                                   changes nothing
+    sudo bin/stand-up-gateway --retire-bosun-jobs  undo phase 1, for a rollback
+
+Each takes `--dry-run`, `--check` (exit 1 if work is left) or `--status`, except
+`--check-postgres`, which only ever reports. `--from-operator ACCOUNT` takes the
+model provider keys from an operator-run gateway instead of moving an agents
+account's env file and database.
+
+Phase 2 verifies the gateway against the certificate authority
+`sudo bin/place-gateway-tls` places, and refuses until that has run.
+
+An operator runs the plain form after writing `~/.config/convivy/llm-gateway.env`
+in the Bosun's home. `stand-up-backend` and `builder-update` run the two phases
+apart, because they render and start the jobs between them.
+
+Phase 1 moves the env file out of an agents account when one still holds it. With
+`--from-operator`, it writes a fresh env file holding only that account's model
+provider keys and a new master key, and starts with an empty database; the old
+env file and database stay untouched. It builds the gateway's Postgres cluster,
+copies an existing agents database into it (never an operator one), sets
+`DATABASE_URL`, the TLS certificate pair and `GATEWAY_SPEND_DB_ENABLED`, and runs
+the gateway's own `--provision-db`, which needs Node.js on macOS to run
+`prisma generate`. Each step can be interrupted and run again. The cluster's
+launcher is written after all of them, so its presence means the database is
+ready.
+
+Phase 2 refuses while a process this script did not start listens on port 4000,
+starts the cluster and the gateway's own job when either is not running yet,
+checks the gateway's readiness over TLS using its own certificate authority,
+mints each entity's key with that URL and authority, and only then writes
+`gateway-client.env` in `/usr/local/etc/convivy`, which switches every account
+at once. `--retire-bosun-jobs` removes that client env file.
+
+Every file under an account's home is read and written by a child process that
+has dropped to that account. No password or key is printed, or put on a command
+line.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import secrets
+import shutil
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# The account lookups and the privilege-dropping child runner.
+dlc = _load_sibling("stand_up_gateway_dlc", "deliver-library-credentials")
+ae = dlc.ae
+dgk = _load_sibling("stand_up_gateway_dgk", "deliver-gateway-keys")
+
+PROG = "stand-up-gateway"
+Refused = dlc.Refused
+
+CONFIG_REL = Path(".config", "convivy")
+ENV_REL = CONFIG_REL / "llm-gateway.env"
+# What a rollback restores: the env file as it was before the move, and the
+# name of the agents account it came from.
+ORIGINAL_REL = CONFIG_REL / "llm-gateway.env.original"
+MOVED_FROM_REL = CONFIG_REL / "llm-gateway-moved-from"
+KEYS_REL = CONFIG_REL / "litellm-keys.json"
+
+GATEWAY_LIB_REL = Path(".local", "lib", "llm-gateway")
+SHARED_REL = Path(".local", "deploy", "agent-platform-shared")
+LAUNCHER_REL = Path(".local", "libexec", "llm-gateway-postgres-run.sh")
+# `gateway-postgres-provision` fixes these three.
+POSTGRES_REL = Path(".local", "state", "llm-gateway", "postgres")
+DATA_REL = POSTGRES_REL / "data"
+SOCKETS_REL = POSTGRES_REL / "sockets"
+COPIED_REL = POSTGRES_REL / ".db-copied"
+DUMP_REL = POSTGRES_REL / "old-database.sql"
+
+PREFIX = Path("/opt/builder")
+ROOT_INTERPRETERS = {"macos": "/opt/homebrew/bin/python3.11", "linux": "/usr/bin/python3"}
+UNIT_DIRS = {"macos": Path("/Library/LaunchDaemons"), "linux": Path("/etc/systemd/system")}
+LAUNCHCTL = "/bin/launchctl"
+SYSTEMCTL = "/bin/systemctl"
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# initdb takes the cluster's encoding from the locale, and a cleared environment has none.
+LOCALES = {"macos": "en_US.UTF-8", "linux": "C.UTF-8"}
+
+GATEWAY_LABEL = "com.convivy.llm-gateway"
+POSTGRES_LABEL = "com.convivy.llm-gateway-postgres"
+GATEWAY_PORT = 4000
+GATEWAY_BASE_URL = f"https://127.0.0.1:{GATEWAY_PORT}"
+HEALTH_URL = f"{GATEWAY_BASE_URL}/health/readiness"
+HEALTH_SECONDS = 120
+STOP_SECONDS = 45
+
+TLS_KEY_REL = CONFIG_REL / "llm-gateway-tls.key"
+TLS_CERT_REL = CONFIG_REL / "llm-gateway-tls.crt"
+CLIENT_SETTINGS_DIR = Path("/usr/local/etc/convivy")
+GATEWAY_CA_CERT_PATH = CLIENT_SETTINGS_DIR / "gateway-ca.crt"
+GATEWAY_CLIENT_ENV_PATH = CLIENT_SETTINGS_DIR / "gateway-client.env"
+ROOT_UID = 0
+ROOT_GID = 0
+LSOF = "/usr/sbin/lsof" if sys.platform == "darwin" else "/usr/bin/lsof"
+
+OPERATOR_RECORD_PREFIX = "operator:"
+ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+# Settings that belong to the gateway this script runs, never to the source it
+# takes model provider keys from. The old master key and database URL stay with
+# the old gateway, so a rollback can start it.
+OPERATOR_ENV_DROP = {
+    "LITELLM_MASTER_KEY", "DATABASE_URL", "LLM_GATEWAY_PSQL",
+    "SSL_CERTFILE_PATH", "SSL_KEYFILE_PATH", "GATEWAY_SPEND_DB_ENABLED",
+    "GATEWAY_BASE_URL", "GATEWAY_TLS_CA",
+}
+
+# The supervisor stops the cluster with SIGTERM, which postgres answers by waiting
+# for every client to leave. SIGINT disconnects them.
+LAUNCHER = """#!/bin/sh
+LC_ALL={locale}
+export LC_ALL
+"{postgres}" -D "{data}" &
+server=$!
+trap 'kill -INT "$server"; wait "$server"; exit $?' TERM INT
+wait "$server"
+exit $?
+"""
+
+LITELLM_TABLE_SQL = ("select count(*) from information_schema.tables "
+                     "where table_name = 'LiteLLM_VerificationToken'")
+
+
+def platform_name() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def say(message: str) -> None:
+    print(f"{PROG}: {message}", flush=True)
+
+
+# --- accounts, and files under their homes ----------------------------------
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    home: Path
+    uid: int
+    gid: int
+
+    def run(self, action):
+        return dlc.run_as_account(self.uid, self.gid, action)
+
+
+def find_account(name: str) -> Account | None:
+    home, ids = dlc.account_home(name), dlc.account_ids(name)
+    if home is None or ids is None:
+        return None
+    if not dlc.owned_by(home, ids[0]):
+        raise Refused(f"{home} (home of {name}) is not owned by that account. Nothing was changed.")
+    return Account(name, Path(home), *ids)
+
+
+def find_bosun() -> Account | None:
+    return find_account(dlc.bosun_account_name())
+
+
+def read_entities(install_json: str) -> list[str]:
+    entities = ae.read_entities(install_json)
+    if dlc.read_install_shape(install_json) == "two":
+        entities = ae.two_account_entities(entities)
+    return entities
+
+
+def agents_accounts(install_json: str) -> list[Account]:
+    found = (find_account(agents) for agents, _ in ae.account_pairs(read_entities(install_json)))
+    return [account for account in found if account is not None]
+
+
+def read_file(account: Account, rel: Path) -> bytes | None:
+    """The bytes at `rel`, or None when there is no plain file there."""
+    def read() -> str | None:
+        try:
+            fd = os.open(account.home / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            return handle.read().decode("utf-8", errors="surrogateescape")
+    text = account.run(read)
+    return None if text is None else text.encode("utf-8", errors="surrogateescape")
+
+
+def has_file(account: Account, rel: Path) -> bool:
+    return read_file(account, rel) is not None
+
+
+def write_file(account: Account, rel: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Write `data` at `rel` through a temporary file and a rename."""
+    def write() -> None:
+        path = account.home / rel
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".delivering")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)
+    account.run(write)
+
+
+def remove_file(account: Account, rel: Path) -> None:
+    account.run(lambda: (account.home / rel).unlink(missing_ok=True))
+
+
+# --- root-owned client files, outside every account's home ------------------
+
+def _read_root_file(path: Path) -> bytes | None:
+    """`path`'s bytes without following a link, or None when it is not a plain file."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
+def write_root_file(path: Path, data: bytes, *, mode: int) -> None:
+    """Write `data` atomically at `path`, root-owned at `mode`, never through a link."""
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.stand-up-gateway.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chown(str(tmp), ROOT_UID, ROOT_GID)
+        os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def client_env_text() -> str:
+    return (f"GATEWAY_BASE_URL={GATEWAY_BASE_URL}\n"
+            f"GATEWAY_TLS_CA={GATEWAY_CA_CERT_PATH}\n")
+
+
+def client_env_current() -> bool:
+    path = GATEWAY_CLIENT_ENV_PATH
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
+            or stat.S_IMODE(info.st_mode) != 0o644):
+        return False
+    return _read_root_file(path) == client_env_text().encode("utf-8")
+
+
+def write_client_env() -> None:
+    write_root_file(GATEWAY_CLIENT_ENV_PATH, client_env_text().encode("utf-8"), mode=0o644)
+
+
+# --- port 4000, and the gateway's own process -------------------------------
+
+def port_listeners(port: int = GATEWAY_PORT) -> list[tuple[int, str]]:
+    """The pid and command name of every process LISTENing on `port`, from lsof."""
+    done = supervisor([LSOF, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-F", "pc"])
+    if done.returncode != 0:
+        return []
+    listeners: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    pid: int | None = None
+    command = ""
+
+    def add() -> None:
+        if pid is not None and pid not in seen:
+            seen.add(pid)
+            listeners.append((pid, command))
+    for line in done.stdout.splitlines():
+        if line.startswith("p"):
+            add()
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+            command = ""
+        elif line.startswith("c"):
+            command = line[1:]
+    add()
+    return listeners
+
+
+def job_pid(label: str) -> int | None:
+    """The main pid the system supervisor reports for `label`, or None."""
+    if platform_name() == "macos":
+        result = supervisor([LAUNCHCTL, "print", f"system/{label}"])
+        if result.returncode != 0:
+            return None
+        match = re.search(r"^\s*pid = (\d+)", result.stdout, re.M)
+        return int(match.group(1)) if match else None
+    result = supervisor([SYSTEMCTL, "show", f"{label}.service", "-p", "MainPID", "--value"])
+    if result.returncode != 0:
+        return None
+    try:
+        pid = int(result.stdout.strip())
+    except ValueError:
+        return None
+    return pid or None
+
+
+def refuse_foreign_listener() -> None:
+    """Refuse while a process this script did not start holds the gateway's port.
+
+    A LiteLLM gateway that finds the port taken moves to another one without failing,
+    so the health URL would still be answered by the old gateway."""
+    listeners = port_listeners()
+    if not listeners:
+        return
+    own_pid = job_pid(GATEWAY_LABEL)
+    foreign = [(pid, command) for pid, command in listeners if pid != own_pid]
+    if not foreign:
+        return
+    pid, command = foreign[0]
+    who = f"{command} (pid {pid})" if command else f"pid {pid}"
+    raise Refused(
+        f"{who} is listening on port {GATEWAY_PORT} and was not started by this script. Stop it "
+        f"and run this again. No key was minted.")
+
+
+# --- the env file, and the URLs in it ---------------------------------------
+
+def read_env_var(text: str, name: str) -> str | None:
+    """`name`'s value in a shell-sourced env file. The last line that sets it wins."""
+    value = None
+    for line in text.splitlines():
+        if line.startswith(f"{name}="):
+            value = line[len(name) + 1:]
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+    return value
+
+
+def set_env_var(text: str, name: str, value: str) -> str:
+    """`text` with one line that sets `name` to `value`, single-quoted."""
+    lines = [line for line in text.splitlines() if not line.startswith(f"{name}=")]
+    quoted = value.replace("'", "'\\''")
+    return "\n".join([*lines, f"{name}='{quoted}'"]) + "\n"
+
+
+def cluster_url(bosun: Account) -> str:
+    """The cluster's URL, over its Unix socket. `?host=` names the socket directory and
+    wins over `localhost`, which is there because prisma, unlike psql, refuses a URL
+    whose host is empty (P1013)."""
+    return f"postgresql://litellm@localhost/litellm?host={bosun.home / SOCKETS_REL}"
+
+
+def split_password(url: str) -> tuple[str, str | None]:
+    """`url` without its password, and the password, split as the gateway's launcher does."""
+    scheme, _, rest = url.partition("://")
+    userinfo, at, host = rest.partition("@")
+    if not at:
+        return url, None
+    user, _, password = userinfo.partition(":")
+    return f"{scheme}://{user}@{host}", password or None
+
+
+# --- PostgreSQL's programs --------------------------------------------------
+
+def find_postgres() -> Path | None:
+    """The directory that holds this machine's PostgreSQL programs, or None.
+
+    `GATEWAY_POSTGRES_PG_CTL` names one directly. Otherwise this looks where
+    Homebrew and Debian's packages put them, the newest version first on Linux."""
+    named = os.environ.get("GATEWAY_POSTGRES_PG_CTL")
+    if named:
+        return Path(named).parent
+    if platform_name() == "macos":
+        candidates = glob.glob("/opt/homebrew/opt/postgresql@15/bin")
+    else:
+        candidates = newest_first(glob.glob("/usr/lib/postgresql/*/bin"))
+    return next((Path(c) for c in candidates if (Path(c) / "pg_ctl").is_file()), None)
+
+
+def newest_first(directories: list[str]) -> list[str]:
+    """`.../postgresql/<version>/bin` directories in descending order of version number."""
+    def version(directory: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in re.findall(r"\d+", Path(directory).parent.name))
+    return sorted(directories, key=version, reverse=True)
+
+
+# --- Node's programs, which `--provision-db` needs for `prisma generate` ----
+
+def find_node() -> Path | None:
+    """The directory that holds this machine's `node` and `npm`, or None.
+
+    `GATEWAY_NODE_BIN` names it directly. Otherwise this looks where Homebrew's
+    `node` formula puts them on macOS. On Linux this looks only on SYSTEM_PATH,
+    where a distribution's own package already puts them."""
+    named = os.environ.get("GATEWAY_NODE_BIN")
+    if named:
+        return Path(named)
+    if platform_name() == "macos":
+        candidates = glob.glob("/opt/homebrew/opt/node/bin")
+    else:
+        candidates = SYSTEM_PATH.split(":")
+    return next((Path(c) for c in candidates
+                 if (Path(c) / "node").is_file() and (Path(c) / "npm").is_file()), None)
+
+
+# --- the supervisor ---------------------------------------------------------
+
+def supervisor(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+
+def job_loaded(label: str) -> bool:
+    if platform_name() == "macos":
+        return supervisor([LAUNCHCTL, "print", f"system/{label}"]).returncode == 0
+    return supervisor([SYSTEMCTL, "is-active", f"{label}.service"]).returncode == 0
+
+
+def job_running(label: str) -> bool:
+    """Whether the job has a process. launchd loads every installed unit at boot and keeps
+    restarting one that exits, so a loaded job may have none."""
+    if platform_name() == "macos":
+        result = supervisor([LAUNCHCTL, "print", f"system/{label}"])
+        return result.returncode == 0 and re.search(r"^\s*pid = \d+", result.stdout, re.M) is not None
+    return job_loaded(label)
+
+
+def stop_job(label: str) -> None:
+    if platform_name() == "macos":
+        supervisor([LAUNCHCTL, "bootout", f"system/{label}"])
+    else:
+        supervisor([SYSTEMCTL, "disable", "--now", f"{label}.service"])
+    # `launchctl bootout` can return while the process is still exiting.
+    deadline = time.monotonic() + STOP_SECONDS
+    while job_loaded(label):
+        if time.monotonic() >= deadline:
+            raise Refused(f"{label} did not stop within {STOP_SECONDS} seconds. Stop it and run "
+                          f"this again.")
+        time.sleep(1)
+
+
+def unit_path(label: str) -> Path:
+    platform = platform_name()
+    return UNIT_DIRS[platform] / f"{label}.{'plist' if platform == 'macos' else 'service'}"
+
+
+def unit_account(label: str) -> str | None:
+    """The account `label`'s unit file runs as, or None when there is no such file."""
+    try:
+        data = unit_path(label).read_bytes()
+    except FileNotFoundError:
+        return None
+    if platform_name() == "macos":
+        return plistlib.loads(data).get("UserName")
+    match = re.search(r"^User=(.*)$", data.decode("utf-8", errors="replace"), re.M)
+    return match.group(1).strip() if match else None
+
+
+def old_entity_labels(install_json: str) -> list[str]:
+    """The labels an earlier release gave the gateway when it ran one for each entity."""
+    entities = ae.read_entities(install_json)
+    return [f"{GATEWAY_LABEL}.{entity}" for entity in entities] if len(entities) > 1 else []
+
+
+# --- running programs as the Bosun ------------------------------------------
+
+def run_as_bosun(bosun: Account, argv: list, *, env: dict | None = None,
+                 timeout: int | None = None) -> tuple[int, str, str]:
+    """Run `argv` as the Bosun, in its home, with only the environment given here."""
+    def run() -> list:
+        result = subprocess.run(
+            [str(arg) for arg in argv], capture_output=True, text=True, errors="replace",
+            cwd=bosun.home, timeout=timeout, check=False,
+            env={"HOME": str(bosun.home), "PATH": SYSTEM_PATH, "LC_ALL": LOCALES[platform_name()],
+                 **(env or {})})
+        return [result.returncode, result.stdout, result.stderr]
+    return tuple(bosun.run(run))
+
+
+def run_sql(bosun: Account, postgres: Path, url: str, *args) -> tuple[int, str, str]:
+    """Run psql against `url`. An error is reported by its code alone, because the full text can
+    quote a row."""
+    target, password = split_password(url)
+    return run_as_bosun(
+        bosun, [psql_at(postgres), "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1",
+                "-v", "VERBOSITY=sqlstate", "-d", target, *args],
+        env={"PGPASSWORD": password} if password else None)
+
+
+def psql_at(postgres: Path) -> Path:
+    return Path(os.environ.get("GATEWAY_POSTGRES_PSQL") or postgres / "psql")
+
+
+def has_litellm_table(bosun: Account, postgres: Path, url: str, which: str) -> bool:
+    code, out, err = run_sql(bosun, postgres, url, "-c", LITELLM_TABLE_SQL)
+    if code != 0:
+        raise Refused(f"could not read {which}: {err.strip()}. The old database is unchanged. Fix "
+                      f"that and run this again.")
+    return out.strip() not in ("", "0")
+
+
+def stop_leftover_cluster(bosun: Account, postgres: Path | None) -> None:
+    """Stop a cluster that a failed or killed run left up outside the supervisor."""
+    if postgres is None or job_running(POSTGRES_LABEL):
+        return
+    data = bosun.home / DATA_REL
+    if run_as_bosun(bosun, [postgres / "pg_ctl", "status", "-D", data])[0] == 0:
+        stop_cluster(bosun, postgres)
+
+
+def stop_cluster(bosun: Account, postgres: Path) -> None:
+    code, _, err = run_as_bosun(bosun, [postgres / "pg_ctl", "stop", "-w", "-m", "fast",
+                                        "-D", bosun.home / DATA_REL])
+    if code != 0:
+        raise Refused(f"could not stop the gateway's Postgres cluster: {err.strip()}")
+
+
+@contextlib.contextmanager
+def cluster_up(bosun: Account, postgres: Path):
+    """The cluster, started once and stopped once. One the supervisor runs is left alone."""
+    if job_running(POSTGRES_LABEL):
+        yield
+        return
+    data = bosun.home / DATA_REL
+    # Without `-l` the server would hold this process's pipes open.
+    code, _, err = run_as_bosun(bosun, [postgres / "pg_ctl", "start", "-w", "-D", data,
+                                        "-l", data / "provision.log"])
+    if code != 0:
+        raise Refused(f"could not start the gateway's Postgres cluster: {err.strip()}. Its log is "
+                      f"{data / 'provision.log'}.")
+    try:
+        yield
+    finally:
+        stop_cluster(bosun, postgres)
+
+
+# --- phase 1 ----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class State:
+    """What is in place now, read without changing anything."""
+    env: str | None            # the gateway's env file, wherever it is
+    source: Account | None     # the account that still holds a copy of it
+    moved: bool                # the Bosun's home holds it
+    url: str | None            # its DATABASE_URL
+    old_url: str | None        # that URL, when its database is still to be copied
+    ready: bool                # the gateway's own cluster is built and configured
+    operator: bool = False     # the source is the operator's own gateway
+
+
+def survey(bosun: Account | None, agents: list[Account],
+           operator: Account | None = None) -> State:
+    env = read_file(bosun, ENV_REL) if bosun else None
+    moved = env is not None
+    from_operator = False
+    if moved:
+        source, from_operator = moved_from_record(bosun)
+        if source is not None and not has_file(source, ENV_REL):
+            source = None
+            from_operator = False
+    elif operator is not None:
+        source = operator if has_file(operator, ENV_REL) else None
+        env = read_file(operator, ENV_REL) if source else None
+        from_operator = source is not None
+    else:
+        holding = [account for account in agents if has_file(account, ENV_REL)]
+        if len(holding) > 1:
+            raise Refused(
+                f"{ENV_REL} is in more than one agents account: "
+                f"{', '.join(account.name for account in holding)}. The install runs one gateway. "
+                f"Keep the file this install should use and move the others away. Nothing was "
+                f"changed.")
+        source = holding[0] if holding else None
+        env = read_file(source, ENV_REL) if source else None
+    text = None if env is None else env.decode("utf-8", errors="surrogateescape")
+    url = (read_env_var(text, "DATABASE_URL") or None) if text is not None else None
+    on_cluster = bosun is not None and url is not None and f"host={bosun.home / SOCKETS_REL}" in url
+    copied = bosun is not None and has_file(bosun, COPIED_REL)
+    return State(env=text, source=source, moved=moved, url=url,
+                 old_url=url if url and not on_cluster and not copied and not from_operator else None,
+                 ready=on_cluster and has_file(bosun, LAUNCHER_REL),
+                 operator=from_operator)
+
+
+def moved_from_record(bosun: Account) -> tuple[Account | None, bool]:
+    raw = read_file(bosun, MOVED_FROM_REL)
+    if raw is None:
+        return None, False
+    name = raw.decode("ascii", errors="replace").strip()
+    if name.startswith(OPERATOR_RECORD_PREFIX):
+        return find_account(name[len(OPERATOR_RECORD_PREFIX):]), True
+    return find_account(name), False
+
+
+def moved_from(bosun: Account) -> Account | None:
+    return moved_from_record(bosun)[0]
+
+
+def require_postgres(state: State, postgres: Path | None) -> None:
+    if state.url is not None and postgres is None:
+        raise Refused(
+            "the gateway's env file names a DATABASE_URL, and this machine has no PostgreSQL "
+            "programs (postgresql@15 from Homebrew on macOS, the postgresql package on Linux). "
+            "Install PostgreSQL and run this again. Nothing was changed.")
+
+
+def require_node(state: State, postgres: Path | None, node: Path | None) -> None:
+    """`--provision-db` runs `prisma generate` through Node, and only Homebrew brings it on macOS;
+    Linux's node, where there is one, is already on SYSTEM_PATH."""
+    has_or_needs_database = (state.url is not None
+                              or (state.env is not None and postgres is not None and not state.ready))
+    if platform_name() == "macos" and has_or_needs_database and node is None:
+        raise Refused(
+            "the gateway has or needs a database, and this machine has no Node.js programs for "
+            "`prisma generate` (`brew install node`). Install it and run this again. Nothing was "
+            "changed.")
+
+
+def work_left(state: State, postgres: Path | None, stale: list[str]) -> list[str]:
+    work = [f"remove the old unit {label}" for label in stale]
+    if state.source is not None and (not state.operator or not state.moved):
+        work.append(f"{'remove' if state.moved else 'move'} the env file in {state.source.name}")
+    if state.old_url is not None:
+        work.append("copy the old database")
+    if state.env is not None and postgres is not None and not state.ready:
+        work.append("build the gateway's Postgres cluster")
+    return work
+
+
+def source_operator(name: str | None) -> Account | None:
+    if name is None:
+        return None
+    account = find_account(name)
+    if account is None:
+        raise Refused(f"--from-operator names {name!r}, which is not an account on this machine. "
+                      f"Nothing was changed.")
+    return account
+
+
+def before_jobs(install_json: str, *, dry_run: bool, check: bool,
+                from_operator: str | None = None) -> int:
+    bosun = find_bosun()
+    if bosun is None:
+        say(f"no {dlc.bosun_account_name()} account on this machine, so the gateway stays where it is")
+        return 0
+    state = survey(bosun, agents_accounts(install_json), source_operator(from_operator))
+    postgres = find_postgres()
+    require_postgres(state, postgres)
+    stale = [label for label in old_entity_labels(install_json)
+             if job_loaded(label) or unit_path(label).exists()]
+    work = work_left(state, postgres, stale)
+    if check or dry_run:
+        say(f"work left: {'; '.join(work)}" if work else "nothing is left to do before the jobs start")
+        return 1 if check and work else 0
+    if work and job_running(GATEWAY_LABEL):
+        stop = (f"launchctl bootout system/{GATEWAY_LABEL}" if platform_name() == "macos"
+                else f"systemctl stop {GATEWAY_LABEL}.service")
+        raise Refused(f"{GATEWAY_LABEL} is running, and there is work to do first: "
+                      f"{'; '.join(work)}. Stop it with `sudo {stop}` and run this again. Nothing "
+                      f"was changed.")
+    # A run that goes on to set_up_database reaches `--provision-db`, which needs Node; a gateway
+    # in place and running, or none configured, returns below without it. Asked before the stale
+    # units go, so a refusal changes nothing.
+    if state.env is not None and (work or not job_running(GATEWAY_LABEL)):
+        require_node(state, postgres, find_node())
+    for label in stale:
+        stop_job(label)
+        unit_path(label).unlink(missing_ok=True)
+        say(f"stopped and removed {label}")
+    if state.env is None:
+        say(f"no gateway is configured. Write {bosun.home / ENV_REL} to set one up.")
+        return 0
+    if not work and job_running(GATEWAY_LABEL):
+        say("the gateway is in place and running; nothing was changed")
+        return 0
+
+    # A job launchd keeps restarting could come up partway through the steps below.
+    for label in (GATEWAY_LABEL, POSTGRES_LABEL):
+        if job_loaded(label) and not job_running(label):
+            stop_job(label)
+    moved_now = not state.moved
+    if not state.moved:
+        if state.operator:
+            move_operator_files(state.source, bosun)
+        else:
+            move_files(state.source, bosun)
+    if postgres is None:
+        say("no PostgreSQL was found, so the gateway has no database. Its virtual keys need one: "
+            "install PostgreSQL and run this again.")
+    else:
+        set_up_database(bosun, postgres, state)
+    if state.source is not None and not state.operator:
+        remove_file(state.source, ENV_REL)
+        say(f"moved the gateway's env file from {state.source.name} to {bosun.name}")
+    elif state.source is not None and state.operator and moved_now:
+        say(f"wrote the gateway's env file from {state.source.name}'s model provider keys")
+    return 0
+
+
+def move_files(source: Account, bosun: Account) -> None:
+    """Copy the gateway's files to the Bosun. The env file goes last, because a run that finds it
+    there takes the copy as complete."""
+    env, keys = read_file(source, ENV_REL), read_file(source, KEYS_REL)
+    write_file(bosun, MOVED_FROM_REL, source.name.encode("ascii"))
+    write_file(bosun, ORIGINAL_REL, env)
+    if keys is not None:
+        write_file(bosun, KEYS_REL, keys)
+    write_file(bosun, ENV_REL, env)
+
+
+def operator_env_text(source_text: str) -> str:
+    """The source env file's model provider keys, with a new master key.
+
+    The old master key and DATABASE_URL belong to the old gateway and are never carried:
+    LiteLLM accepts a master key from its settings file before it looks in the database."""
+    kept = []
+    for line in source_text.splitlines():
+        match = ENV_ASSIGNMENT.match(line)
+        if match and match.group(1) not in OPERATOR_ENV_DROP:
+            kept.append(line)
+    body = "\n".join(kept)
+    text = (body + "\n") if body else ""
+    return set_env_var(text, "LITELLM_MASTER_KEY", "sk-" + secrets.token_hex(24))
+
+
+def move_operator_files(operator: Account, bosun: Account) -> None:
+    """Write the Bosun's own env file from the operator's model provider keys.
+
+    The operator's file and old database are left where they are, so a rollback can
+    start the old gateway. The env file goes last, as in `move_files`."""
+    env = read_file(operator, ENV_REL)
+    if env is None:
+        raise Refused(f"{operator.home / ENV_REL} is missing, so there are no model provider "
+                      f"keys to carry. Nothing was changed.")
+    text = env.decode("utf-8", errors="surrogateescape")
+    write_file(bosun, MOVED_FROM_REL,
+               f"{OPERATOR_RECORD_PREFIX}{operator.name}".encode("ascii"))
+    write_file(bosun, ENV_REL, operator_env_text(text).encode("utf-8", errors="surrogateescape"))
+
+
+def set_up_database(bosun: Account, postgres: Path, state: State) -> None:
+    stop_leftover_cluster(bosun, postgres)
+    if not state.ready:
+        tool = bosun.home / SHARED_REL / "bin" / "gateway-postgres-provision"
+        code, _, err = run_as_bosun(bosun, [tool], timeout=600, env={
+            "GATEWAY_POSTGRES_INITDB": str(postgres / "initdb"),
+            "GATEWAY_POSTGRES_PG_CTL": str(postgres / "pg_ctl"),
+            "GATEWAY_POSTGRES_PSQL": str(psql_at(postgres))})
+        if code != 0:
+            # It leaves the server up when its SQL fails.
+            stop_leftover_cluster(bosun, postgres)
+            raise Refused(f"gateway-postgres-provision failed: {err.strip()}. Fix that and run this "
+                          f"again.")
+    with cluster_up(bosun, postgres):
+        if state.old_url is not None:
+            copy_database(bosun, postgres, state.old_url)
+            write_file(bosun, COPIED_REL, b"1")
+        # Applied even to an already-ready gateway, so an existing install picks up
+        # the TLS certificate pair and the spend record setting.
+        configure_env(bosun, postgres)
+        launcher = bosun.home / GATEWAY_LIB_REL / "llm-gateway-run.sh"
+        node = find_node()
+        provision_env = {"PATH": f"{node}:{SYSTEM_PATH}"} if node else None
+        code, _, err = run_as_bosun(bosun, [launcher, "--provision-db"], timeout=900, env=provision_env)
+        if code != 0:
+            raise Refused(f"{launcher} --provision-db failed: {err.strip()}. Fix that and run this "
+                          f"again.")
+    if not state.ready:
+        write_file(bosun, LAUNCHER_REL, LAUNCHER.format(
+            locale=LOCALES[platform_name()], postgres=postgres / "postgres",
+            data=bosun.home / DATA_REL).encode(), mode=0o755)
+    say("the gateway's database is ready")
+
+
+def configure_env(bosun: Account, postgres: Path) -> None:
+    original = read_file(bosun, ENV_REL).decode("utf-8", errors="surrogateescape")
+    text = original
+    if read_env_var(text, "LLM_GATEWAY_PSQL") is None:
+        text = set_env_var(text, "LLM_GATEWAY_PSQL", str(psql_at(postgres)))
+    text = set_env_var(text, "DATABASE_URL", cluster_url(bosun))
+    # Both certificate settings go in together; the launcher exits 78 on one alone.
+    text = set_env_var(text, "SSL_CERTFILE_PATH", str(bosun.home / TLS_CERT_REL))
+    text = set_env_var(text, "SSL_KEYFILE_PATH", str(bosun.home / TLS_KEY_REL))
+    text = set_env_var(text, "GATEWAY_SPEND_DB_ENABLED", "1")
+    if text != original:
+        write_file(bosun, ENV_REL, text.encode("utf-8", errors="surrogateescape"))
+
+
+def copy_database(bosun: Account, postgres: Path, old_url: str) -> None:
+    """Copy the old database into the cluster in one transaction, through a private dump file."""
+    new_url = cluster_url(bosun)
+    dump = bosun.home / DUMP_REL
+    try:
+        if has_litellm_table(bosun, postgres, new_url, "the gateway's new database"):
+            return  # an earlier run was killed between the copy and its marker, and may have left its dump
+        expected = has_litellm_table(bosun, postgres, old_url, "the old database")
+        code, err = dump_database(bosun, postgres, old_url, dump)
+        if code != 0:
+            raise Refused(f"pg_dump could not read the old database: {err.strip()}. Nothing was "
+                          f"copied, and the old database is unchanged.")
+        code, _, err = run_sql(bosun, postgres, new_url, "--single-transaction", "-f", dump)
+        if code != 0:
+            raise Refused(f"psql could not restore the old database's dump: {err.strip()}. Nothing "
+                          f"was copied, and the old database is unchanged.")
+    finally:
+        remove_file(bosun, DUMP_REL)
+    if expected and not has_litellm_table(bosun, postgres, new_url, "the gateway's new database"):
+        raise Refused("the copied database has no LiteLLM_VerificationToken table, and the old one "
+                      "has. The old database is unchanged.")
+
+
+def dump_database(bosun: Account, postgres: Path, url: str, dump: Path) -> tuple[int, str]:
+    target, password = split_password(url)
+
+    def run() -> list:
+        dump.unlink(missing_ok=True)
+        fd = os.open(dump, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            result = subprocess.run(
+                [str(postgres / "pg_dump"), "--no-owner", "--no-privileges", "-d", target],
+                stdout=out, stderr=subprocess.PIPE, text=True, errors="replace",
+                cwd=bosun.home, check=False,
+                env={"HOME": str(bosun.home), "PATH": SYSTEM_PATH,
+                     "LC_ALL": LOCALES[platform_name()],
+                     **({"PGPASSWORD": password} if password else {})})
+        return [result.returncode, result.stderr]
+    return tuple(bosun.run(run))
+
+
+# --- starting the jobs, for the plain form and for --after-jobs ------------
+
+def jobs_to_start(bosun: Account) -> list[str]:
+    """The jobs `start_jobs` would start, in the order it starts them."""
+    labels = [POSTGRES_LABEL] if has_file(bosun, LAUNCHER_REL) else []
+    return [label for label in (*labels, GATEWAY_LABEL) if not job_running(label)]
+
+
+def start_jobs(install_json: str, bosun: Account) -> None:
+    """Start the cluster and then the gateway, whichever of them is not running."""
+    labels = jobs_to_start(bosun)
+    if not labels:
+        return
+    agents = agents_accounts(install_json)[0]
+    command = agents.home / ".local" / "bin" / "builder-root"
+
+    def ask() -> str:
+        return subprocess.run([str(command)], capture_output=True, text=True, cwd=agents.home,
+                              env={"HOME": str(agents.home), "PATH": SYSTEM_PATH}, check=True).stdout
+    builder_root = agents.run(ask).strip()
+    code = run_install_jobs(
+        ["--home", str(agents.home), "--root", builder_root, "--jobs", str(HERE.parent / "jobs"),
+         "--install-json", install_json, "--log-dir", str(PREFIX / "var" / "log"),
+         "--record", str(PREFIX / "var" / "install-jobs" / "units.json"), "--start", *labels])
+    if code != 0:
+        raise Refused(f"install-jobs --start {' '.join(labels)} exited {code}. No key was minted.")
+
+
+def run_install_jobs(args: list[str]) -> int:
+    return subprocess.run([ROOT_INTERPRETERS[platform_name()], "-I", str(HERE / "install-jobs"), *args],
+                          cwd="/", env={"HOME": "/var/root", "PATH": SYSTEM_PATH}, check=False).returncode
+
+
+def stand_up(install_json: str, *, dry_run: bool, check: bool,
+             from_operator: str | None = None) -> int:
+    """Both phases, with the jobs started between them."""
+    if dry_run or check:
+        return max(before_jobs(install_json, dry_run=dry_run, check=check,
+                               from_operator=from_operator),
+                   after_jobs(install_json, dry_run=dry_run, check=check,
+                              from_operator=from_operator))
+    bosun = find_bosun()
+    # On a Mac that has restarted since the install, the gateway starts by itself once its env
+    # file exists, before it has a database.
+    if (bosun is not None and unit_account(GATEWAY_LABEL) == bosun.name and job_running(GATEWAY_LABEL)
+            and before_jobs(install_json, dry_run=False, check=True,
+                            from_operator=from_operator) == 1):
+        stop_job(GATEWAY_LABEL)
+    code = before_jobs(install_json, dry_run=False, check=False, from_operator=from_operator)
+    if code != 0 or bosun is None or not has_file(bosun, ENV_REL):
+        return code
+    start_jobs(install_json, bosun)
+    return after_jobs(install_json, dry_run=False, check=False, from_operator=from_operator)
+
+
+# --- phase 2 ----------------------------------------------------------------
+
+def health_ssl_context() -> ssl.SSLContext:
+    """A context that trusts only the gateway's own certificate authority."""
+    if not GATEWAY_CA_CERT_PATH.is_file():
+        raise Refused(f"the gateway's certificate authority {GATEWAY_CA_CERT_PATH} is missing, "
+                      f"and the health check verifies the gateway against it. Run "
+                       f"`sudo bin/place-gateway-tls` first. No key was minted.")
+    try:
+        context = ssl.create_default_context(cafile=str(GATEWAY_CA_CERT_PATH))
+    except (OSError, ssl.SSLError) as exc:
+        raise Refused(f"could not read the gateway's certificate authority "
+                      f"{GATEWAY_CA_CERT_PATH}: {exc}. No key was minted.") from exc
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
+
+def _certificate_refused(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    return (isinstance(exc, ssl.SSLCertVerificationError)
+            or isinstance(reason, ssl.SSLCertVerificationError))
+
+
+def wait_for_database() -> None:
+    """Wait until the gateway reports its database connected. It answers 200 without one."""
+    context = health_ssl_context()
+    deadline = time.monotonic() + HEALTH_SECONDS
+    while True:
+        try:
+            with urllib.request.urlopen(HEALTH_URL, timeout=10, context=context) as response:
+                answer = json.load(response)
+            if isinstance(answer, dict) and answer.get("db") == "connected":
+                return
+        except (ssl.SSLCertVerificationError, urllib.error.URLError) as exc:
+            if _certificate_refused(exc):
+                raise Refused(
+                    f"the gateway at {HEALTH_URL} presented a certificate from an authority other "
+                    f"than {GATEWAY_CA_CERT_PATH}, so it is not the gateway this run made. No key "
+                    f"was minted.") from exc
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            raise Refused(f"{HEALTH_URL} did not report the database connected within "
+                          f"{HEALTH_SECONDS} seconds. The gateway's log says why. No key was minted.")
+        time.sleep(2)
+
+
+def gateway_not_configured(bosun: Account | None) -> str | None:
+    """Why there is no gateway to start or ask for a key, or None when there is one."""
+    if bosun is None:
+        return f"no {dlc.bosun_account_name()} account is on this machine"
+    env = read_file(bosun, ENV_REL)
+    if env is None:
+        return "no gateway is configured"
+    if not read_env_var(env.decode("utf-8", errors="surrogateescape"), "DATABASE_URL"):
+        return "the gateway has no database"
+    return None
+
+
+def after_jobs(install_json: str, *, dry_run: bool, check: bool,
+               from_operator: str | None = None) -> int:
+    bosun = find_bosun()
+    reason = gateway_not_configured(bosun)
+    if reason is not None:
+        say(f"{reason}, so there is no key to mint")
+        return 0
+    # Before the start, too: a foreign listener on port 4000 would make the gateway this
+    # run starts move to another port instead of failing, and the health check below would
+    # then verify whatever already held 4000.
+    refuse_foreign_listener()
+    to_start = jobs_to_start(bosun)
+    pending = [entity for entity in read_entities(install_json)
+               if not has_file(bosun, CONFIG_REL / dgk.source_name(entity))]
+    needs_client_env = not client_env_current()
+    if check or dry_run:
+        if to_start:
+            # A STOPPED GATEWAY IS NOT WORK LEFT. builder-update leaves a gateway the
+            # operator had stopped as it was and then runs `stand-up-backend --check`,
+            # which must pass; the move's own run of this step, never --check, is what
+            # starts the jobs. So this names what a run would do and returns 0, as it did
+            # for a gateway that was not running before this step could start one.
+            started = f"would start {', '.join(to_start)}"
+            say(f"{started}, then mint keys for: {', '.join(pending)}" if pending else started)
+            return 0
+        if pending:
+            say(f"keys to mint for: {', '.join(pending)}")
+        elif needs_client_env:
+            say(f"{GATEWAY_CLIENT_ENV_PATH} is missing")
+        else:
+            say("every entity's key is minted")
+        return 1 if check and (pending or needs_client_env) else 0
+    if to_start:
+        start_jobs(install_json, bosun)
+    if pending or needs_client_env:
+        wait_for_database()
+    shared = bosun.home / SHARED_REL
+    for entity in pending:
+        code, _, err = run_as_bosun(
+            bosun, [shared / "venv" / "bin" / "python3", shared / "bin" / "gateway-mint-keys",
+                    f"--entity={entity}"],
+            env={"LLM_GATEWAY_CONSUMERS_FILE": str(bosun.home / GATEWAY_LIB_REL / "consumers.json"),
+                 "LLM_GATEWAY_INSTALL_JSON": install_json,
+                 "GATEWAY_BASE_URL": GATEWAY_BASE_URL,
+                 "GATEWAY_TLS_CA": str(GATEWAY_CA_CERT_PATH)}, timeout=600)
+        if code != 0:
+            raise Refused(f"gateway-mint-keys --entity={entity} failed: {err.strip()}")
+        say(f"minted {entity}'s key")
+    code = dgk.main(["--install-json", install_json])
+    if code != 0:
+        return code
+    # The client env switches every account at once, so it goes last.
+    if not client_env_current():
+        write_client_env()
+        say(f"wrote {GATEWAY_CLIENT_ENV_PATH}")
+    return 0
+
+
+# --- the rollback -----------------------------------------------------------
+
+def retire(install_json: str, *, dry_run: bool, check: bool,
+           from_operator: str | None = None) -> int:
+    """Stop and remove the Bosun's two jobs, remove the client env, give the agents account its
+    files back, and remove what phase 1 made.
+
+    A unit that runs as another account is an earlier release's own and is left alone. Files are
+    removed only when the record names the account they came from, and an operator source is never
+    written to at all, so its own gateway can start again. The record goes last, so an
+    interrupted run is finished by running it again."""
+    bosun = find_bosun()
+    labels = [label for label in (GATEWAY_LABEL, POSTGRES_LABEL)
+              if unit_account(label) in (None, dlc.bosun_account_name())
+              and (job_loaded(label) or unit_path(label).exists())]
+    recorded = bosun is not None and has_file(bosun, MOVED_FROM_REL)
+    client_env_present = os.path.lexists(str(GATEWAY_CLIENT_ENV_PATH))
+    if check or dry_run:
+        work = [f"remove {label}" for label in labels]
+        if client_env_present:
+            work.append(f"remove {GATEWAY_CLIENT_ENV_PATH}")
+        work += ["give the gateway's files back"] if recorded else []
+        say(f"work left: {'; '.join(work)}" if work else "nothing is left to retire")
+        return 1 if check and work else 0
+    for label in labels:
+        stop_job(label)
+        unit_path(label).unlink(missing_ok=True)
+        say(f"stopped and removed {label}")
+    if client_env_present:
+        GATEWAY_CLIENT_ENV_PATH.unlink(missing_ok=True)
+        say(f"removed {GATEWAY_CLIENT_ENV_PATH}")
+    if not recorded:
+        return 0
+    source, was_operator = moved_from_record(bosun)
+    if source is None:
+        raise Refused(f"the account named in {bosun.home / MOVED_FROM_REL} does not exist, so the "
+                      f"gateway's files stay in {bosun.home / CONFIG_REL}.")
+    stop_leftover_cluster(bosun, find_postgres())
+    if not was_operator:
+        for kept, rel in ((ORIGINAL_REL, ENV_REL), (KEYS_REL, KEYS_REL)):
+            data = read_file(bosun, kept)
+            if data is not None:
+                write_file(source, rel, data)
+    minted = [CONFIG_REL / dgk.source_name(entity) for entity in read_entities(install_json)]
+    for rel in (ENV_REL, *minted, LAUNCHER_REL):
+        remove_file(bosun, rel)
+
+    def remove_cluster() -> None:
+        with contextlib.suppress(FileNotFoundError):
+            shutil.rmtree(bosun.home / POSTGRES_REL)
+    bosun.run(remove_cluster)
+    for rel in (KEYS_REL, ORIGINAL_REL, MOVED_FROM_REL):
+        remove_file(bosun, rel)
+    if was_operator:
+        say(f"removed the gateway's files from {bosun.name}; {source.name}'s own files are "
+            f"untouched")
+    else:
+        say(f"gave the gateway's files back to {source.name}")
+    return 0
+
+
+# --- the command line -------------------------------------------------------
+
+def check_postgres(install_json: str, *, dry_run: bool = False, check: bool = False,
+                   from_operator: str | None = None) -> int:
+    """Exit 2 when phase 1 would refuse for want of PostgreSQL or, on macOS, Node.js. The Bosun's
+    account may not exist yet: an update asks this before it creates one."""
+    state = survey(find_bosun(), agents_accounts(install_json), source_operator(from_operator))
+    postgres = find_postgres()
+    require_postgres(state, postgres)
+    require_node(state, postgres, find_node())
+    say("the gateway has the PostgreSQL and Node.js programs it needs, or needs none")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=PROG, description="Run the model gateway as the Bosun's account, with its own database.")
+    phase = parser.add_mutually_exclusive_group()
+    for flag, action, text in (
+            ("--before-jobs", before_jobs, "move the gateway's files and set up its database"),
+            ("--after-jobs", after_jobs, "mint and deliver each entity's key"),
+            ("--check-postgres", check_postgres,
+             "exit 2 if the gateway needs a PostgreSQL this machine lacks; change nothing"),
+            ("--retire-bosun-jobs", retire, "undo --before-jobs, for a rollback")):
+        phase.add_argument(flag, dest="phase", default=stand_up, action="store_const", const=action, help=text)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode.add_argument("--check", action="store_true", help="report only; 1 if work is left")
+    mode.add_argument("--status", action="store_true", help="the same report as --check, always exit 0")
+    parser.add_argument("--from-operator", default=None, metavar="ACCOUNT",
+                        help="take the model provider keys from ACCOUNT's own llm-gateway.env, with "
+                             "a new master key and an empty database; its own file and database "
+                             "stay untouched")
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON)
+    args = parser.parse_args(argv)
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to act as more than one account. Nothing was "
+              f"changed.", file=sys.stderr)
+        return 2
+    try:
+        code = args.phase(args.install_json, dry_run=args.dry_run, check=args.check or args.status,
+                          from_operator=args.from_operator)
+    except (Refused, ae.EntitiesInvalid) as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    return 0 if args.status and code == 1 else code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

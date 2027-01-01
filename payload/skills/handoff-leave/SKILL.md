@@ -1,11 +1,19 @@
 ---
 name: handoff-leave
-description: Invoked as /handoff-leave when ending a co session that has work in flight
-  or context worth preserving for a future session, such as before a break or before
-  re-activating after a knowledge-base change.
+description: Run /handoff-leave when this co session is ending with no successor, such as
+  a crew being stopped or a machine going down, and any work in flight or context worth
+  preserving should be written for a future session. If the crew should keep working,
+  run /rollover instead.
 ---
 
 # `/handoff-leave` — write a handoff doc before exit
+
+**Run `/handoff-leave` as the last act of a session only when it is ending with no
+successor**, such as a crew being stopped or a machine going down. If the crew should keep
+working, run `/rollover` instead: a session that decides to hand off while the work
+continues runs the rollover itself and does not ask the operator to type `/rollover`.
+`/rollover` writes its own handoff by following this skill's steps; when it sends you here
+for that, follow them and return to `/rollover`.
 
 This `co` session is about to exit. Capture session state in a structured doc so a
 future `co` session can `/handoff-pickup` and continue. Keep it tight — this is a
@@ -15,9 +23,17 @@ handoff to the next session, not a deliverable.
 
 Run this. It creates the directory and prints its absolute path:
 
+```bash
+/bin/bash -c 'crew=$(agentctl crew resolve 2>/dev/null) || crew=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | tr "[:upper:]" "[:lower:]"); agentctl session-dir --product "$crew"'
 ```
-agentctl session-dir --product "$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")"
-```
+
+The directory is named after the crew, not the repository. `agentctl crew resolve` reads
+this session's tmux session name and prints the crew's registered name. A crew whose
+home is a folder inside a repository shares that repository's toplevel with its sibling
+crews, so a directory named after the repository would let a later `/handoff-pickup`
+resume from a sibling's handoff. When `agentctl crew resolve` exits non-zero (outside
+tmux, no registered crew for this session, the registry unreadable, or an `agentctl`
+too old to have the command), the line falls back to the repository's toplevel name.
 
 Write `handoff.md` inside the directory it printed. **Do NOT compose the directory
 name yourself, and do NOT infer the local time** — a `co` session that did exactly
@@ -75,6 +91,12 @@ in each section; vague "we worked on stuff" is failure mode.
 
 <One short paragraph. What should the next session do first? Be specific — "run `make test` then dispatch reviewer on PR #X" beats "continue the work.">
 ```
+
+**Keep user-owned data out of the handoff text.** A guest's details, health, ledger or
+calendar entries, a taste map: name the store that holds them and what the next session
+needs to look up there, never the data itself. A handoff on a crew that is not private
+becomes an Archive record in the Library (see "Record the handoff in the Library"
+below), where other crews' searches can reach it.
 
 ## State a cause only where you observed it
 
@@ -165,12 +187,52 @@ work-item checkout and naming any release that was refused, quoting the refusal.
 refused release stays held until its grace period ends, and the successor must wait for
 it to end rather than write as you.
 
+## Record the handoff in the Library
+
+Once `handoff.md` is complete on disk (after the two release sections above, so it
+carries their lines), record a copy in the Library. The copy is Archive memory other
+crews' searches can reach, and `/handoff-pickup` reports whether the handoff it resumes
+from was recorded. Work out the crew name first, the same way "Where to write" named
+the directory:
+
+```bash
+/bin/bash -c 'agentctl crew resolve 2>/dev/null || basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | tr "[:upper:]" "[:lower:]"'
+```
+
+Then call the ops tool `signal_log` with:
+
+- `kind`: `"handoff"`
+- `product`: the crew name that command printed
+- `actor`: this session's own name, the one it passes as `owner` to work-item tools
+- `url`: `file://` followed by the handoff's absolute path
+- `dedup_key`: `handoff:` followed by that same absolute path
+- `body`: the full text of `handoff.md`, exactly as written
+
+**The file stays where it is.** `co-rollover` reads it, `co-rollover-state.json` sits
+beside it, and `/handoff-pickup` reads it. The Library record is a copy.
+
+**A failure here leaves only the file, and the handoff is still complete.** The Library
+refuses a private crew's handoff with `HTTP 404: no such item, or none this identity may
+see`, which keeps that crew's handoffs out of the Library as intended. A crew whose
+session holds no ops tools cannot call `signal_log` at all. Either way, and on any other
+error, do not retry another way: say in the ack that the Library copy was not written,
+quoting the error, or saying that the session has no `signal_log` tool.
+
+**Record once, after the last edit.** The `dedup_key` makes the write idempotent: a
+second `signal_log` with the same key returns the first record's id with
+`"idempotent": true` and leaves its body as it was. An edit made after recording reaches
+the file only, and the file is what `/handoff-pickup` reads.
+
 ## On completion
 
-Surface a one-line ack to the operator with the path:
+Surface a one-line ack to the operator with the path, and whether the Library copy was
+written:
 
-> Handoff at `$(builder-root)/agent-runs/2026-05-20/co-shop-2245/handoff.md`. Pick up
-> next session with `/handoff-pickup`.
+> Handoff at `$(builder-root)/agent-runs/2026-05-20/co-shop-2245/handoff.md`, recorded
+> in the Library as `sig_…`. Pick up next session with `/handoff-pickup`.
+
+When the Library write failed, replace the middle clause with "not recorded in the
+Library: <the error, quoted>".
 
 Don't ask the operator if the doc looks right; it can always be edited later. Don't post
 to Slack. Don't dispatch further workers — this is a session-end skill, not a

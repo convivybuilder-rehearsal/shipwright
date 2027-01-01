@@ -1,0 +1,37 @@
+name = "backup-control"
+description = "Root polls Orient every five minutes for pending off-site backup requests, applies each behind its own check of agent requests, hands a run_now to the set's own account, and reports every result. Does nothing until the operator sets a key and turns a set on."
+label = "com.convivy.backup-control"
+# THE ROOT-OWNED COPY AT /opt/builder/libexec, NEVER {bin}/builder-backup: the same reasoning
+# jobs/library-offsite-backup.toml's own comment gives for that job's command.
+command = [
+  "{python}",
+  "/opt/builder/libexec/builder-backup",
+  "apply-requests",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# `account = "root"`, NEVER LEFT UNNAMED: a system-scope job with no account keeps that scope
+# under `--single-account` too (FORMAT.md, "account"), which only root may install, so
+# `--single-account` would refuse outright. Naming `root` explicitly gives this job an account
+# `account-only` can act on, so it is simply left out there instead — see the next line, and
+# `tools/jobs/FORMAT.md`, "account-only".
+account = "root"
+# ON A SINGLE ACCOUNT, BUILDER-BACKUP WATCH APPLIES REQUESTS ITSELF, right before its own
+# pass over this account's own alert conditions, since there is no root/account split to hand
+# a run_now across (see jobs/backup-watch.toml's own single-account-command, and
+# payload/lib/builder_backup/watch.py's own `run_watch`). This job exists only for that
+# root/account split, so a single-account install never needs its own copy.
+account-only = true
+enabled-by-default = true
+
+[log]
+stdout = "{state}/backup-control.log"
+stderr = "{state}/backup-control.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+every-seconds = 300

@@ -44,6 +44,7 @@ what agents may do without you. To dispatch an agent is to send it off to do one
 | `projects/platform/agents/coder.md` | the agent a crew dispatches to make one change and hand it back committed |
 | `projects/platform/agents/reviewer.md` | the agent that reviews a pull request and posts a verdict |
 | `projects/platform/agents/security-reviewer.md` | the agent that reviews a pull request for security risks |
+| `projects/platform/agents/co.md` | the agent definition that sets an operator session's permissions, resolved directly for a `co` session rather than through a crew's profile |
 | `projects/platform/instruction-blocks/working-with-the-operator.md` | how a crew's session works with you, composed into every crew's instructions |
 | `projects/platform/instruction-blocks/open-a-pull-request.md` | how a crew's session opens a pull request and runs its review, composed into every crew's instructions |
 | `projects/platform/instruction-blocks/review-a-pull-request.md` | how a dispatched reviewer does its work |
@@ -256,7 +257,7 @@ The agent policy is where you decide what agents may do without asking you. Out 
 nothing they may merge. `agentctl kb merge`, the command the Library merges through, reads the
 policy and refuses anything it does not permit. A merge you start from Deck or Orient takes a
 separate path, through a merge check in the Library, and that check approves every merge it is asked
-about for now, as [What works and what does not yet](install-status.md) says.
+about for now, as [What does not work yet](install-status.md) says.
 
 `projects/platform/policy/agent-policy.yaml` holds its own rules in its comments. Each setting is a
 line of exactly `key: value`, and a file that breaks any rule is read as the defaults it names, with
@@ -286,6 +287,15 @@ the review that gates it is an agent's, with no person reading the change. Every
 outside these settings and `agents_may_merge_documents`, below, is still yours to merge, and no
 agent ever merges a change to `projects/platform/policy/`. `kb_propose` needs GitHub, so these
 settings have nothing to act on until your knowledge repository is connected to it.
+
+When `kb merge` rebuilds a stale `kb/` branch onto `main`, the rebuilt commit has to report three
+passing checks before the merge can proceed: `validate` and `md-serial-docs` from
+`.github/workflows/ci.yml`, and `kb-write-trailer` from `.github/workflows/kb-write-trailer.yml`.
+The starter set ships both workflows and the three scripts they run under `.github/scripts/`, so a
+knowledge repository seeded by Builder has them from the start. They check that each document's
+front matter is well formed, that the Markdown is serialised consistently, and that every commit on
+a `kb/` branch carries a `KB-Write:` trailer. A knowledge repository without them leaves a rebuilt
+`kb/` branch waiting for checks that never arrive.
 
 `agents_may_merge_documents` covers a pull request in which every file sits in its repository's
 top-level `docs/` folder, has no front matter and is not an instruction, in a repository you list in
@@ -366,7 +376,33 @@ yours with Builder's, keep yours, or merge the two, and it writes your choice wi
 because it still differs from the version Builder last shipped. The folder is replaced on every
 install, and removed once nothing in it is left to offer.
 
-This happens only when the knowledge repository's remote is on the same machine, as the install
-creates it. A knowledge repository connected to a hosted remote, such as one on GitHub, is left
-alone, since a push to its
-`main` from the install would go around that host's review.
+The commit above is made only when the knowledge repository's remote is on the same machine, as the
+install creates it: a push to its `main` from the install would go around that host's review.
+
+**A knowledge repository connected to a hosted remote, such as one on GitHub, instead gets one
+pull request**, holding the files the release adds or changes — never a document you edited, which
+stays yours and still goes to the steward's hand-off as above, and never a workflow file under
+`.github/workflows/`, which GitHub refuses to let the install's own App write. The install opens the
+pull request as its own GitHub App, on a branch named for the release, and names the pull request's
+address once it has one; a rerun for the same release finds that same pull request rather than
+opening a second one. No agent resolves a persona on that knowledge repository until you merge it.
+Installing a later release before you merge an earlier one's pull request closes that pull request
+instead of leaving it open beside the new one, with a comment on it naming the pull request that
+replaces it.
+
+**A workflow file never reaches that pull request, and the install says so in both places you'd
+read it**: the pull request's own body names each file's path in the knowledge repository, and the
+install's output right after it names that path and the path of its own copy already sitting in
+your installed payload, such as `.github/workflows/ci.yml` copied from
+`~/.local/deploy/builder-payload/knowledge-seed/.github/workflows/ci.yml`. Copy it to the path the
+install names, then add and commit it through an ordinary branch and pull request on GitHub, same as
+you would any other change there.
+
+The install opens that pull request through whichever route to its GitHub App this install's shape
+has — reading the App's key directly on the single-account install, or minting a token through the
+root Individuator daemon on the two- and three-account installs, the same routes `connecting-github.md`
+and `accounts-on-the-server.md` describe. When neither route works — the App is not yet connected, or
+GitHub refuses the call — the install says why and falls back to printing each starter-set file that
+the release adds or changes, with the path where it belongs in your knowledge repository, such as
+`.github/workflows/ci.yml` at `~/builder/knowledge/.github/workflows/ci.yml`, so you can add it
+through that host's review yourself.

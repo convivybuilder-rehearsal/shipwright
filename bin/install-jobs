@@ -7,14 +7,15 @@ timer on Linux. `tools/jobs/FORMAT.md` is the format; this is the thing that
 installs it.
 
 WHY THE INTERPRETER LINE IS `/usr/bin/env python3` AND THE VERSION IS CHECKED
-BELOW. A declaration is TOML, and `tomllib` arrived in Python 3.11. Ubuntu
-22.04, a platform the backend is committed to run on, ships 3.10, so the stock
-interpreter cannot read a declaration at all: it fails with
-`ModuleNotFoundError: No module named 'tomllib'`, which says nothing about
-what is actually wrong. A hardcoded `/opt/homebrew/bin/python3.11` is how ten
-scripts in `agent-platform/bin` became unrunnable on Linux, so that is not the
-fix either. `env` finds whatever python3 is on the path, and the check below
-turns the confusing import error into a sentence naming the version needed.
+BELOW. A declaration is TOML, and `tomllib` arrived in Python 3.11. An Ubuntu
+22.04 box, no longer a platform the backend runs on but still one someone can
+point this at by hand, ships 3.10 as its stock interpreter, which cannot read
+a declaration at all: it fails with `ModuleNotFoundError: No module named
+'tomllib'`, which says nothing about what is actually wrong. A hardcoded
+`/opt/homebrew/bin/python3.11` is how ten scripts in `agent-platform/bin`
+became unrunnable on Linux, so that is not the fix either. `env` finds
+whatever python3 is on the path, and the check below turns the confusing
+import error into a sentence naming the version needed.
 
 WHY INSTALLING AND ACTIVATING ARE SEPARATE, AND ONLY ONE IS THE DEFAULT.
 Copying a unit file does not run it: launchd needs `launchctl bootstrap` and
@@ -40,9 +41,27 @@ the 2026-10-01 rehearsal the Library's unit, written two days earlier, lacked
 the variables a later `library.toml` added; the newer stand-up skipped it, and
 the Library failed with `LIBRARY_VECTORS_DB is not set`. So each run records
 the sha256 of every unit it writes or finds already matching, in
-`{state}/install-jobs/units.json`. A live unit that matches the record is this
-installer's own and is replaced. One that matches neither the record nor the
-declaration is a hand edit and is refused as before.
+`{state}/install-jobs/units.json`, or wherever `--record` names instead. A
+live unit that matches the record is this installer's own and is replaced.
+One that matches neither the record nor the declaration is a hand edit and is
+refused as before.
+
+A ROOT RUN NEEDS `--record` NAMED UNDER A ROOT-OWNED PATH WHEN `--home` IS AN
+ACCOUNT'S OWN. The default location sits under `--state`, which follows
+`--home`, and `open_record_directory` refuses to keep a record under a
+directory that account owns, the same refusal a hand edit gets. Without
+`--record`, a root run given such a `--home` keeps no record at all, and
+every unit a later release changes reads as a hand edit and is skipped —
+found in a Debian 12 upgrade rehearsal on 2026-11-15, where the Library's
+unit kept the previous release's `User=` and paths.
+
+ON A MULTI-ENTITY INSTALL, A DECLARATION NAMING THE BARE `agents` ACCOUNT RENDERS ONCE PER ENTITY.
+`--install-json` names the install's own record, read the way `account_entities.py` reads every
+other install's, for the entities list; one entity changes nothing, since `agents` is already that
+entity's own name. More than one gives each rendering its own label (the declared one, with the
+entity's name appended), its own `{home}`, `{state}` and `{deploy}` — resolved against that entity's
+own agents account — and its own log paths, so the run register and every other such job that a
+multi-entity install runs stays one instance per entity rather than one shared between all of them.
 """
 
 from __future__ import annotations
@@ -52,6 +71,8 @@ import contextlib
 import difflib
 import errno
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pwd
@@ -69,11 +90,11 @@ def python_too_old(version=None, executable: str | None = None) -> str | None:
     """The message to die with under an interpreter that cannot read TOML.
 
     A FUNCTION RATHER THAN A BARE `if`, SO THE GUARD CAN BE TESTED WHERE IT
-    MATTERS. The machine this has to be right on is Ubuntu 22.04, and CI runs
-    3.11, so an inline check could only ever be confirmed by hand in a
-    container — which I did once, and which proves nothing about the next
-    change. Passing the version in means the 3.10 case is a check that runs on
-    every pull request.
+    MATTERS. No platform the backend runs on ships a `python3` this old any
+    more, and CI runs 3.11, so an inline check could only ever be confirmed by
+    hand against a machine like an unsupported Ubuntu 22.04 box — which I did
+    once, and which proves nothing about the next change. Passing the version
+    in means the 3.10 case is a check that runs on every pull request.
     """
     version = version or sys.version_info
     if version >= (3, 11):
@@ -91,11 +112,137 @@ if _too_old:
     sys.exit(_too_old)
 
 REPO = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "tools"))
 
 from jobs import accounts, declaration, placeholders, render_launchd, render_systemd
 
+
+def _load_sibling(module_name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(module_name, str(HERE / filename))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(module_name, loader))
+    sys.modules[module_name] = module
+    loader.exec_module(module)
+    return module
+
+
+# Which entities this install names, and each one's own agents account: the
+# same module `provision-accounts`, `install-privileged`, `uninstall-builder`
+# and `deliver-library-credentials` already load as a sibling, so none of
+# them can disagree about where the list comes from or what an entity's
+# agents account is called.
+ae = _load_sibling("account_entities", "account_entities.py")
+
+# The one shared answer to "local or GitHub" for the knowledge checkout's
+# origin (platform decision 0113 item 7, company decision 0013): every tool
+# that routes an account by it, this one included, loads the same module.
+ko = _load_sibling("knowledge_origin", "knowledge_origin.py")
+
+# Whether the root Individuator is installed, and the admission checks
+# `bin/migrate-library-account` and `bin/migrate-bosun-files` already
+# share through this module.
+ia = _load_sibling("individuator_admission", "individuator_admission.py")
+
 PROG = "install-jobs"
+
+# The three declarations platform decision 0113 item 7's ruling routes by
+# the knowledge checkout's origin, named by their own `name` field rather
+# than their label, the way `RUN_REGISTER_JOB_NAME` below already is.
+KNOWLEDGE_ACCOUNT_JOB_NAMES = ("knowledge-watcher", "knowledge-autopull")
+KB_DOCUMENT_API_JOB_NAME = "kb-document-api"
+ORIENT_JOB_NAME = "orient"
+# jobs/orient.toml's own `ORIENT_KB_DOCUMENT_SOCKET`-naming comment: the
+# variable Orient's job carries, naming why its own document-save route is
+# unavailable, whenever the document service is not started for that reason.
+ORIENT_KB_SAVING_VAR = "ORIENT_KB_SAVING"
+ORIENT_KB_SAVING_UNAVAILABLE = "unavailable"
+
+# platform decision 0118: the Library's own job, once its knowledge
+# checkout is on GitHub and the root Individuator is installed, reads the
+# knowledge repository through the Individuator rather than through the
+# Library App's own key `bin/place-person-save` would otherwise place.
+LIBRARY_JOB_NAME = "library"
+LIBRARY_KNOWLEDGE_SOURCE_VAR = "LIBRARY_KNOWLEDGE_SOURCE"
+LIBRARY_KNOWLEDGE_SOURCE_GITHUB = "github"
+LIBRARY_MIRRORS_VAR = "LIBRARY_MIRRORS"
+LIBRARY_PERSON_SAVE_TOKEN_SOURCE_VAR = "LIBRARY_PERSON_SAVE_TOKEN_SOURCE"
+LIBRARY_PERSON_SAVE_TOKEN_SOURCE_INDIVIDUATOR = "individuator"
+# The knowledge repository's own `<owner>/<name>`, which the Library's own
+# default is wrong for on every adopter's machine. Set from the knowledge
+# checkout's own origin only while it is still absent from the shipped
+# declaration and from whatever `prepare`/`account-prepare` sets in the
+# job's own environment — see `apply_individuator_knowledge_source`.
+LIBRARY_KNOWLEDGE_REPO_VAR = "LIBRARY_KNOWLEDGE_REPO"
+
+# RUN_REGISTER_PREFIX and RUN_REGISTER_SOCKET_NAME are bin/install-privileged's
+# own (CQ-165), duplicated here rather than imported the way uninstall-builder
+# already duplicates them, with the same reason: nothing here is importable as
+# a sibling the way account_entities.py is. RUN_REGISTER_JOB_NAME is
+# jobs/run-register-api.toml's own `name`, the one declaration this names an
+# entity's socket for. tools/test_install_jobs.py checks the first two agree
+# with install-privileged's own copies, and the third against that TOML
+# file's own `name`, so a drift fails there instead of showing
+# up only as a daemon bound to a socket nothing else is told to look for.
+RUN_REGISTER_PREFIX = "/var/db/convivy-run-register"
+RUN_REGISTER_SOCKET_NAME = "run-register-api.sock"
+RUN_REGISTER_JOB_NAME = "run-register-api"
+# The served run register's own files under the install prefix, the same
+# names bin/install-privileged writes beneath `etc/run-register/<entity>/`.
+# tools/test_install_jobs.py checks these agree with install-privileged's
+# copies.
+RUN_REGISTER_ETC_SUBDIR = os.path.join("etc", "run-register")
+RUN_REGISTER_SERVER_KEY = "server.key"
+RUN_REGISTER_CLIENT_KEY = "client.key"
+RUN_REGISTER_SERVER_CERT = "server.crt"
+RUN_REGISTER_CLIENT_CERT = "client.crt"
+RUN_REGISTER_LIBRARY_ROOT = "library-root.crt"
+RUN_REGISTER_VERIFY_TOKEN = "machine-verify.token"
+RUN_REGISTER_PLACED_FILES = (RUN_REGISTER_SERVER_CERT, RUN_REGISTER_CLIENT_CERT,
+                             RUN_REGISTER_LIBRARY_ROOT, RUN_REGISTER_VERIFY_TOKEN)
+RUN_REGISTER_LOOKUP_TIMEOUT_S = "5"
+RUN_REGISTER_DEFAULT_PORT = 8443
+
+# GATEWAY_SPEND_PREFIX and GATEWAY_SPEND_SOCKET_NAME are bin/install-privileged's
+# own (CQ-173), duplicated here the same way and for the same reason as the
+# three above. GATEWAY_SPEND_JOB_NAME is jobs/gateway-spend-api.toml's own
+# `name`, the one declaration this names an entity's socket for.
+# tools/test_install_jobs.py checks the first two agree with
+# install-privileged's own copies, and the third against that TOML file's
+# own `name`.
+GATEWAY_SPEND_PREFIX = "/var/db/convivy-gateway-spend"
+GATEWAY_SPEND_SOCKET_NAME = "spend.sock"
+GATEWAY_SPEND_JOB_NAME = "gateway-spend-api"
+
+# GATEWAY_SPEND_SOCKET_PREFIX_MACOS is the `--socket` argument's own prefix on
+# macOS alone: GATEWAY_SPEND_PREFIX with macOS's /var resolved to /private/var.
+# `bin/install-privileged` can still make the directory under plain /var/db,
+# since an ordinary mkdir/chown follows that symlink without complaint — only
+# agent-platform's own gateway-spend-api daemon cannot: it walks every path
+# component of `--socket` with O_NOFOLLOW and refuses to start, naming the
+# directory, "cannot resolve socket directory {path} without following a
+# symlink: {exc}" (found in three-account rehearsals on 2026-12-08). A fixed
+# form is used rather than resolving /var at render time, because a render can
+# target a platform other than the one running it (`--platform`), and a local
+# resolve would answer for the rendering machine's own /var, not the platform
+# being rendered for.
+GATEWAY_SPEND_SOCKET_PREFIX_MACOS = "/private" + GATEWAY_SPEND_PREFIX
+
+# JOBS AN INSTALL ONLY GETS WHEN ITS `install.json` OPTS IN. Each declaration
+# lives in its own directory beside this one, so a default `--jobs jobs` never
+# picks it up by accident; it is added only when the key it names holds the
+# JSON value `true`. A missing or unreadable install.json leaves every one off.
+# On the two- and three-account shapes that is root's `/opt/builder/install.json`;
+# under `--single-account` it is the operator's own
+# `~/.config/convivy/install.json` (`opt_in_record_path`).
+OPT_IN_JOB_DIRECTORIES = (
+    ("follow-shipwright-main", "follow_shipwright_main"),
+)
+FOLLOW_SHIPWRIGHT_MAIN_JOB_NAME = "follow-shipwright-main"
+# WHERE THE SINGLE-ACCOUNT SHAPE KEEPS ITS OPT-IN KEYS, relative to the
+# operator's home. `/opt/builder/install.json` exists only on the two- and
+# three-account shapes, where root writes it; a single-account install never
+# creates `/opt/builder`, so its opt-ins live in this operator-owned file.
+SINGLE_ACCOUNT_INSTALL_JSON = os.path.join(".config", "convivy", "install.json")
 
 
 class Refused(Exception):
@@ -197,11 +344,45 @@ def destinations(
     }
 
 
-def load_jobs(jobs_dir: Path, platform: str) -> list[declaration.Job]:
+def install_opt_in_enabled(install_json: str | Path | None, key: str) -> bool:
+    """Whether the install's record at `install_json` holds `key` with the JSON
+    value `true`. A missing, unreadable or malformed file leaves it off, and
+    only the boolean true counts — never a truthy string or number."""
+    if not install_json:
+        return False
+    try:
+        data = json.loads(Path(install_json).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(data, dict) and data.get(key) is True
+
+
+def opt_in_record_path(single_account: bool, home: str,
+                       install_json: str | Path | None) -> str | Path | None:
+    """Where this run reads the opt-in keys from: the operator's own
+    `{home}/.config/convivy/install.json` under `--single-account`, and
+    `install_json` (root's `/opt/builder/install.json` by default) on the
+    two- and three-account shapes."""
+    if single_account:
+        return os.path.join(home, SINGLE_ACCOUNT_INSTALL_JSON)
+    return install_json
+
+
+def load_jobs(jobs_dir: Path, platform: str, install_json: str | Path | None = None) -> list[declaration.Job]:
+    """The declarations in `jobs_dir`, plus any opt-in directory its install's
+    record turns on. An opt-in directory has no effect until `install_json`
+    holds its key as `true`; with the opt-in off it is not read at all."""
     if not jobs_dir.is_dir():
         raise Refused(f"no such directory: {jobs_dir}")
     try:
         jobs = declaration.load_directory(jobs_dir)
+        for dirname, key in OPT_IN_JOB_DIRECTORIES:
+            directory = jobs_dir / dirname
+            if not directory.is_dir():
+                continue
+            if not install_opt_in_enabled(install_json, key):
+                continue
+            jobs.extend(declaration.load_directory(directory))
     except declaration.DeclarationError as exc:
         raise Refused(
             f"{exc}\n\nNothing was installed. A declaration that will not parse is "
@@ -211,6 +392,14 @@ def load_jobs(jobs_dir: Path, platform: str) -> list[declaration.Job]:
         # A clean report over an empty directory reads as "all jobs installed"
         # to whoever ran this to confirm an install landed.
         raise Refused(f"no job declarations in {jobs_dir}")
+    seen: dict[str, str] = {}
+    for job in jobs:
+        if job.label in seen:
+            raise Refused(
+                f"{job.source}: label {job.label!r} is already used by {seen[job.label]}. "
+                f"Nothing was installed."
+            )
+        seen[job.label] = job.source
     return [job for job in jobs if job.runs_on(platform)]
 
 
@@ -261,12 +450,81 @@ def as_invoker(jobs: list[declaration.Job]) -> list[declaration.Job]:
     user-scope jobs `main` renders: `{home}`, `{state}` and the log paths resolve against the operator, and
     no log moves under `--log-dir`. A system-scope job that names no account keeps its scope, so a
     non-root run still refuses it.
+
+    `own-root` goes with the account; it replaces `{root}` only while the account is in force, so a job
+    that drops its account here has nothing left for it to replace. `account-environment` and
+    `account-prepare` go with it the same way: each adds to its plain counterpart only while the account
+    is in force, so a job with no account here has nothing left for either to apply to.
+
+    **`single-account-command` and `single-account-working-directory` go the other way.** Each replaces
+    its plain counterpart (`command`, `working-directory`) only here, where the account is being
+    dropped, for a job whose declared command or working directory names a path the single-account
+    shape never places (FORMAT.md, "single-account-command"). A job that declares neither keeps its
+    plain `command` and `working-directory` unchanged, exactly as before this field existed.
+
+    A job declaring `account-only` is never passed here at all: `main` drops it before this runs. See
+    `drop_account_only`.
     """
     return [
-        replace(job, scope="user", account=None)
+        replace(
+            job, scope="user", account=None, account_macos=None, own_root=None,
+            account_environment={}, account_prepare=(),
+            command=job.single_account_command or job.command,
+            working_directory=(
+                job.single_account_working_directory
+                if job.single_account_working_directory is not None
+                else job.working_directory
+            ),
+            single_account_command=(), single_account_working_directory=None,
+        )
         if job.scope == "system" and job.account is not None else job
         for job in jobs
     ]
+
+
+def resolve_operator_account(jobs: list[declaration.Job], operator_account: str | None
+                             ) -> list[declaration.Job]:
+    """`jobs` with every declaration naming `account = "operator"` either
+    resolved to the account `install.json` records under
+    `operator_offsite_backup`, or left out when no account is recorded.
+
+    `operator` IS A RESERVED ACCOUNT VALUE (FORMAT.md, "account"), never a
+    login the directory service is asked for directly. The operator's own
+    off-site job is off on every install until
+    `stand-up-backend --operator-offsite-backup <account>` records that
+    account, and an install with no such record renders no job at all —
+    which is also why this runs before `resolve()` could look the sentinel up
+    as if it were a user name.
+    """
+    kept: list[declaration.Job] = []
+    for job in jobs:
+        if job.account == declaration.OPERATOR_ACCOUNT:
+            if operator_account is None:
+                continue
+            job = replace(job, account=operator_account, account_macos=None)
+        kept.append(job)
+    return kept
+
+
+def drop_account_only(jobs: list[declaration.Job]) -> list[declaration.Job]:
+    """`jobs`, with every `account-only` declaration left out and named.
+
+    **UNDER `--single-account`, THESE WOULD OTHERWISE BE CONVERTED LIKE ANY OTHER JOB THAT NAMES AN
+    ACCOUNT**, and `as_invoker` has no way to tell "convert" from "this job's task only exists while
+    its account is separate from the one installing it" — that is exactly what `account-only` says
+    (FORMAT.md, "account-only"). So this runs before `as_invoker`, on the single-account path alone.
+    """
+    kept, dropped = [], []
+    for job in jobs:
+        (dropped if job.account_only else kept).append(job)
+    for job in dropped:
+        print(
+            f"  Left out under --single-account: {job.label}. account-only says this job's task "
+            f"exists only while {job.account} is its own account; --single-account drops that "
+            f"account, so there is nothing here for this job to do beyond what another declaration "
+            f"already does as the operator."
+        )
+    return kept
 
 
 def leave_out_as_root(jobs: list[declaration.Job]) -> list[declaration.Job]:
@@ -290,18 +548,230 @@ def leave_out_as_root(jobs: list[declaration.Job]) -> list[declaration.Job]:
     return kept
 
 
+# The host-health collector, evaluator and poller: one machine to measure,
+# never one per entity (jobs/host-health-collect.toml's own `account` comment).
+HOST_HEALTH_PINNED_JOB_NAMES = ("host-health-collect", "host-health-evaluate", "host-health-poll")
+# Jobs that belong to the machine once, never once per entity, so a bare
+# `agents` declaration is pinned to the first entity's own agents account the
+# same way the host-health jobs are.
+FIRST_ENTITY_PINNED_JOB_NAMES = HOST_HEALTH_PINNED_JOB_NAMES + (FOLLOW_SHIPWRIGHT_MAIN_JOB_NAME,)
+
+
+def pin_host_health_to_first_entity(jobs: list[declaration.Job],
+                                    entities: list[str]) -> list[declaration.Job]:
+    """Each system-scope job named in `HOST_HEALTH_PINNED_JOB_NAMES` that
+    names the bare `agents` account, rewritten to the FIRST entity's own
+    agents account name, before `expand_for_entities` ever runs.
+
+    `expand_for_entities` only fans out a job whose `account` is literally
+    the string `"agents"`; on an install with more than one entity, this
+    rewrites it to that entity's own name first (`oldmill-agents`, say),
+    which is no longer that literal string, so `expand_for_entities` leaves
+    it alone — the same dodge `jobs/backup-watch.toml` takes with
+    `account = "root"`, aimed at a real account instead of root's. A single
+    entity changes nothing: `account_pairs` already answers `"agents"` for
+    it, so the rewrite is a no-op and `expand_for_entities`'s own no-op for
+    one entity still applies."""
+    first_agents = ae.account_pairs(entities)[0][0]
+    pinned = []
+    for job in jobs:
+        if (job.scope == "system" and job.account == "agents"
+                and job.name in FIRST_ENTITY_PINNED_JOB_NAMES):
+            pinned.append(replace(job, account=first_agents))
+        else:
+            pinned.append(job)
+    return pinned
+
+
+def expand_for_entities(jobs: list[declaration.Job], entities: list[str]) -> list[declaration.Job]:
+    """Each system-scope job naming the bare `agents` account, once per entity's own
+    agents account, on an install with more than one entity. A single entity changes
+    nothing: `agents` is already that entity's own name, read the way
+    `account_entities.account_pairs` reads every other install's.
+
+    Each duplicate gets the original label with the entity's name appended, so its
+    unit file, its logs (`account_log_paths` keys them off `job.label`) and its
+    `{home}`, `{state}` and `{deploy}` (resolved later, against that entity's own
+    agents account) never collide with another entity's."""
+    if len(entities) == 1:
+        return jobs
+    agents_accounts = [pair[0] for pair in ae.account_pairs(entities)]
+    expanded = []
+    for job in jobs:
+        if job.scope == "system" and job.account == "agents":
+            for entity, agents in zip(entities, agents_accounts):
+                expanded.append(replace(job, account=agents, label=f"{job.label}.{entity}"))
+        else:
+            expanded.append(job)
+    return expanded
+
+
+def add_run_register_socket_args(jobs: list[declaration.Job], entities: list[str]) -> list[declaration.Job]:
+    """The run-register-api job's command, with `--socket=<path>` appended
+    naming the entity-keyed directory `bin/install-privileged`'s own
+    `ensure_run_register_sockets` makes for this job's own account —
+    root-made, group-readable by the Library's own account, so the Library
+    can reach the daemon's socket despite not sharing this account's group
+    (company decision 0025 point 5). The path is built here from the same
+    `entities`/`account_pairs` zip `expand_for_entities` already used to name
+    this job's own account, so the directory, the map
+    (`run-register-sockets.json`) and this argument cannot name three
+    different paths for the same entity.
+
+    **ONLY A JOB STILL RUNNING AS A SEPARATE ACCOUNT BY THE TIME THIS RUNS
+    NEEDS IT.** Call this after `as_invoker` has dropped the single-account
+    shape's own account, never before: that shape runs every account as the
+    one account installing it, so its own copy of this job binds under
+    `{state}` instead, which that account can already read without crossing
+    an account boundary at all."""
+    account_to_entity = {
+        agents: entity for entity, (agents, _reviewers) in zip(entities, ae.account_pairs(entities))
+    }
+    updated = []
+    for job in jobs:
+        if (job.name == RUN_REGISTER_JOB_NAME and job.scope == "system"
+                and job.account in account_to_entity):
+            entity = account_to_entity[job.account]
+            socket_path = os.path.join(RUN_REGISTER_PREFIX, entity, RUN_REGISTER_SOCKET_NAME)
+            updated.append(replace(job, command=job.command + (f"--socket={socket_path}",)))
+        else:
+            updated.append(job)
+    return updated
+
+
+def drop_remote_run_register_jobs(jobs: list[declaration.Job], entities: list[str],
+                                  remote_run_registers: dict) -> list[declaration.Job]:
+    """Drop the local run-register-api job for every entity named in
+    `remote_run_registers`: that entity's sessions run on another machine,
+    which serves its own run register there, so this machine installs no
+    local one for it. Every other job is unchanged, and so is the
+    run-register-api job of each local entity."""
+    if not remote_run_registers:
+        return jobs
+    pairs = dict(zip(entities, ae.account_pairs(entities)))
+    remote_accounts = {pairs[entity][0] for entity in remote_run_registers
+                       if entity in pairs}
+    return [
+        job for job in jobs
+        if not (job.name == RUN_REGISTER_JOB_NAME and job.scope == "system"
+                and job.account in remote_accounts)
+    ]
+
+
+def apply_served_run_registers(jobs: list[declaration.Job], entities: list[str],
+                               served_run_registers: dict, prefix: str) -> list[declaration.Job]:
+    """For each entity `served_run_registers` names, its run-register-api job
+    carries the mutual-TLS listener's environment once all four placed files
+    (server certificate, client certificate, Library root certificate and
+    machine.verify token) are present under `prefix/etc/run-register/<entity>/`.
+
+    A served entity with none of the four files yet is not enrolled: its job
+    renders exactly as today, with one line saying the listener waits on
+    `--place-run-register`. A served entity with some files present and others
+    missing is refused, naming the missing paths, before any job is written.
+    Every entity not in `served_run_registers` is untouched."""
+    if not served_run_registers:
+        return jobs
+    pairs = dict(zip(entities, ae.account_pairs(entities)))
+    account_to_entity = {pairs[entity][0]: entity for entity in entities if entity in pairs}
+    updated = []
+    for job in jobs:
+        if not (job.name == RUN_REGISTER_JOB_NAME and job.scope == "system"
+                and job.account in account_to_entity):
+            updated.append(job)
+            continue
+        entity = account_to_entity[job.account]
+        spec = served_run_registers.get(entity)
+        if spec is None:
+            updated.append(job)
+            continue
+        directory = os.path.join(prefix, RUN_REGISTER_ETC_SUBDIR, entity)
+        placed = [os.path.join(directory, name) for name in RUN_REGISTER_PLACED_FILES]
+        present = [path for path in placed if os.path.exists(path)]
+        if not present:
+            print(f"  {job.label}: TLS listener waits on --place-run-register {entity}: "
+                  f"none of {', '.join(placed)} is placed yet")
+            updated.append(job)
+            continue
+        missing = [path for path in placed if not os.path.exists(path)]
+        if missing:
+            raise Refused(
+                f"{job.label} is served to a remote Library and some of its files are placed "
+                f"but others are missing: {', '.join(missing)}. Nothing was installed.")
+        env = {
+            "RUN_REGISTER_TLS_HOST": spec["bind"],
+            "RUN_REGISTER_TLS_PORT": str(spec.get("port", RUN_REGISTER_DEFAULT_PORT)),
+            "RUN_REGISTER_TLS_CERT": os.path.join(directory, RUN_REGISTER_SERVER_CERT),
+            "RUN_REGISTER_TLS_KEY": os.path.join(directory, RUN_REGISTER_SERVER_KEY),
+            "RUN_REGISTER_TLS_CA": os.path.join(directory, RUN_REGISTER_LIBRARY_ROOT),
+            "RUN_REGISTER_TLS_CLIENT_MACHINES": ",".join(spec["client_machines"]),
+            "RUN_REGISTER_LIBRARY_URL": spec["library_url"],
+            "RUN_REGISTER_LIBRARY_CLIENT_CERT": os.path.join(directory, RUN_REGISTER_CLIENT_CERT),
+            "RUN_REGISTER_LIBRARY_CLIENT_KEY": os.path.join(directory, RUN_REGISTER_CLIENT_KEY),
+            "RUN_REGISTER_LIBRARY_VERIFY_TOKEN_PATH": os.path.join(
+                directory, RUN_REGISTER_VERIFY_TOKEN),
+            "RUN_REGISTER_LIBRARY_LOOKUP_TIMEOUT_S": RUN_REGISTER_LOOKUP_TIMEOUT_S,
+        }
+        updated.append(replace(job, environment={**job.environment, **env}))
+    return updated
+
+
+def expand_gateway_spend_for_entities(jobs: list[declaration.Job], entities: list[str],
+                                      platform: str) -> list[declaration.Job]:
+    """The gateway-spend-api job's declaration, once per entity, each with
+    `--entity=<entity>` and `--socket=<path>` appended to its command (CQ-173),
+    naming the entity-keyed directory `bin/install-privileged`'s own
+    `ensure_gateway_spend_dirs` makes. On an install with more than one
+    entity, each instance's label gets the entity's own name appended, the
+    same way `expand_for_entities` already names an `agents` job's own
+    rendering; with one entity the label is unchanged.
+
+    `--socket` itself is named under GATEWAY_SPEND_SOCKET_PREFIX_MACOS rather
+    than GATEWAY_SPEND_PREFIX when `platform` is `"macos"`, since the daemon
+    refuses to start under plain /var/db there (see
+    GATEWAY_SPEND_SOCKET_PREFIX_MACOS's own comment); Linux keeps
+    GATEWAY_SPEND_PREFIX, which has no such symlink.
+
+    **UNLIKE `expand_for_entities`, EVERY INSTANCE KEEPS THE SAME ACCOUNT.**
+    `expand_for_entities` renders one instance per entity's own agents
+    account, because that is the account each instance runs as.
+    gateway-spend-api always runs as the Bosun's own account (`account-only`
+    keeps it off the single-account shape before this ever runs — see
+    `drop_account_only`), so this multiplies the declaration without
+    touching `account` at all."""
+    socket_prefix = GATEWAY_SPEND_SOCKET_PREFIX_MACOS if platform == "macos" else GATEWAY_SPEND_PREFIX
+    expanded = []
+    for job in jobs:
+        if job.name == GATEWAY_SPEND_JOB_NAME and job.scope == "system":
+            for entity in entities:
+                socket_path = os.path.join(socket_prefix, entity, GATEWAY_SPEND_SOCKET_NAME)
+                label = job.label if len(entities) == 1 else f"{job.label}.{entity}"
+                expanded.append(replace(
+                    job, label=label,
+                    command=job.command + (f"--entity={entity}", f"--socket={socket_path}")))
+        else:
+            expanded.append(job)
+    return expanded
+
+
 def resolve(
     jobs: list[declaration.Job],
     machine: placeholders.Machine,
     directory: accounts.Directory | None = None,
     log_dir: str | None = None,
+    *,
+    platform: str | None = None,
 ):
     """Each job with its placeholders resolved.
 
     A job that names an `account` resolves against that account's home, as the
     directory service reports it, rather than against the home of whoever runs
     this. `--deploy`, `--state` and `--bin` describe the running account, so
-    they do not carry over; `--root` and `--python` do.
+    they do not carry over; `--root` and `--python` do, unless the job also
+    names an `own-root`, which replaces `{root}` for that job alone (see
+    `placeholders.own_root_value`). `platform` decides which of a job's
+    `account`/`account-macos` is the real account this machine's directory
+    service has (see `declaration.effective_account`).
 
     A system-scope job that names an account has its logs moved to `log_dir`
     (see `account_log_paths`), so `log_dir` is required for one that writes a log.
@@ -312,8 +782,12 @@ def resolve(
         try:
             target = machine
             if job.account is not None:
-                account = accounts.require(job.account, job.source, directory or accounts.lookup)
+                name = declaration.effective_account(job, platform)
+                account = accounts.require(name, job.source, directory or accounts.lookup)
                 target = machine.for_account(account.home)
+                own_root = placeholders.own_root_value(job, target, programs)
+                if own_root is not None:
+                    target = replace(target, root=own_root)
             done = placeholders.resolve(job, target, programs)
             if job.scope == "system" and job.account is not None and (job.stdout or job.stderr):
                 if log_dir is None:
@@ -491,6 +965,32 @@ def reload(
     ]
 
 
+def distinct_reloads(command_lists) -> list[str]:
+    """Each distinct `daemon-reload` in these lists of commands, once, in the
+    order it first appears."""
+    return list(dict.fromkeys(
+        line for commands in command_lists for line in commands if "daemon-reload" in line))
+
+
+def batched(jobs, build) -> list[str]:
+    """`build(job)`'s commands for every job in `jobs`, with each distinct
+    `daemon-reload` moved before every job's other commands and run once.
+
+    **ONE RELOAD BEFORE ANY START, NEVER ONE RELOAD PER JOB.** On systemd 255,
+    `daemon-reload` re-fires a timer that has already started, including one
+    with `OnActiveSec=0`. Interleaving a reload between each job's own start
+    command restarts every earlier job's already-fired timer again: in
+    rehearsal r70-u24 (2026-12-06) `builder-backup.service` started six times
+    within a second, and the next start was refused by the unit's start limit.
+    Writing every unit first, reloading once, and only then starting each job
+    keeps no timer running while a later job's reload happens. launchd has no
+    such command, so on macOS this reorders nothing.
+    """
+    per_job = [build(job) for job in jobs]
+    reloads = distinct_reloads(per_job)
+    return [*reloads, *(line for commands in per_job for line in commands if line not in reloads)]
+
+
 def loaded_launchd_path(target: str, run=subprocess.run) -> str | None:
     """The plist path launchd currently has loaded for `target`
     (`<domain>/<label>`), or None when nothing is loaded for it.
@@ -663,8 +1163,17 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def record_path(machine: placeholders.Machine) -> Path:
-    return Path(machine.state) / "install-jobs" / "units.json"
+def record_path(machine: placeholders.Machine, record: str | None = None) -> Path:
+    """Where the record is kept: `record`, if the caller named one, else `{state}/install-jobs/units.json`.
+
+    **A ROOT RUN GIVEN `--home` UNDER AN ACCOUNT'S HOME NEEDS THIS NAMED ELSEWHERE.** `state` follows
+    `--state`, which the three-account shape's supervision leaves at its default, `{home}/.local/state`
+    under the account `--home` names. `open_record_directory` then refuses that path, since the account
+    owns a directory on the way, and every unit this run would otherwise update is treated as a hand
+    edit. `--record` points this at a root-owned path instead; `stand-up-backend` passes one for a root
+    run.
+    """
+    return Path(record) if record else Path(machine.state) / "install-jobs" / "units.json"
 
 
 class Untrusted(Exception):
@@ -921,7 +1430,7 @@ def write_without_following(path: Path, text: str) -> None:
         stream.write(text)
 
 
-def ensure_log_directories(jobs) -> None:
+def ensure_log_directories(jobs, platform: str | None = None) -> None:
     """Create the directory each job's log file goes in.
 
     A SUPERVISOR OPENS THE LOG BEFORE IT RUNS THE PROGRAM, AND NEITHER CREATES
@@ -967,7 +1476,7 @@ def ensure_log_directories(jobs) -> None:
             if not log:
                 continue
             if root and job.scope == "system" and job.account is not None:
-                make_account_log(Path(log), job.account)
+                make_account_log(Path(log), declaration.effective_account(job, platform))
                 continue
             if root and job.scope != "system":
                 if not Path(log).parent.is_dir() and str(Path(log).parent) not in left:
@@ -1064,6 +1573,279 @@ def as_account(ids, action, drop=drop_to_account) -> int:
     return os.WEXITSTATUS(wait) if os.WIFEXITED(wait) else 1
 
 
+def read_as_account(ids, action, drop=drop_to_account) -> str | None:
+    """Run `action()` — a zero-argument callable returning a string or
+    `None` — in a child dropped to `ids` first, and return what it returns.
+
+    Distinct from `as_account` above, which reports only an exit status:
+    this is for a read whose VALUE the caller needs — here, the knowledge
+    checkout's own `origin`, read by `knowledge_origin_is_local` as the
+    account that owns it rather than as root. The child's `HOME` is set to
+    `ids`' own home before `action` runs, so git reads that account's
+    configuration rather than root's.
+
+    `action` legitimately returning `None` — "no checkout yet" — is kept
+    distinct from `action` raising, or the child dying before it writes
+    back, either of which raises `Refused` here: a failed read must never
+    collapse into the same answer a missing checkout gives, which
+    `knowledge_origin.is_local` would read as local.
+    """
+    read_fd, write_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            drop(ids)
+            os.environ["HOME"] = ids.pw_dir
+            result = action()
+            payload = json.dumps({"ok": True, "result": result}).encode("utf-8")
+        except BaseException as exc:
+            payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                out.write(len(payload).to_bytes(8, "big"))
+                out.write(payload)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as inp:
+        header = inp.read(8)
+        length = int.from_bytes(header, "big") if header else 0
+        body = inp.read(length) if length else b""
+    os.waitpid(pid, 0)
+    if not body:
+        raise Refused("could not read the knowledge checkout's origin: the child exited without "
+                      "answering. Nothing was installed.")
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except ValueError:
+        raise Refused("could not read the knowledge checkout's origin: the child answered "
+                      "garbage. Nothing was installed.")
+    if not data.get("ok"):
+        raise Refused(f"could not read the knowledge checkout's origin: {data.get('error') or 'unknown error'}. "
+                      f"Nothing was installed.")
+    return data.get("result")
+
+
+def knowledge_origin_is_local(entities: list[str], root: str, *,
+                              read=read_as_account, drop=drop_to_account) -> bool:
+    """Whether the one entity's own knowledge checkout has a local origin.
+
+    **FALSE FOR MORE THAN ONE ENTITY.** Platform decision 0113 item 7
+    refuses that combination with a local origin before any installer
+    reaches this far (`bin/install-payload`), so an install that reaches
+    here with more than one entity already has its knowledge repository on
+    GitHub, and this never reads a checkout to confirm it.
+
+    **NEVER READS GIT AS ROOT.** When this process is not already the
+    entity's own agents account, it forks a child dropped to that account
+    first (`read`, `drop` — the same shape `as_account` already uses for a
+    step's directories and prepare commands) and reads the origin there.
+    Missing root, or an account `provision-accounts` has not made yet,
+    answers True — the same "nothing to read yet" default
+    `knowledge_origin.is_local` already gives a checkout that does not
+    exist.
+
+    **A CHECKOUT THAT EXISTS BUT WHOSE ORIGIN CANNOT BE READ REFUSES,
+    RATHER THAN ANSWERING LOCAL.** Only "there is no checkout yet" means
+    local; `ko.read_origin` raises `ko.OriginUnreadable` for every other
+    failure, and `read` (`read_as_account`) raises `Refused` the same way
+    for a failure in the dropped child — neither is caught here, so both
+    propagate as a refusal instead of being read as "nothing usable".
+    """
+    if len(entities) > 1:
+        return False
+    if len(entities) != 1 or not root:
+        return True
+    agents_name = ae.account_pairs(entities)[0][0]
+    try:
+        ids = pwd.getpwnam(agents_name)
+    except KeyError:
+        return True
+    checkout = os.path.join(root, "knowledge")
+    if os.geteuid() == ids.pw_uid:
+        try:
+            url = ko.read_origin(checkout)
+        except ko.OriginUnreadable as exc:
+            raise Refused(f"could not read the knowledge checkout's origin: {exc}. "
+                          f"Nothing was installed.") from exc
+    else:
+        url = read(ids, lambda: ko.read_origin(checkout), drop)
+    return ko.is_local(url)
+
+
+def routed_by_origin(job: declaration.Job) -> bool:
+    """Whether `apply_knowledge_origin` changes `job` on a local origin."""
+    return (job.scope == "system" and job.account is not None
+            and job.name in (*KNOWLEDGE_ACCOUNT_JOB_NAMES, KB_DOCUMENT_API_JOB_NAME, ORIENT_JOB_NAME))
+
+
+def routed_by_individuator(job: declaration.Job) -> bool:
+    """Whether `apply_individuator_knowledge_source` changes `job`."""
+    return job.scope == "system" and job.account is not None and job.name == LIBRARY_JOB_NAME
+
+
+def knowledge_repo_name(entities: list[str], root: str, *,
+                        read=read_as_account, drop=drop_to_account) -> str | None:
+    """`<owner>/<name>` from the knowledge checkout's own origin — the
+    first entity's, the one `knowledge_origin_is_local` reads for a
+    single-entity install and the one `migrate-library-account` already
+    moves the Library's own shared, machine-wide copy for on a
+    multi-entity one.
+
+    Unlike `knowledge_origin_is_local`, this always reads the checkout,
+    even for more than one entity: that function already knows the
+    answer is "not local" without reading anything (platform decision
+    0113 item 7 refuses a local origin there before this ever runs), but
+    this needs the URL itself, which only a real read gives it.
+
+    `None` when there is no checkout yet, its origin cannot be read as
+    the owning account, or the origin does not parse as `<owner>/<name>`
+    — never raises, since a `LIBRARY_KNOWLEDGE_REPO` this cannot work out
+    is left to the shipped declaration's own default rather than stopping
+    the whole install over one setting an operator can still override by
+    hand afterwards.
+    """
+    if not entities or not root:
+        return None
+    agents_name = ae.account_pairs(entities)[0][0]
+    try:
+        ids = pwd.getpwnam(agents_name)
+    except KeyError:
+        return None
+    checkout = os.path.join(root, "knowledge")
+    try:
+        if os.geteuid() == ids.pw_uid:
+            url = ko.read_origin(checkout)
+        else:
+            url = read(ids, lambda: ko.read_origin(checkout), drop)
+    except (ko.OriginUnreadable, Refused):
+        return None
+    return ko.github_repo_name(url) if url else None
+
+
+def cannot_become_agents(entities: list[str]) -> bool:
+    """Whether reading the one entity's knowledge checkout needs an account this process
+    cannot become: it is neither root nor that account, and the account exists."""
+    if len(entities) != 1 or os.geteuid() == 0:
+        return False
+    try:
+        return pwd.getpwnam(ae.account_pairs(entities)[0][0]).pw_uid != os.geteuid()
+    except KeyError:
+        return False
+
+
+def apply_knowledge_origin(jobs: list[declaration.Job], local: bool) -> list[declaration.Job]:
+    """`jobs`, with platform decision 0113 item 7's ruling applied:
+
+    - the knowledge watcher and the knowledge autopull (the sync sender's
+      own job) run in the one entity's agents account when `local`, rather
+      than as declared — `account = "bosun"`/`account-macos = "_bosun"` —
+      which is left unchanged for a GitHub origin (ruling 1 and 2). `agents`
+      is the same name on both platforms, so `account_macos` is cleared
+      rather than overridden. `own-root` is cleared with the account change:
+      it named `{home}/builder`, the Bosun's own Builder root, so leaving it
+      set would resolve `{root}` against the agents account's home instead of
+      the shared Builder root the watcher used as `agents` before `own-root`
+      existed. The account-environment entries those declarations add for
+      the Bosun still resolve the same way they did then — `{root}` is the
+      shared root, and `{home}`, `{deploy}` and `KB_INDEX_DB` name the
+      agents account's own home, shared deploy area and `.knowledge-index`
+      database, the paths the watcher's own defaults used under that account.
+    - the document service never starts on a local origin, since the
+      Library's person-save route answers 503 without its GitHub App
+      (ruling 4). Its unit is still written — `enabled-by-default` alone is
+      overridden to False — so a later change of origin, or an operator's
+      own `--start`, can still turn it on without reinstalling it.
+    - Orient's own job carries `ORIENT_KB_SAVING=unavailable` whenever the
+      document service is not started for that reason, so Orient can say
+      why its Edit button is missing (ruling 4). Added to
+      `account-environment`, which only takes effect while the job's own
+      account is in force — never on `--single-account`, which drops that
+      account and this override is never reached under at all, since its
+      caller only applies this on the shapes that have one.
+
+    Called only when this install is NOT `--single-account`; ruling 5 says
+    that shape's own rendering does not change.
+    """
+    if not local:
+        # Ruling 2: "leave that path's behaviour as it is" — every
+        # declaration below already reads correctly as declared.
+        return jobs
+    updated = []
+    for job in jobs:
+        # Matched by name AND shape, never by name alone: a name this
+        # module names is not proof a `--jobs` directory holds the real
+        # declaration — `tools/test_install_jobs.py` points this at
+        # fixtures of its own, one of which is a user-scope job that
+        # happens to share "knowledge-watcher"'s name. `account` is refused
+        # on a user-scope job (FORMAT.md, "account"), so overriding it
+        # there regardless of shape would turn a harmless fixture into a
+        # crash rather than a no-op.
+        if (job.name in KNOWLEDGE_ACCOUNT_JOB_NAMES and job.scope == "system"
+                and job.account is not None):
+            job = replace(job, account="agents", account_macos=None, own_root=None)
+        elif job.name == KB_DOCUMENT_API_JOB_NAME and job.scope == "system":
+            job = replace(job, enabled_by_default=False)
+        elif (job.name == ORIENT_JOB_NAME and job.scope == "system"
+              and job.account is not None):
+            job = replace(job, account_environment={
+                **job.account_environment,
+                ORIENT_KB_SAVING_VAR: ORIENT_KB_SAVING_UNAVAILABLE,
+            })
+        updated.append(job)
+    return updated
+
+
+def apply_individuator_knowledge_source(jobs: list[declaration.Job], enabled: bool,
+                                         repo_name: str | None) -> list[declaration.Job]:
+    """`jobs`, with the Library's own job (platform decision 0118) changed
+    when `enabled` — the knowledge checkout is on GitHub and the root
+    Individuator is installed: it reads the knowledge repository through
+    the Individuator rather than through the Library App's own key, which
+    `bin/place-person-save`'s own `--as-library` step then stops placing.
+
+    Added to `account-environment`, the same way `apply_knowledge_origin`
+    adds Orient's own override there, so this never reaches
+    `--single-account`, which drops the Library's own account and reads
+    the shipped declaration exactly as it is written.
+
+    `LIBRARY_KNOWLEDGE_SOURCE=github`, `LIBRARY_MIRRORS` (a `mirrors`
+    directory inside the Library account's own `{state}/library`, which
+    the Library fills with one bare clone per repository it mirrors, each
+    named `<owner>/<name>.git`), and `LIBRARY_PERSON_SAVE_TOKEN_SOURCE=
+    individuator` are always added once `enabled`. `LIBRARY_KNOWLEDGE_REPO`
+    is added alongside them only while the job's own `environment` and
+    `account-environment` — rendered as declared here, before anything
+    else this function changes — name no such key already: the shipped
+    declaration or a `prepare`/`account-prepare` step may come to set it
+    directly, and this never overrides a value already there. `repo_name`
+    of `None` — the checkout's origin could not be read or parsed this
+    way — leaves `LIBRARY_KNOWLEDGE_REPO` out rather than writing a wrong
+    one; the Library's own default, wrong for every adopter, stays in
+    force until an operator sets it by hand.
+    """
+    if not enabled:
+        return jobs
+    updated = []
+    for job in jobs:
+        if job.name == LIBRARY_JOB_NAME and job.scope == "system" and job.account is not None:
+            new_env = {
+                **job.account_environment,
+                LIBRARY_KNOWLEDGE_SOURCE_VAR: LIBRARY_KNOWLEDGE_SOURCE_GITHUB,
+                LIBRARY_MIRRORS_VAR: "{state}/library/mirrors",
+                LIBRARY_PERSON_SAVE_TOKEN_SOURCE_VAR: LIBRARY_PERSON_SAVE_TOKEN_SOURCE_INDIVIDUATOR,
+            }
+            if (repo_name is not None and LIBRARY_KNOWLEDGE_REPO_VAR not in job.environment
+                    and LIBRARY_KNOWLEDGE_REPO_VAR not in job.account_environment):
+                new_env[LIBRARY_KNOWLEDGE_REPO_VAR] = repo_name
+            job = replace(job, account_environment=new_env)
+        updated.append(job)
+    return updated
+
+
 def _as_account_hook(ids, working_directory: str, drop):
     """The hook a prepare step's child runs after fork and before exec: drop, then enter its directory.
 
@@ -1077,7 +1859,8 @@ def _as_account_hook(ids, working_directory: str, drop):
     return enter
 
 
-def prepare_jobs(jobs, dry_run: bool, runner=subprocess.run, drop=drop_to_account) -> None:
+def prepare_jobs(jobs, dry_run: bool, runner=subprocess.run, drop=drop_to_account,
+                  *, platform: str | None = None) -> None:
     """Create each job's declared directories, then run its prepare commands.
 
     **SOME STATE HAS TO EXIST BEFORE A JOB FIRST STARTS, AND ONLY THE JOB'S
@@ -1108,13 +1891,16 @@ def prepare_jobs(jobs, dry_run: bool, runner=subprocess.run, drop=drop_to_accoun
     for job in jobs:
         if not job.directories and not job.prepare:
             continue
-        account = getattr(job, "account", None)
-        if root and account is None:
+        declared_account = getattr(job, "account", None)
+        if root and declared_account is None:
             print(
                 f"  Left for the account, since this ran as root: preparing "
                 f"{job.label}. Run this again as that account."
             )
             continue
+        account = (
+            declaration.effective_account(job, platform) if declared_account is not None else None
+        )
         try:
             ids = pwd.getpwnam(account) if account is not None else None
         except KeyError:
@@ -1259,12 +2045,111 @@ def make_private_directory(directory: Path, mode: int = 0o700, owner: int | None
     return created
 
 
+def read_install_shape(install_json: str) -> str | None:
+    """The `shape` field `install-privileged` wrote to `install_json`, or
+    `None` when the file is absent, unreadable, not JSON, not an object, or
+    names no `shape` at all. Never raises: a record naming no shape is not
+    the two-account shape."""
+    try:
+        doc = json.load(open(install_json, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    shape = doc.get("shape")
+    return shape if isinstance(shape, str) else None
+
+
+def load_and_resolve(args, platform: str, machine: placeholders.Machine,
+                     jobs_dir: Path) -> list:
+    """The declarations in `jobs_dir` for `platform`, shaped for this run and
+    resolved against `machine`. Prints its notes to stdout, which `main`
+    redirects under `--running`."""
+    declared = load_jobs(jobs_dir, platform,
+                         opt_in_record_path(args.single_account, machine.home,
+                                            args.install_json))
+    try:
+        entities = ae.read_entities(args.install_json)
+        # On the two-account shape a record naming several entities collapses
+        # to `default` (`account_entities.two_account_entities`), the same rule
+        # install-privileged and builder-update validate the map by.
+        collapsed_from = None
+        if read_install_shape(args.install_json) == "two":
+            collapsed = ae.two_account_entities(entities)
+            if collapsed != entities:
+                collapsed_from, entities = entities, collapsed
+        remote_run_registers = ae.read_remote_run_registers(
+            args.install_json, entities, collapsed_from=collapsed_from)
+        served_run_registers = ae.read_served_run_registers(
+            args.install_json, entities, collapsed_from=collapsed_from,
+            remote_run_registers=remote_run_registers)
+    except (ae.EntitiesInvalid, ae.RemoteRunRegistersInvalid,
+            ae.ServedRunRegistersInvalid) as exc:
+        raise Refused(str(exc))
+    declared = resolve_operator_account(
+        declared, ae.read_operator_offsite_account(args.install_json))
+    # The single-account shape renders the same whatever the origin is.
+    routed_origin = any(routed_by_origin(job) for job in declared)
+    routed_individuator = any(routed_by_individuator(job) for job in declared)
+    if not args.single_account and (routed_origin or routed_individuator):
+        if cannot_become_agents(entities):
+            # Only a dry run or --status gets this far with these jobs: a run
+            # without root is refused before it installs a system-scope one.
+            print("  The accounts shown for the knowledge jobs are the declared ones: which they "
+                  "really use depends on where the knowledge repository is, and only root can read that.")
+        else:
+            local = knowledge_origin_is_local(entities, machine.root)
+            if routed_origin:
+                declared = apply_knowledge_origin(declared, local)
+            if routed_individuator:
+                individuator_enabled = not local and ia.individuator_installed(platform)
+                repo_name = knowledge_repo_name(entities, machine.root) if individuator_enabled else None
+                declared = apply_individuator_knowledge_source(declared, individuator_enabled, repo_name)
+    declared = pin_host_health_to_first_entity(declared, entities)
+    declared = expand_for_entities(declared, entities)
+    declared = drop_remote_run_register_jobs(declared, entities, remote_run_registers)
+    declared = apply_served_run_registers(
+        declared, entities, served_run_registers,
+        os.path.dirname(os.path.abspath(args.install_json)))
+    if args.single_account:
+        declared = as_invoker(drop_account_only(declared))
+    else:
+        declared = add_run_register_socket_args(declared, entities)
+        declared = expand_gateway_spend_for_entities(declared, entities, platform)
+        if os.geteuid() == 0:
+            declared = leave_out_as_root(declared)
+    if not machine.root:
+        using_root = sorted(job.label for job in declared
+                            if placeholders.uses_placeholder(job, "root"))
+        if using_root:
+            why = (
+                "a run as root never executes `builder-root`, since another "
+                "account could have placed it. Pass --root."
+                if os.geteuid() == 0 else
+                f"`builder-root` is not in {machine.bin} or on PATH, or did not "
+                f"print one absolute path. Pass --root, or run bin/link-commands "
+                f"first."
+            )
+            raise Refused(
+                f"cannot find the Builder root, which {', '.join(using_root)} "
+                f"name as {{root}}: {why} Nothing was installed."
+            )
+    return resolve(declared, machine, log_dir=args.log_dir, platform=platform)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog=PROG,
         description="Install Builder's backend jobs from their declarations.",
     )
     parser.add_argument("--jobs", type=Path, help="directory of .toml declarations")
+    parser.add_argument("--install-json", default=ae.DEFAULT_INSTALL_JSON,
+                        help="the install's record, read for the entities list and for the "
+                        "opt-in keys on the two- and three-account shapes (under "
+                        "--single-account the opt-in keys are read from the operator's own "
+                        f"~/{SINGLE_ACCOUNT_INSTALL_JSON}): a declaration naming the bare "
+                        "agents account renders once per entity named there "
+                        f"(default: {ae.DEFAULT_INSTALL_JSON})")
     parser.add_argument("--home", help="the account's home directory")
     parser.add_argument("--root", help="the Builder root")
     parser.add_argument("--deploy", help="the deploy area jobs run from")
@@ -1273,6 +2158,13 @@ def main(argv: list[str]) -> int:
         "--log-dir",
         help="the root-owned directory the logs of system-scope jobs that run as an account are written "
         "to, as <label>.out and <label>.err. Required for such a job; supervision passes it",
+    )
+    parser.add_argument(
+        "--record",
+        help="where the installer's own record of units it wrote is kept, instead of "
+        "{state}/install-jobs/units.json. A root run given --home under an account's home needs this "
+        "named under a root-owned path, since the account owns a directory on the way to the default "
+        "location; supervision passes it for such a run",
     )
     parser.add_argument(
         "--single-account",
@@ -1313,6 +2205,15 @@ def main(argv: list[str]) -> int:
         "--force",
         action="store_true",
         help="replace a live unit that differs from its declaration",
+    )
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        metavar="LABEL",
+        help="render, prepare and install exactly these jobs by label, leaving every "
+        "other declared job untouched — its prepare steps included. Refused if a "
+        "label names no declaration for this platform. A unit this run does not "
+        "touch keeps its existing record entry rather than losing it",
     )
     parser.add_argument(
         "--activate",
@@ -1358,34 +2259,38 @@ def main(argv: list[str]) -> int:
     machine = machine_from(args)
     jobs_dir = args.jobs or (REPO / "jobs")
 
-    declared = load_jobs(jobs_dir, platform)
-    if args.single_account:
-        declared = as_invoker(declared)
-    elif os.geteuid() == 0:
-        declared = leave_out_as_root(declared)
-    if not machine.root:
-        using_root = sorted(job.label for job in declared
-                            if placeholders.uses_placeholder(job, "root"))
-        if using_root:
-            why = (
-                "a run as root never executes `builder-root`, since another "
-                "account could have placed it. Pass --root."
-                if os.geteuid() == 0 else
-                f"`builder-root` is not in {machine.bin} or on PATH, or did not "
-                f"print one absolute path. Pass --root, or run bin/link-commands "
-                f"first."
-            )
-            raise Refused(
-                f"cannot find the Builder root, which {', '.join(using_root)} "
-                f"name as {{root}}: {why} Nothing was installed."
-            )
-    jobs = resolve(declared, machine, log_dir=args.log_dir)
+    # `--running`'s stdout is one job label per line and nothing else, because
+    # builder-update reads it as a list of labels. Loading and resolving print
+    # notes (an account-only job left out, a job left out as root, where a
+    # program was found), so under `--running` they go to stderr until the
+    # labels are printed.
+    with contextlib.redirect_stdout(sys.stderr) if args.running else contextlib.nullcontext():
+        jobs = load_and_resolve(args, platform, machine, jobs_dir)
     if not jobs:
-        print(f"{PROG}: no declarations list {platform}; nothing to install")
+        print(f"{PROG}: no declarations list {platform}; nothing to install",
+              file=sys.stderr if args.running else sys.stdout)
         return 0
 
     if args.running:
         return report_running(jobs, platform)
+
+    if args.dry_run or args.status:
+        report_knowledge_origin(jobs)
+
+    # EVERY DECLARED JOB THIS PLATFORM RESOLVES, KEPT ASIDE BEFORE --only NARROWS
+    # `jobs`. Pruning the record below has to know what is still declared, not only
+    # what this run touches, or a render limited to a few labels would read every
+    # other label's units as retired and erase their entries.
+    resolved_jobs = jobs
+    if args.only is not None:
+        wanted = set(args.only)
+        unknown = sorted(wanted - {job.label for job in jobs})
+        if unknown:
+            raise Refused(
+                f"--only names {len(unknown)} label(s) with no declaration for "
+                f"{platform}: {', '.join(unknown)}. Nothing was installed."
+            )
+        jobs = [job for job in jobs if job.label in wanted]
 
     system_scope = [job for job in jobs if job.scope == "system"]
     if system_scope and os.geteuid() != 0 and not args.dry_run and not args.status:
@@ -1402,7 +2307,7 @@ def main(argv: list[str]) -> int:
     if args.start is not None:
         return start_command(jobs, platform, machine.home, args)
 
-    record_file = record_path(machine)
+    record_file = record_path(machine, args.record)
     record = load_record(record_file)
     keep_record = record is not None
     if record is None:
@@ -1431,8 +2336,8 @@ def main(argv: list[str]) -> int:
         return report_status(jobs, entries, platform)
 
     if not args.dry_run:
-        ensure_log_directories(jobs)
-    prepare_jobs(jobs, args.dry_run)
+        ensure_log_directories(jobs, platform)
+    prepare_jobs(jobs, args.dry_run, platform=platform)
 
     wrote = replaced = skipped = unchanged = 0
     replaced_jobs: dict[str, declaration.Job] = {}
@@ -1457,7 +2362,14 @@ def main(argv: list[str]) -> int:
         # Saved even when a write refused partway, so the units written before
         # it are recognised as this installer's own on the next run.
         # Only units still declared are kept, so a retired job's entry goes.
-        declared_paths = {str(entry["path"]) for entry in entries}
+        # Computed from every job this platform resolves, not only the ones
+        # `entries` covers, so --only narrowing this run never reads an
+        # untouched label's units as retired.
+        declared_paths = {
+            str(path)
+            for job in resolved_jobs
+            for path in destinations(job, platform, machine.home, args.system_dir)
+        }
         written = {k: v for k, v in written.items() if k in declared_paths}
         if keep_record and not args.dry_run and written != record:
             save_record(record_file, written)
@@ -1513,6 +2425,26 @@ def install_entry(entry: dict, args: argparse.Namespace) -> str:
     return "replaced" if replacing else "written"
 
 
+def report_knowledge_origin(jobs) -> None:
+    """One line naming which account the knowledge watcher and the knowledge
+    autopull actually resolved to, and whether the document service starts —
+    for `--check`, `--status` and `--dry-run`, read back off the jobs this
+    run already resolved rather than asking `knowledge_origin` a second
+    time, so what is printed is exactly what the rest of this run acted on.
+    Prints nothing on a platform, or a shape, that declares none of these."""
+    by_name = {job.name: job for job in jobs}
+    watcher_accounts = sorted({by_name[name].account for name in KNOWLEDGE_ACCOUNT_JOB_NAMES
+                               if name in by_name and by_name[name].account})
+    if watcher_accounts:
+        print(f"  the knowledge watcher and the knowledge autopull run as: "
+              f"{', '.join(watcher_accounts)}")
+    document_service = by_name.get(KB_DOCUMENT_API_JOB_NAME)
+    if document_service is not None:
+        state = ("would start on a fresh install" if document_service.enabled_by_default
+                else "not started: local knowledge origin, by design — not missing")
+        print(f"  {KB_DOCUMENT_API_JOB_NAME}: {state}")
+
+
 def report_status(jobs, entries, platform: str) -> int:
     by_job: dict[str, list] = {}
     for entry in entries:
@@ -1531,7 +2463,14 @@ def report_status(jobs, entries, platform: str) -> int:
         running = is_active(job, platform)
         live = {True: "running", False: "NOT RUNNING", None: "unknown"}[running]
         want = "should run" if job.enabled_by_default else "off by default"
-        print(f"  {job.label}: {on_disk}, {live} ({want})")
+        if job.name == KB_DOCUMENT_API_JOB_NAME and not job.enabled_by_default:
+            # `apply_knowledge_origin` is the only thing that ever turns this
+            # one off: the declaration itself ships `enabled-by-default =
+            # true`. Named here so --status reads it as deliberate, ruling 4,
+            # rather than as a job nobody remembered to enable.
+            want = "off: local knowledge origin, not missing"
+        who = f", as {job.account}" if job.account else ""
+        print(f"  {job.label}: {on_disk}, {live} ({want}{who})")
     return 0
 
 
@@ -1641,9 +2580,7 @@ def activation(jobs, platform: str, home: str, args: argparse.Namespace) -> int:
         print(f"      {job.description.strip().splitlines()[0]}")
 
     inactive = [job for job, _ in needs_attention]
-    commands = [
-        line for job in inactive for line in activate(job, platform, home, args.system_dir)
-    ]
+    commands = batched(inactive, lambda job: activate(job, platform, home, args.system_dir))
     if not args.activate:
         print("\n  Start them with --activate, or by hand:")
         for line in commands:
@@ -1665,7 +2602,8 @@ def activation(jobs, platform: str, home: str, args: argparse.Namespace) -> int:
             failed += 1
             print(f"      FAILED with status {result.returncode}")
     if failed:
-        print(f"  {failed} activation command(s) failed; those jobs are not running.")
+        print(f"  {failed} activation command(s) failed; those jobs may not be running, or may be running "
+              f"an old definition if a reload failed.")
         return 1
 
     # ASK AGAIN AFTERWARDS, BECAUSE A START THAT SUCCEEDS IS NOT A JOB THAT
@@ -1783,19 +2721,45 @@ def start_command(
     jobs: list[declaration.Job], platform: str, home: str, args: argparse.Namespace
 ) -> int:
     """Start exactly the named jobs: the same commands `--activate` would
-    run for them, then confirm each is running."""
+    run for them, then confirm each is running.
+
+    **EVERY JOB'S DAEMON-RELOAD RUNS ONCE, BEFORE ANY JOB IS STARTED** (see
+    `batched`): `migrate-orient-account` and `migrate-library-account` both
+    call this with several labels at once, which used to reload once per
+    label, interleaved with that label's own start.
+    """
     targets = resolve_requested(jobs, args.start, "--start", "started")
-    failed: list[str] = []
-    for job in targets:
-        commands = activate(job, platform, home, args.system_dir)
-        if args.dry_run:
+    per_job = [(job, activate(job, platform, home, args.system_dir)) for job in targets]
+    reloads = distinct_reloads(commands for _, commands in per_job)
+    if args.dry_run:
+        if reloads:
+            print("  would reload:")
+            for line in reloads:
+                print(f"    {line}")
+        for job, commands in per_job:
             print(f"  would start {job.label}:")
             for line in commands:
-                print(f"    {line}")
-            continue
+                if line not in reloads:
+                    print(f"    {line}")
+        return 0
+
+    reload_failed: set[str] = set()
+    if reloads:
+        print("  Reloading:")
+        for line in reloads:
+            print(f"    {line}")
+            result = subprocess.run(line, shell=True, check=False)
+            if result.returncode != 0:
+                reload_failed.add(line)
+                print(f"      FAILED with status {result.returncode}")
+
+    failed: list[str] = []
+    for job, commands in per_job:
         print(f"  starting {job.label}:")
-        ok = True
+        ok = not any(line in reload_failed for line in commands)
         for line in commands:
+            if line in reloads:
+                continue
             print(f"    {line}")
             result = subprocess.run(line, shell=True, check=False)
             if result.returncode != 0:
@@ -1808,7 +2772,8 @@ def start_command(
             failed.append(job.label)
             print(f"  {job.label} was started and is not running")
     if failed:
-        print(f"  {len(failed)} job(s) failed to start: {', '.join(failed)}")
+        print(f"  {len(failed)} job(s) failed to start, or may be running an old definition "
+              f"because a reload failed: {', '.join(failed)}")
         return 1
     return 0
 

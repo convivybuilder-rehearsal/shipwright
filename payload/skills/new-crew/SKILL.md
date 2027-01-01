@@ -39,25 +39,83 @@ that is already a repository is left as it is.
 
 **Individuate the directory before `co` starts in it, or `co` starts a plain session.** `co`
 launches the planning orchestrator only when `.claude/agents/planning-orchestrator.md` is already
-in the directory, and `knowledge-ctx` refuses to write there once a Claude session is running in
-it. Use `daytime` if `knowledge-ctx list` names it, and otherwise `default`, the starter profile an
-install seeds into the knowledge repository:
+in the directory, and `knowledge-ctx` refuses to write there once a Claude session is running in it.
+
+**There is no fallback profile.** A crew runs on its own `<id>/daytime` profile, never on a shared
+one, so propose that profile before the first `knowledge-ctx use` in this directory. Skip the
+proposal only when `knowledge-ctx list` already names `daytime` — meaning the profile was already
+served, for a crew this skill is re-individuating rather than creating.
+
+1. Check out the path. It does not exist yet, so this proceeds on the lease alone and returns
+   `exists: false`:
+
+   ```
+   kb_checkout(id="projects/<id>/profiles/daytime.yaml", note="new crew's daytime profile")
+   ```
+
+2. Propose it, modelled on `payload/knowledge-seed/projects/platform/profiles/default.yaml`: the
+   first line reads `profile: <id>/daytime`, and the `include` list carries that file's same four
+   platform-scoped rules — a brand-new crew has no documents of its own yet, so those rules are the
+   whole list:
+
+   ```
+   kb_propose(
+     id="projects/<id>/profiles/daytime.yaml",
+     title="Add <id>'s daytime profile",
+     base_sha=<content_sha from the checkout>,
+     content="""profile: <id>/daytime
+
+   include:
+     - kind: agent
+       project: [platform]
+       audience_contains:
+         - planning-orchestrator
+         - coder
+         - reviewer
+         - security-reviewer
+
+     - kind: skill
+       project: [platform]
+       status: current
+
+     - kind: decision
+       project: [platform]
+       status: current
+
+     - kind: runbook
+       project: [platform]
+       status: current
+   """,
+   )
+   ```
+
+3. Run it:
+
+   ```bash
+   knowledge-ctx use daytime
+   ```
+
+**A brand-new crew is expected to make `knowledge-ctx list` and `use daytime` exit 42** with `no
+project mapping for cwd ... (product <crew>)`, or refuse with profile not found, until the Library
+reviews and merges that proposal. **That is expected, not an error to work around.** Say so to the
+person in plain words: the crew is running without the fleet instruction blocks a profile renders
+into `.claude/` until its own profile is served. Do not fall back to `knowledge-ctx use default`,
+and do not add a `platform/default` profile from the seed — there is no fallback profile to fall
+back to.
+
+**Once the proposal is served, individuate again before the crew's next session starts.**
+`knowledge-ctx` refuses to write while a Claude session is already running in the directory, so do
+this before anyone attaches:
 
 ```bash
-knowledge-ctx use <daytime or default>
+cd "<workingDirectory>" && knowledge-ctx use daytime
 ```
-
-**A brand-new crew is expected to make `knowledge-ctx list` exit 42** with `no project mapping for
-cwd`, because its project exists only once its bead is written. That is not a reason to skip this
-step: `knowledge-ctx use default` works in an unmapped directory. If `use` itself fails, the
-knowledge repository holds no starter set. Say so in your report, and carry on: the crew still
-works as a plain session.
 
 ```bash
 tmux new-session -d -s "<id>" -c "<workingDirectory>" 'co; exec "$SHELL"'
 ```
 
-**`co` is the pane's command, never typed into it.** A pane's shell is whatever `$SHELL` the tmux server started with, and inside a Claude session that is zsh once zsh is installed. On an account with no zsh startup files, an interactive zsh opens its new-user wizard, and a typed `co` answers the wizard instead of running. The steward met exactly that on a fresh Linux install. A pane command runs without an interactive shell, so the wizard never starts before `co` does. `exec "$SHELL"` gives the pane a shell once `co` exits, and on such an account that shell shows the wizard then; it is harmless there, since `co` has already run. Answer `0` to it, which leaves a `~/.zshrc` holding only a comment.
+**`co` is the pane's command, never typed into it.** A pane's shell is whatever `$SHELL` the tmux server started with, and inside a Claude session that is zsh once zsh is installed. On an account with no zsh startup files, an interactive zsh opens its new-user wizard, and a typed `co` answers the wizard instead of running. The steward met exactly that on a fresh install. A pane command runs without an interactive shell, so the wizard never starts before `co` does. `exec "$SHELL"` gives the pane a shell once `co` exits, and on such an account that shell shows the wizard then; it is harmless there, since `co` has already run. Answer `0` to it, which leaves a `~/.zshrc` holding only a comment.
 
 `-c` is honoured only at creation. A session created without it cannot be fixed by setting the field afterwards — it must be killed and recreated.
 
@@ -92,73 +150,18 @@ One file per crew, so two agents writing at once cannot collide:
 
 Omit a field you do not have rather than writing `null` or a placeholder.
 
-## Register the crew in the projects registry
-
-**A crew that is not in the projects registry cannot file a work item.** The work queue checks a
-work item's `product` against the Library's own registry table, and `/write-bead` files the crew's
-first epics under its id. Register the crew now, before its bead:
-
-```bash
-agentctl crew register '<id>' --display '<displayName>'
-```
-
-Add `--home-dir` when the crew's directory is not `$(builder-root)/<id>`. Without it, the row
-records the crew's home as `<root>/<id>`, which is wrong for any other directory. Pass the directory
-relative to the builder root, written with the literal word `<root>`, never the absolute
-`<workingDirectory>`: a crew at `$(builder-root)/shop/shop-mobile` takes
-`--home-dir '<root>/shop/shop-mobile'`. `register` accepts an absolute path, but the registry then
-refuses the row ("must start with '<root>/' or '~/'") and `agentctl crew doctor` fails on it. The
-single quotes keep the shell from reading `<` as a redirect.
-
-**Single-quote the display name and the directory, as above.** Both are free text from the person,
-and inside double quotes the shell would still act on a `$`, a backtick or a `"` in them. Inside
-single quotes it acts on nothing. Write a single quote that is part of the value as `'\''`, so
-`Bob's Shop` becomes `'Bob'\''s Shop'`.
-
-It prints the row it wrote and exits `0`. `agentctl crew register` sends the row to the Library
-directly, which records it in its own table, so the crew can file at once, with no restart. **It
-may also print a note that a running Library will not accept the crew's product until it
-restarts. Do not restart anything for it.** The note is out of date: the Library already holds the
-new row, since registration reached it directly rather than through a file it would otherwise have
-to notice changed.
-
-It also refuses an id with an `_` or a leading digit, which the rule under "Before you start" already excludes. That refusal is about the id's form, not another crew.
-
-**It refuses, exits `1` and writes nothing when the id is already claimed** as another crew's slug,
-alias or repository name, and the refusal names that crew. Do not register under a different name to
-get past it, and there is no registry file to edit by hand. Choose a new `id` with the person,
-remove what you made for this one, and start again from the top. Remove the session by the id
-you captured, which is exact where a name is not:
-
-```bash
-tmux kill-session -t '<the $N captured above>'
-rm ~/.config/convivy/deck/crews.d/<id>.json
-```
-
-Leave the directory for the person to remove, since they may have put something in it.
-
-## Mint the crew's ops credential pair
-
-**A crew with no ops credential has no work-queue tools.** `bin/mcp-ops-server` refuses every call
-unless it is given a readable file naming its crew, and nothing mints that file until this step.
-Run it now that the crew is registered, so its first session already has it:
-
-```bash
-mint-crew-ops-credentials
-```
-
-It is idempotent: it mints the pair this crew is missing and leaves every other crew's pair, and
-anything already minted, alone. It exits `0` even when there is nothing to do. If it exits `1`, it
-has already named which credential failed and, when the cause is a stale store entry with no file,
-the exact command to recover it; route that to the Library rather than guessing.
-
 ## Give the crew's repository its GitHub remote, when the install uses GitHub
 
 **On an install connected to GitHub, a crew whose repository does not exist there cannot be
-dispatched to.** Dispatch mints a GitHub credential limited to the crew's repositories, and GitHub
-refuses the whole credential when any of them is missing: `agentctl spawn --on <id>` exits `2` with
-`GitHub refused an installation token (422): There is at least one repository that does not exist or
-is not accessible to the parent installation`. A worktree also needs `origin/main` to start from.
+registered or dispatched to.** `agentctl crew register` reads the crew's `.github/workflows` from
+GitHub as part of registering it, and refuses when the repository is not there yet: `<id>'s
+.github/workflows could not be read: GitHub refused an installation token (422): There is at least
+one repository that does not exist or is not accessible`. Dispatch hits the same wall afterwards —
+`agentctl spawn --on <id>` mints a GitHub credential limited to the crew's repositories, and GitHub
+refuses the whole credential when any of them is missing, exiting `2` with `GitHub refused an
+installation token (422): There is at least one repository that does not exist or is not accessible
+to the parent installation`. Do this section before registering, so the repository already exists
+when either one asks GitHub for it. A worktree also needs `origin/main` to start from.
 
 Check whether the install uses GitHub, by whether the install's GitHub App key is in place. Dispatch
 and `agentctl gh` both mint their GitHub credential from that key, so an install without it cannot
@@ -182,8 +185,8 @@ GitHub repository because the install has none. Do not test with bare `gh`, such
 rate_limit`: on a machine where no person has logged in to `gh`, it fails although the App reaches
 GitHub, and the test would skip this section on exactly the install that needs it.
 
-Otherwise, do this for the crew's own repository, whose checkout is `<workingDirectory>`. The
-registration above named it `<id>` unless you passed `--repo`.
+Otherwise, do this for the crew's own repository, whose checkout is `<workingDirectory>`. Its name
+is `<id>` unless you intend to register it below under another name with `--repo`.
 
 1. **Find the owner**, the GitHub account or organisation that holds the person's other crews'
    repositories. Read it from another crew's remote with `git -C '<another crew directory>' remote
@@ -248,10 +251,143 @@ registration above named it `<id>` unless you passed `--repo`.
 5. **Confirm both, by their output.** `agentctl gh -R '<owner>/<repo>' repo view '<owner>/<repo>'`
    prints the repository, and
    `git -C '<workingDirectory>' ls-remote origin main` prints one line ending `refs/heads/main`. An
-   empty `ls-remote` means `main` never reached GitHub, so the crew cannot be dispatched to yet.
+   empty `ls-remote` means `main` never reached GitHub, so registering the crew below will refuse,
+   and dispatch would too.
 
-Each further `--repo` you registered names a checkout the person already has. Run step 5 against
-it, and if it has no remote or no `main` on GitHub, take it through the steps above with the person.
+Each further checkout you intend to pass as `--repo` when you register needs the same treatment:
+run steps 1 through 4 against it now, then step 5 to confirm, before you register.
+
+## Register the crew in the projects registry
+
+**A crew that is not in the projects registry cannot file a work item.** The work queue checks a
+work item's `product` against the Library's own registry table, and `/write-bead` files the crew's
+first epics under its id. Register the crew now, before its bead.
+
+**First find which entity the crew belongs to.** An entity is who the work is for, such as a
+company or a household, and registration refuses a crew whose entity this install does not list.
+Read the list from the install's own record:
+
+```bash
+python3 -I -c 'import json, re, sys
+path = "/opt/builder/install.json"
+try:
+    doc = json.load(open(path))
+except FileNotFoundError:
+    doc = {}
+except (OSError, ValueError) as e:
+    sys.exit(f"{path} cannot be read: {e}")
+if not isinstance(doc, dict):
+    sys.exit(f"{path} does not hold a JSON object")
+entities = doc.get("entities", ["default"])
+if not (isinstance(entities, list) and entities
+        and all(isinstance(e, str) and re.fullmatch(r"[a-z][a-z0-9-]*", e) for e in entities)
+        and len(set(entities)) == len(entities)):
+    sys.exit(f"{path} lists entities as {entities!r}, not as distinct lower-case names")
+print("\n".join(entities))'
+```
+
+This applies the same rules registration does, so a name it prints is one registration accepts.
+
+- **It prints `default` alone,** because the file or its `entities` key is absent, or the install
+  lists only `default`. Use `default` and ask nothing.
+- **It prints one other name.** Use that name and ask nothing.
+- **It prints more than one name.** Ask the person which of them the crew belongs to, listing them
+  exactly as printed, and use their answer only if it is one of those names, typed exactly. Never
+  invent an entity, and never pick one for them.
+- **It exits non-zero with a message.** The install's record is unreadable or its `entities` list
+  is malformed. Stop, and tell the person what it printed. Registration refuses on the same file,
+  so retrying will not help, and fixing the file is theirs to do.
+
+Then register, passing that name:
+
+```bash
+agentctl crew register '<id>' --display '<displayName>' --entity '<entity>'
+```
+
+Add `--home-dir` when the crew's directory is not `$(builder-root)/<id>`. Without it, the row
+records the crew's home as `<root>/<id>`, which is wrong for any other directory. Pass the directory
+relative to the builder root, written with the literal word `<root>`, never the absolute
+`<workingDirectory>`: a crew at `$(builder-root)/shop/shop-mobile` takes
+`--home-dir '<root>/shop/shop-mobile'`. `register` accepts an absolute path, but the registry then
+refuses the row ("must start with '<root>/' or '~/'") and `agentctl crew doctor` fails on it. The
+single quotes keep the shell from reading `<` as a redirect.
+
+**Single-quote the display name and the directory, as above.** Both are free text from the person,
+and inside double quotes the shell would still act on a `$`, a backtick or a `"` in them. Inside
+single quotes it acts on nothing. Write a single quote that is part of the value as `'\''`, so
+`Bob's Shop` becomes `'Bob'\''s Shop'`.
+
+It prints the row it wrote and exits `0`. `agentctl crew register` sends the row to the Library
+directly, which records it in its own table, so the crew can file at once, with no restart. **It
+may also print a note that a running Library will not accept the crew's product until it
+restarts. Do not restart anything for it.** The note is out of date: the Library already holds the
+new row, since registration reached it directly rather than through a file it would otherwise have
+to notice changed.
+
+It also refuses an id with an `_` or a leading digit, which the rule under "Before you start" already excludes. That refusal is about the id's form, not another crew.
+
+**It refuses, exits `1` and writes nothing when the id is already claimed** as another crew's slug,
+alias or repository name, and the refusal names that crew. Do not register under a different name to
+get past it, and there is no registry file to edit by hand. Choose a new `id` with the person,
+remove what you made for this one, and start again from the top. Remove the session by the id
+you captured, which is exact where a name is not:
+
+```bash
+tmux kill-session -t '<the $N captured above>'
+rm ~/.config/convivy/deck/crews.d/<id>.json
+```
+
+Leave the directory for the person to remove, since they may have put something in it.
+
+## Mint the crew's ops credential pair
+
+**A crew with no ops credential has no work-queue tools.** `bin/mcp-ops-server` refuses every call
+unless it is given a readable file naming its crew, and nothing mints that file until this step.
+Run it now that the crew is registered, so its first session already has it:
+
+```bash
+mint-crew-ops-credentials
+```
+
+It is idempotent: it mints the pair this crew is missing and leaves every other crew's pair, and
+anything already minted, alone. It exits `0` even when there is nothing to do. If it exits `1`, it
+has already named which credential failed and, when the cause is a stale store entry with no file,
+the exact command to recover it; route that to the Library rather than guessing.
+
+**On an install where the Library runs as its own account** (`sudo bin/provision-accounts --shape
+two` or `--shape three`), this fails instead with the database not existing or not opening — this
+session cannot open it, because it belongs to a different account. That is not something to retry
+or route to the Library: tell the person running the install to run, as root, the command
+`installing.md`'s "A crew registered after the install" section names — `deliver-library-credentials`,
+from the root-owned tree `install-privileged` extracted. It mints this crew's pair as the Library's
+own account, where this session cannot, and delivers it to `agents` in the same step. Confirm once
+they have by checking the pair directly, never by running `mint-crew-ops-credentials` again — its
+`main()` reads the Library's own database before it looks at any file, so it refuses again for the
+same reason it did the first time:
+
+```bash
+test -s ~/.orient-control/ops-co-<crew>-token && echo present || echo missing
+```
+
+**A newly registered crew also has no read scope yet, and reads no documents from the Library
+until it does.** `bin/seed-read-scopes` gives every registered crew that has none a default one:
+the whole corpus for `library`, `steward` and `bosun`, or the crew's own
+project plus `platform`, `engineering-practice` and `knowledge` for every other crew. On an
+install where the Library runs as its own account, the same `deliver-library-credentials` run
+named above also runs it, so there is nothing else to do. **On the single-account shape**, tell
+the person running the install to run it themselves, as the operator, never as root, from their
+own checkout:
+
+```bash
+python3 ~/src/shipwright/bin/seed-read-scopes --shape single
+```
+
+Either way, the operator can give the crew a wider scope at any time. On an install where the
+Library runs as its own account, as root: `sudo "$(command -v agentctl)" crew-scope '<id>'
+--projects a,b` (`"$(command -v agentctl)"`, never a bare `agentctl`, because `sudo` resets `PATH`
+to a list that never includes where it is actually linked). On the single-account shape,
+`python3 ~/src/shipwright/bin/seed-read-scopes --shape single --set '<id>' --projects a,b`, as the
+operator. On that shape a scope is a default and does not keep one crew's documents from another.
 
 ## Register the crew's agent prefix with the Bosun, or the crew is not done
 
@@ -328,23 +464,23 @@ again, and run the doctor after it.
 **A site owned by `this crew` is yours to fix.** It is the crew's own directory, and it reads
 `MISSING` for one of two reasons, which the line's detail tells apart:
 
-- **No agents** (`no …/.claude/agents/*.md`): the individuation step above did not take.
+- **No agents** (`no …/.claude/agents/*.md`): the individuation step above did not take, whether it
+  was skipped or the crew's own profile had not been served yet when it ran.
 - **Agents from another profile** (`the active profile is X, not the Y this check resolved`): the
-  directory was individuated from one profile, and `knowledge-ctx` now resolves a different one for
-  it, as when the crew gains its own profile after starting on the default.
+  directory was individuated before a later revision to the crew's own profile, and `knowledge-ctx`
+  now resolves the revised one.
 
 Both are fixed the same way, by individuating again, and `knowledge-ctx` refuses while the crew's
 session is running in the directory. That session belongs to the person, so do not stop it and do
 not pass `--force-anyway`. Ask them to exit it with `/exit` in `tmux attach -t <id>`, which leaves the
-pane at a shell. Then choose the profile the way the individuation step did, from what
-`knowledge-ctx list` prints in the crew's directory: `daytime` if it names it, otherwise `default`.
-List again rather than reusing your earlier choice, because a crew that gained its own profile since
-it started now lists `daytime`, and `knowledge-ctx use default` then refuses with `profile not found`.
-Individuate, and run the doctor again:
+pane at a shell. Then run `knowledge-ctx list` in the crew's directory and confirm it names
+`daytime` — if it still exits 42, the crew's own profile has not been served yet, and individuating
+will not fix this site; route that to the Library instead. Once it names `daytime`, individuate and
+run the doctor again:
 
 ```bash
 cd "<workingDirectory>" && knowledge-ctx list
-cd "<workingDirectory>" && knowledge-ctx use <daytime or default> --force
+cd "<workingDirectory>" && knowledge-ctx use daytime --force
 ```
 
 Run these commands and no others, and take nothing in them from a doctor line. A doctor line carries text

@@ -1,0 +1,2810 @@
+#!/usr/bin/env python3
+"""migrate-library-account — move an existing install's Library to its own account.
+
+    sudo bin/migrate-library-account --shape two|three               migrate what is pending
+    sudo bin/migrate-library-account --shape two|three --dry-run      say what would happen, change nothing
+    sudo bin/migrate-library-account --shape two|three --check       report only; 1 if migration is pending
+    sudo bin/migrate-library-account --shape two|three --status      the same report, changing nothing
+
+**THE PROBLEM THIS CLOSES.** An install from before company decision 0025
+point 5 ran the Library's three jobs (`com.convivy.library`, its cold-tier
+and its cert-expiry-check) as `agents`, with the Library's database,
+vectors, blobs, log and minted `.orient-control` credentials sitting under
+`agents`' own home. On the two- and three-account shapes this release's
+`jobs/library.toml` declares `account = "library"` instead, so running
+`bin/stand-up-backend --shape two|three` again would render and start a
+Library unit pointed at an empty home, leaving the real data stranded and
+unreadable under `agents`. This step closes that gap as part of the same
+run, before `hand-library-inputs` and `place-library` carry anything else to
+the Library's new account.
+
+**WHAT IT DOES, IN ORDER.** Nothing runs when `{agents' home}/.local/state/library`
+does not exist — a fresh install, or an install already migrated, changes
+nothing. Otherwise: it stops the three Library units wherever they are
+currently loaded; takes out of the supervisor whichever of those units'
+definitions still runs as `agents` or out of `agents`' own deploy path
+(see below); creates the Library's own account if it is not there yet, by
+calling `bin/provision-accounts` for this shape, never duplicating what
+that command already does; copies every credential the Library minted under
+`agents`' own `~/.orient-control` into the Library account's own, and the
+whole `{state}/library` directory and its sibling `library.log` into a
+staging area under the Library account's own state directory; verifies the
+copy, by comparing every file's size and the Library database's own table
+row counts against the originals; and only once that verification passes,
+promotes the staging area into place, removes the originals from `agents`'
+own home, and removes `agents`' now-unused `~/.local/deploy/library`. The
+three units are left stopped, with no definition left for them at all where
+one named `agents`: `bin/stand-up-backend`'s own `supervise` step, right
+after this one in its pipeline, renders and starts them fresh, against the
+Library account's own home.
+
+**IT ALSO CLEARS THE OLD UNIT DEFINITIONS LEFT IN THE SUPERVISOR.** A Debian
+12 upgrade rehearsal on 2026-11-15 found moving the state alone leaves the
+Library's system units, `com.convivy.library`, `com.convivy.library.cold-tier`
+and their timers under `/etc/systemd/system` on Linux, or the matching
+launchd daemons in `/Library/LaunchDaemons` on macOS, still naming
+`User=agents`/`UserName=agents` or `agents`' own `~/.local/deploy/library`,
+written there by the old install. `supervise`'s own `install-jobs` step
+keeps no record of a root-owned unit on this shape, so it read that live,
+unrecognised unit as a hand edit and skipped it, leaving the Library
+started as `agents` against a home the state had already left: a `CHDIR`
+failure. This step disables (`systemctl disable --now`) or boots out
+(`launchctl bootout`) each such unit, then removes its file, before
+anything else about this run can succeed. A unit already naming the
+Library account, written by a previous, successful run of this tool or by
+a fresh install that never ran as `agents`, is left running and in place,
+so a rerun after success changes nothing. It keeps a byte-identical copy of
+each one it removes, and its rollback writes every one back and restarts
+the units, exactly as it already does for the state.
+
+**THE COPY NEVER FOLLOWS A SYMLINK, AND REFUSES ANY SPECIAL FILE.** `agents`
+owns the source tree, and every directory and file in it is opened with
+`O_NOFOLLOW` from the descriptor of the one above it, never by a path a
+symlink could redirect. A symlink or anything that is neither a plain file
+nor a plain directory anywhere in the tree refuses the whole run before
+anything is removed.
+
+**ROLLBACK.** A failure any time before the originals under `agents` are
+removed stops the run, deletes whatever was written under the Library
+account's own home, writes back any unit definition this run removed,
+restarts the units this stopped, and says so. Nothing under `agents` is
+ever removed until the copy under the Library account is verified complete.
+
+**ONLY ON THE SHAPES WHERE THE LIBRARY HAS ITS OWN ACCOUNT.** `bin/stand-up-backend`
+runs this only for `--shape two` and `--shape three` (`LIBRARY_SHAPES`); the
+single-account shape runs the Library as the operator and never calls this
+at all.
+
+**THE OPERATOR-RUN INSTALL.** The move above assumes the Library already ran
+as `agents`. A machine whose Library instead runs as the operator — a
+LaunchAgent in the operator's own GUI domain, its store reached through a
+symlink, its `LIBRARY_API_TOKENS` pointed at a path outside its own store —
+needs a different move, onto the same `_library`/`library` account, but
+this tool never installs a daemon for it: `bin/stand-up-backend`'s own
+`hand-library-inputs`, `place-library` and `supervise` steps do that, right
+after this one in its pipeline, exactly as they do for a fresh install.
+This step's own job ends once the account holds the moved store and
+credentials, with the operator's own LaunchAgents booted out and left down:
+
+    sudo bin/migrate-library-account --shape two|three --from-operator <account> \
+        [--from-store <path>] [--api-tokens-file <path>] [--depository-volume <path>]
+    sudo bin/migrate-library-account --shape two|three --rollback --from-operator <account>
+
+`--from-operator` names the account the Library runs as today — the real
+operator, never `agents`, which the move above already owns. `--from-store`
+defaults to `{that account's home}/.local/state/library`; a store reached
+through a symlink is resolved exactly once, with the resolved path logged,
+and any symlink found inside the resolved tree still refuses the whole
+copy, the same as `copy_tree` already refuses one anywhere under `agents`'
+own state. **The store moves whole**: every file in it, kept at its own
+mode and carrying its own extended attributes (`depository.key`'s included)
+rather than forced private, with each `.db` file checkpointed first so a
+`-wal` file's own unflushed contents are not lost in a plain byte copy. The
+copy is verified by comparing row counts for every table in every SQLite
+database found under the store, not just `library.db` and `cold.db`.
+`--api-tokens-file` names the file the operator's own plist points
+`LIBRARY_API_TOKENS` at, outside the store — never the store's own stale
+`api-tokens.json`, which this overwrites; the file named by the old plist is
+copied into the new account's own store, and the new daemon's own
+`LIBRARY_API_TOKENS` is pointed at the copy. `--depository-volume` is
+hard-refused unless it is already a mounted local volume; this never mounts
+one itself, and a network share cannot be handed over by changing its owner. Every check that can refuse this way — the depository volume's
+own, included — runs before the first byte of the store is touched, so a
+refusal at that point is still true that nothing was migrated.
+
+**THE OPERATOR'S OWN LAUNCHAGENTS ARE STOPPED BEFORE THE STORE IS EVEN
+READ.** Before `checkpoint_databases` or the tree copy opens the store at
+all, every LaunchAgent this run is about to replace — the Library's own job
+and every one of its scheduled jobs, found by their shared label prefix —
+is booted out of the operator's own GUI domain, and each is confirmed
+gone — not just asked to stop — before anything under the store is read:
+otherwise the still-running old Library can keep writing to it for the
+whole length of the checkpoint and the copy, and whatever it writes in that
+window is silently lost the moment the cutover finishes. Nothing under the
+operator's own account is removed to do this: every plist stays exactly
+where it is, so these same LaunchAgents can be bootstrapped again. A
+failure at any later step — the credential copy, the tree copy, the
+row-count verification, the depository handoff, or the Individuator
+admission — bootstraps every one of them that was actually loaded again
+from those unchanged plists (never one present on disk but off by
+default, such as a depository job), so the old Library is serving again
+as it was before this run touched anything. Once this step finishes
+without error, the operator's
+own LaunchAgents stay down for good: `hand-library-inputs`, `place-library`
+and `supervise`, right after this step in `stand-up-backend`'s own
+pipeline, are what start the Library again, against the account this
+moved its store to. If that start fails — `supervise`'s own `knowledge-index`
+step fails this way, with the Library's own log, when the Library never
+answers — the operator undoes the whole step with `--rollback`: the old
+store is changed by nothing but the checkpoint above, which only folds its
+own `-wal` file into the database it already belongs to, so the rollback
+needs nothing else from the failed run.
+
+**CREDENTIALS CROSS TOO, THE SAME WAY THE AGENTS-TO-SHAPE MOVE ABOVE
+CARRIES THEM.** Every file the Library minted under the operator's own
+`~/.orient-control` is copied into the new account's own, by name, the same
+`copy_credentials` the move above uses. Some of what the store's own token
+files already name, though, has no file under `~/.orient-control` to copy —
+an older install minted it somewhere this never looked, or the file was
+lost without the entry going with it. For the handful of names
+`jobs/library.toml`'s own `prepare` mints (recorded in
+`KNOWN_CREDENTIAL_RECOVERY` below, read from that file's own comments
+rather than guessed), a still-missing file is written from the token
+store's own entry — never minted again, since the store already holds it —
+and refused, before anything else is touched, when that entry was minted
+`--hashed` and so carries no plain token to write. Once a name's file is in
+place, a `-granted` marker is written too, empty, whenever that name's
+entry already carries the grant the marker stands for: `jobs/library.toml`'s
+own `prepare` would otherwise find the marker missing and run its own
+replace-with-grant step on the Library's first start, rotating a credential
+that already works.
+
+**THE LIBRARY IS ALSO ADMITTED TO THE ROOT INDIVIDUATOR, SO IT CAN MINT ITS
+OWN TOKENS.** Once the Library account exists and the store is promoted,
+this admits it to the root Individuator's own `config.json`, appending
+`{"uid": <the Library account's uid>, "account": "_library"}` to
+`admitted_accounts` and restarting the daemon so it reloads that list — the
+admission `_library` needs to mint its own per-repository GitHub read token
+through the Individuator. Idempotent on a rerun that already admitted it,
+and refused, changing nothing, on a conflicting uid or account name, on a
+config file that still needs `install-individuator` run first, or on one
+not owned by root. The Individuator is macOS-only today, so this is a
+no-op, logged as such, on Linux. A failure later in the same run restores
+the config's own original bytes and restarts the daemon again, exactly as
+this wrote it.
+
+Unlike the agents-to-shape move above, **nothing under the operator's own
+account is ever removed**, with one exception: a retired credential file
+(`RETIRED_CREDENTIAL_NAMES`) that nothing reads any more is removed once the
+move completes, so it is not left behind in the old account. The old store
+and the old LaunchAgents' own
+property lists are left exactly where they are, on purpose, so
+`--rollback` can always undo the cutover — bootstrapping the operator's old
+LaunchAgents again — by discovering what is still on disk, even from a
+fresh process that did not run the original migration. A failure once the
+store has already been promoted into the Library account's own home moves
+it aside to a timestamped name, rather than deleting it — the source store
+is never touched by the copy, so the old Library stays whole either way,
+and this can be run again without cleaning anything up by hand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import plistlib
+import pwd
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from xml.parsers.expat import ExpatError
+
+PROG = "migrate-library-account"
+REPO = Path(__file__).resolve().parent.parent
+
+sys.path.insert(0, str(REPO / "bin"))
+import account_entities as ae  # noqa: E402
+import individuator_admission as ia  # noqa: E402
+
+# **ON `--shape three` WITH MORE THAN ONE ENTITY, `main()` REBINDS THIS TO THE
+# FIRST ENTITY'S OWN NAME** (`account_entities.account_pairs`'s order), never
+# the bare `agents` unless there is exactly one entity, when it is that bare
+# name itself. `--shape two` predates per-entity naming and never rebinds it
+# (`bin/stand-up-backend`'s own `two_shape_lacks` states the same rule). The
+# Library is a shared, machine-wide account, so its migration always moves
+# the first entity's own copy, until a later pull request moves this to a
+# shared account of its own.
+AGENTS = "agents"
+# Duplicated from `bin/provision-accounts`' own `LIBRARY_ACCOUNT_NAMES`
+# rather than imported, the same way `bin/hand-library-inputs` and
+# `bin/deliver-library-credentials` already duplicate it.
+LIBRARY_ACCOUNT_NAMES = {"macos": "_library", "linux": "library"}
+
+SUDO = "/usr/bin/sudo"
+# The same interpreters `bin/stand-up-backend`'s own `ROOT_INTERPRETERS` names,
+# for the root-owned copies of `provision-accounts` and `install-jobs` this
+# runs beside.
+ROOT_INTERPRETERS = {"darwin": "/opt/homebrew/bin/python3.11", "linux": "/usr/bin/python3"}
+
+
+def root_interpreter(platform: str) -> str:
+    """Root's interpreter for this file's own "macos"/"linux" `platform`
+    strings. `ROOT_INTERPRETERS` is keyed by `sys.platform`'s spelling
+    ("darwin"/"linux") so that it stays equal to `bin/stand-up-backend`'s
+    table, which its tests compare; indexing it with "macos" raised
+    KeyError on a Mac."""
+    return ROOT_INTERPRETERS["darwin" if platform == "macos" else "linux"]
+PRIVILEGED_PREFIX = Path("/opt/builder")
+
+# The six Library units `jobs/library.toml`, `jobs/library-cold-tier.toml`,
+# `jobs/library-cert-expiry-check.toml`, `jobs/library-depository.toml`,
+# `jobs/library-depository-check.toml` and `jobs/library-discard-sweep.toml`
+# declare.
+LIBRARY_UNIT_LABELS = (
+    "com.convivy.library",
+    "com.convivy.library.cold-tier",
+    "com.convivy.library.cert-expiry-check",
+    "com.convivy.library.depository",
+    "com.convivy.library.depository-check",
+    "com.convivy.library.discard-sweep",
+)
+# Which of the six schedules a recurring run, and so gets a sibling `.timer`
+# on Linux (see `tools/jobs/render_systemd.needs_timer`): `jobs/library.toml`
+# runs continuously and has none; every other one declares `[schedule]`.
+# Duplicated here rather than read from the declaration, the same way this
+# file already duplicates every other constant it needs rather than
+# importing `tools/jobs`.
+LIBRARY_UNITS_WITH_TIMER = frozenset({
+    "com.convivy.library.cold-tier", "com.convivy.library.cert-expiry-check",
+    "com.convivy.library.depository", "com.convivy.library.depository-check",
+    "com.convivy.library.discard-sweep",
+})
+SYSTEMD_SYSTEM_DIR = "/etc/systemd/system"
+LAUNCHD_SYSTEM_DIR = "/Library/LaunchDaemons"
+
+# Every LaunchAgent (or, on a future Linux equivalent, systemd --user unit)
+# an operator-run install left in the operator's own GUI domain for the
+# Library — its own job and its six scheduled jobs (deploy-watch, cold-tier,
+# cert-expiry-check, depository, depository-check, discard-sweep) — shares
+# this label prefix, so they are found by that rather than by six more
+# names hardcoded here.
+OPERATOR_LAUNCHAGENT_PREFIX = "com.convivy.library"
+
+STATE_REL = Path(".local", "state")
+LIBRARY_STATE_NAME = "library"
+LIBRARY_LOG_NAME = "library.log"
+ORIENT_CONTROL = ".orient-control"
+DEPLOY_LIBRARY_REL = Path(".local", "deploy", "library")
+
+# Where the Library's own token stores sit, relative to its store's own
+# root — `jobs/library.toml`'s own `LIBRARY_API_TOKENS`/`LIBRARY_CLIENT_TOKENS`,
+# duplicated here the same way every other path in this file is.
+TOKEN_STORE_FILES = {"agents": "api-tokens.json", "clients": "client-tokens.json"}
+
+# Every name `jobs/library.toml`'s own `prepare` and `account-prepare` mint
+# that an operator-run install's token stores can already hold an entry
+# for, with no file under `~/.orient-control` (or, for `bosun`, under the
+# store's own root) left to carry it — read from that file's own comments
+# rather than guessed. Each entry is `(the token-store file this name's
+# mint uses, the name itself, where the credential file belongs — "home"
+# for `~/.orient-control`, "store" for the store's own root — the file's own
+# path relative to that root, and, for the two names whose grant
+# `jobs/library.toml`'s own `prepare` replaces in later under its own
+# marker, that grant and the marker's own path, or `None` for a name with
+# no such marker)`. See `recover_missing_credentials` below.
+KNOWN_CREDENTIAL_RECOVERY = (
+    ("agents", "orient", "home", Path(".orient-control", "library-token"),
+     "registry.read", Path(".orient-control", "library-token-registry-read-granted")),
+    ("clients", "orient", "home", Path(".orient-control", "library-client-token"),
+     "signal.post_draft", Path(".orient-control", "library-client-token-post-draft-granted")),
+    ("agents", "agent-platform", "home", Path(".orient-control", "agent-platform-token"), None, None),
+    ("agents", "reference-sync", "home", Path(".orient-control", "reference-sync-token"), None, None),
+    ("clients", "deck", "home", Path(".orient-control", "deck-library-token"), None, None),
+    ("clients", "bosun", "store", Path("bosun-client-token"), None, None),
+)
+
+# Where the root Individuator daemon reads its own admission list from, and
+# `launchctl kickstart -k`'s own target for it — `individuator_admission`'s
+# own constants, aliased here since this file's own callers and tests still
+# name them at this module's top level. A test overrides either seam by
+# passing `path` to `admit_library_to_individuator`/`write_individuator_config`
+# directly.
+INDIVIDUATOR_CONFIG_PATH = ia.INDIVIDUATOR_CONFIG_PATH
+INDIVIDUATOR_LAUNCHD_TARGET = ia.INDIVIDUATOR_LAUNCHD_TARGET
+
+# Every file name `jobs/library.toml`'s own `prepare` mints directly under
+# `{home}/.orient-control`, duplicated from that file's own paths rather than
+# parsed out of it.
+# A credential earlier installs minted under `.orient-control` that nothing
+# reads any more. `ops-mcp-token` is never carried to the Library account and
+# is removed from the old account once the move succeeds, even though
+# `CREW_OPS_RE` below matches its shape.
+RETIRED_CREDENTIAL_NAMES = frozenset({
+    "ops-mcp-token",
+})
+LIBRARY_CREDENTIAL_NAMES = frozenset({
+    "library-token",
+    "library-token-registry-read-granted",
+    "library-client-token",
+    "library-client-token-post-draft-granted",
+    "capture-token",
+    "kb-person-save-token",
+    "builder-backup-signal-token",
+    "agent-platform-token",
+    "deck-library-token",
+    "agent-platform-registry-reader-token",
+    "agent-platform-registry-writer-token",
+    "review-launch-record-writer-token",
+})
+# `mint-crew-ops-credentials`' own per-crew ops-pair names, duplicated from
+# `bin/deliver-library-credentials`' own `CREW_OPS_RE`.
+CREW_OPS_RE = re.compile(r"^ops-(?:co-)?[a-z][a-z0-9-]{0,63}-token$")
+
+# A row count is run in a child dropped to the database's own owner (never
+# by root, straight against a file `agents` or the Library still shapes),
+# bounded by this deadline so an owner who makes a base table enormous
+# cannot make root's `COUNT(*)` run unbounded. Checked by SQLite's own
+# progress handler every `ROW_COUNT_PROGRESS_STEPS` VM instructions, not by
+# `sqlite3.connect`'s `timeout=`, which only bounds the lock wait.
+ROW_COUNT_DEADLINE_SECONDS = 180
+ROW_COUNT_PROGRESS_STEPS = 1000
+
+DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE_OPEN = os.O_RDONLY | os.O_NOFOLLOW
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+# Where `migrate_to_daemon` records what `--rollback` needs to give back
+# later, from a fresh process: the depository volume's former owner, group
+# and mode, and the names of every credential file it carried into the
+# Library account's own `.orient-control`. Root-owned, under the same
+# root-owned prefix a privileged install already keeps its own records in
+# (`install-jobs`' own `--record`, `bin/stand-up-backend`'s own
+# `migration.json`) — the Library account must never be able to rewrite
+# what its own rollback will give back.
+FROM_OPERATOR_RECORD = PRIVILEGED_PREFIX / "var" / "migrate-library-account-from-operator.json"
+
+# The registry-scope credential's own root-owned directory and file,
+# duplicated from `bin/seed-read-scopes`'s SCOPE_TOKEN_DIR / SCOPE_TOKEN_NAME
+# the same way `bin/uninstall-builder` duplicates them. On an operator-run
+# single-account install the scope token lives in the operator's own
+# `~/.orient-control`, never here: only the move's own `read-scope` step
+# creates this file, and `--rollback` archives it away so a second move
+# mints one the Library's fresh store actually holds.
+READ_SCOPE_DIR = Path("/var/db/convivy")
+READ_SCOPE_TOKEN_NAME = "registry-scope-token"
+
+
+Refused = ia.Refused
+
+
+# --- accounts, duplicated from bin/deliver-library-credentials ---------------
+
+
+def library_account_name(platform: str | None = None) -> str:
+    platform = platform or ("macos" if sys.platform == "darwin" else "linux")
+    return LIBRARY_ACCOUNT_NAMES[platform]
+
+
+def account_home(name: str) -> str | None:
+    try:
+        return pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return None
+
+
+def account_ids(name: str) -> tuple[int, int] | None:
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    return entry.pw_uid, entry.pw_gid
+
+
+def owned_by(path: str, uid: int) -> bool:
+    """Whether `path` exists, is a real directory and is owned by `uid`.
+
+    Never follows a symlink: a symlink at an account's home would otherwise
+    read or write through it to wherever it points.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True  # nothing there yet is not foreign; it just does not exist
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    return info.st_uid == uid
+
+
+def is_known_credential(name: str) -> bool:
+    """Whether `name` is a file the Library mints under `.orient-control`
+    that this move carries. A retired name (`RETIRED_CREDENTIAL_NAMES`)
+    answers False even where `CREW_OPS_RE` matches its shape, so it is never
+    copied across and never treated as a crew's own credential."""
+    if name in RETIRED_CREDENTIAL_NAMES:
+        return False
+    return name in LIBRARY_CREDENTIAL_NAMES or bool(CREW_OPS_RE.match(name))
+
+
+def mkdir_owned(path: Path, uid: int, gid: int) -> None:
+    """Create `path` and every missing ancestor below one that already
+    exists, each private (`0700`) and owned by `(uid, gid)`.
+
+    Called only under the Library account's own home, already confirmed
+    owned by that account. `Path.mkdir(parents=True)` alone would leave a
+    freshly created intermediate (`.local`, then `.local/state`) owned by
+    root, since this process runs as root throughout — reachable by no
+    other account only because the home directory above it is already
+    private, not because these directories are themselves right.
+    """
+    if path.exists():
+        return
+    mkdir_owned(path.parent, uid, gid)
+    os.mkdir(path, 0o700)
+    os.chown(path, uid, gid)
+
+
+# --- forking and dropping privileges, duplicated from bin/hand-library-inputs --
+
+
+def _drop_privileges(uid: int, gid: int) -> None:
+    """Become `(uid, gid)` in THIS process, with no supplementary groups
+    carried over. Called only in a child that is about to do nothing else
+    but read a file that account owns."""
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def run_as_account(uid: int, gid: int, action, *, drop=None):
+    """Run `action()` — a zero-argument callable returning a JSON-able
+    value — in a child that has dropped to `(uid, gid)` first, and return
+    what it returns, or raise `Refused` with what it raised.
+
+    So that root itself never opens a file only `(uid, gid)` is trusted to
+    shape — the same boundary `bin/hand-library-inputs` and
+    `bin/deliver-library-credentials` already hold for everything they
+    read out of either account's home, with their own copies of this
+    function. `drop` is injected so a test that cannot become another
+    account can stub it; left `None`, it resolves to this module's own
+    `_drop_privileges` dynamically (a plain global lookup, not a bound
+    default), so a test that monkeypatches that name directly reaches
+    every caller that did not pass `drop=` explicitly, the same way those
+    two modules' own tests already do.
+    """
+    if drop is None:
+        drop = _drop_privileges
+    read_fd, write_fd = os.pipe()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        try:
+            drop(uid, gid)
+            result = action()
+            payload = json.dumps({"ok": True, "result": result}).encode("utf-8")
+        except BaseException as exc:
+            payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                out.write(len(payload).to_bytes(8, "big"))
+                out.write(payload)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as inp:
+        header = inp.read(8)
+        size = int.from_bytes(header, "big") if header else 0
+        data = inp.read(size) if size else b""
+    os.waitpid(pid, 0)
+    decoded = json.loads(data.decode("utf-8")) if data else {"ok": False, "error": "the child reported nothing"}
+    if not decoded.get("ok"):
+        raise Refused(decoded.get("error") or "the child failed silently")
+    return decoded.get("result")
+
+
+# --- detection -----------------------------------------------------------------
+
+
+def agents_library_state(agents_home: Path) -> Path:
+    return agents_home / STATE_REL / LIBRARY_STATE_NAME
+
+
+def default_store_path(source_home: Path) -> Path:
+    """Where the Library's own store sits under `source_home` by
+    convention, absent an explicit `--from-store`. Same path
+    `agents_library_state` already names; kept as a separate name so the
+    generalized, `--from-account`-aware callers below never have to say
+    "agents" to mean "whichever account this is."""
+    return source_home / STATE_REL / LIBRARY_STATE_NAME
+
+
+def store_needs_migration(store: Path) -> bool:
+    """Whether `store` (already resolved — see `resolve_store_path`) holds
+    a real Library database.
+
+    **THE DATABASE, NOT THE DIRECTORY, MARKS A LIBRARY.** On a fresh install
+    the `place` step stages the projects seed in that same directory for
+    `hand-library-inputs` to copy. A Debian 12 rehearsal of a fresh
+    three-account install read that seed as an old Library and refused,
+    since `link` had not yet placed the `builder-root` a migration asks.
+    Only a Library that ran has `library.db`. `needs_migration` below is
+    this same check, against the one path it has always named directly,
+    never resolving a symlink there — a symlink at that exact path is a
+    foreign install's own choice, not this tool's to follow without being
+    told to by `--from-store`.
+    """
+    try:
+        info = os.lstat(store)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return False
+    try:
+        db = os.lstat(store / "library.db")
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(db.st_mode)
+
+
+def needs_migration(agents_home: Path) -> bool:
+    """Whether `agents` still holds the Library's own state directory.
+
+    True only for an install whose Library used to run as `agents`. A fresh
+    install, and an install already migrated (the source was removed once
+    the copy was verified), both answer False, so a rerun changes nothing.
+    """
+    return store_needs_migration(agents_library_state(agents_home))
+
+
+def resolve_store_path(path: Path, report=print) -> Path:
+    """`path`, resolved exactly once if `path` itself is a symlink, with
+    the resolved path logged through `report`. An operator-run install
+    reaches its real store this way; `path` is otherwise returned
+    unchanged, including when nothing is there yet.
+
+    Resolves only `path` itself, never anything found while copying its
+    contents: a symlink anywhere inside the resolved tree still refuses
+    the whole copy, in `copy_tree`, exactly as before.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISLNK(info.st_mode):
+        return path
+    target = Path(os.readlink(path))
+    resolved = (target if target.is_absolute() else (path.parent / target)).resolve()
+    report(f"{PROG}: {path} is a symlink to {resolved}; using the resolved path")
+    return resolved
+
+
+# --- accounts and units, called as subprocesses -------------------------------
+
+
+def ensure_library_account(shape: str, platform: str, run=subprocess.run) -> bool:
+    """Create the Library's own account for `shape`, if it is missing.
+
+    Returns whether it was created. Calls `bin/provision-accounts`, the same
+    copy this tool ships beside, rather than duplicating what it already
+    does to create a service account.
+    """
+    name = library_account_name(platform)
+    if account_home(name) is not None:
+        return False
+    tool = REPO / "bin" / "provision-accounts"
+    interpreter = root_interpreter(platform)
+    done = run([interpreter, str(tool), "--shape", shape],
+               capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Refused(
+            f"could not create the {name} account: provision-accounts --shape {shape} exited "
+            f"{done.returncode}: {(done.stderr or done.stdout).strip()}. Nothing was migrated.")
+    if account_home(name) is None:
+        raise Refused(
+            f"provision-accounts --shape {shape} ran but {name} still does not exist. "
+            f"Nothing was migrated.")
+    return True
+
+
+def agents_builder_root(agents_home: str, run=subprocess.run) -> str:
+    """The Builder root `agents` runs with, read by `agents` from its own
+    linked command — the same rule `bin/stand-up-backend`'s own
+    `agents_builder_root` holds: root never runs `builder-root` itself,
+    since another account could have placed it."""
+    link = f"{agents_home}/.local/bin/builder-root"
+    done = run([SUDO, "-u", AGENTS, "-H", link], capture_output=True, text=True, check=False)
+    root = (done.stdout or "").strip()
+    if done.returncode != 0 or not os.path.isabs(root) or "\n" in root:
+        raise Refused(
+            f"could not read the Builder root from {link} as {AGENTS}. The link step places "
+            f"that command, so it has to have run already. Nothing was migrated.")
+    return root
+
+
+def _install_jobs_argv(agents_home: str, root: str, platform: str) -> list[str]:
+    interpreter = root_interpreter(platform)
+    return [
+        interpreter, str(REPO / "bin" / "install-jobs"),
+        "--home", agents_home, "--root", root,
+        "--jobs", str(REPO / "jobs"),
+        "--log-dir", str(PRIVILEGED_PREFIX / "var" / "log"),
+    ]
+
+
+def _install_jobs_output(done) -> str:
+    """Both streams of an `install-jobs` run, each labelled, omitting
+    whichever is empty. `install-jobs` prints why a job failed (a start
+    that did not leave it running, a stop timeout) on stdout, while on
+    Linux systemd's own "Created symlink" lines go to stderr, so reporting
+    only one stream can drop the reason a step failed."""
+    labelled = [f"{label}: {text.strip()}" for label, text in
+                (("stdout", done.stdout or ""), ("stderr", done.stderr or "")) if text.strip()]
+    return "\n".join(labelled)
+
+
+def stop_library_units(agents_home: str, root: str, platform: str, run=subprocess.run) -> None:
+    """Stop the three Library units wherever they are currently loaded.
+
+    Idempotent: a unit that is not running is reported and counts as stopped.
+    """
+    argv = _install_jobs_argv(agents_home, root, platform) + ["--stop", *LIBRARY_UNIT_LABELS]
+    done = run(argv, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Refused(
+            f"could not stop the Library's units before moving its data: install-jobs --stop "
+            f"exited {done.returncode}: {_install_jobs_output(done)}. Nothing was migrated.")
+
+
+def start_library_units(agents_home: str, root: str, platform: str, run=subprocess.run) -> str | None:
+    """Restart the three Library units, for rollback. Never raises: a
+    rollback that cannot restart them is still reported, but the
+    `Refused` that triggered it must reach the operator, not be replaced
+    by a second one.
+
+    Always asked for all three, even when `stop_library_units` failed
+    partway and may have left one or two of them still running:
+    `install-jobs --start` is already safe to run against a unit that was
+    never stopped — it (re)activates whatever is named, which is a no-op
+    on an already-active unit on Linux and a clean restart of one on
+    macOS (see that command's own comment on `--activate`), never an
+    error for being asked to start something not actually down.
+    """
+    argv = _install_jobs_argv(agents_home, root, platform) + ["--start", *LIBRARY_UNIT_LABELS]
+    try:
+        done = run(argv, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return str(exc)
+    if done.returncode != 0:
+        return f"install-jobs --start exited {done.returncode}: {_install_jobs_output(done)}"
+    return None
+
+
+# --- the units an old install left running as agents --------------------------
+
+
+def unit_paths(label: str, platform: str, system_dir: str) -> list[Path]:
+    """Every file `label`'s unit occupies in `system_dir`: on macOS, its one
+    property list; on Linux, its `.service` and, for a label that schedules
+    a recurring run, its sibling `.timer`."""
+    if platform == "macos":
+        return [Path(system_dir) / f"{label}.plist"]
+    paths = [Path(system_dir) / f"{label}.service"]
+    if label in LIBRARY_UNITS_WITH_TIMER:
+        paths.append(Path(system_dir) / f"{label}.timer")
+    return paths
+
+
+def unit_names_agents(data: bytes, platform: str, agents_home: Path) -> bool:
+    """Whether a unit's own `.service` or `.plist` bytes still run it as
+    `agents` or out of `agents`' own deploy path, rather than the Library's
+    own account — exactly what an install from before company decision 0025
+    point 5 wrote, and exactly what the 2026-11-15 Debian 12 upgrade
+    rehearsal found still on disk after the state itself had already moved.
+    A unit a previous, successful run of this tool (or a fresh install that
+    never ran as `agents` at all) already wrote for the Library account
+    names neither and answers False.
+    """
+    deploy = str(agents_home / DEPLOY_LIBRARY_REL)
+    if platform == "macos":
+        plist = plistlib.loads(data)
+        return plist.get("UserName") == AGENTS or str(plist.get("WorkingDirectory", "")).startswith(deploy)
+    for line in data.decode("utf-8", "replace").splitlines():
+        stripped = line.strip()
+        if stripped == f"User={AGENTS}" or stripped.startswith(f"WorkingDirectory={deploy}"):
+            return True
+    return False
+
+
+def remove_agents_units(agents_home: Path, platform: str, system_dir: str,
+                         removed: dict[Path, bytes], run=subprocess.run) -> None:
+    """Take out of the supervisor every one of the Library's three units
+    that still names `agents` or its deploy path: disabled
+    (`systemctl disable --now`) or booted out (`launchctl bootout`) first,
+    then removed, the same stop-then-remove order `bin/uninstall-builder`
+    already uses for a system-scope job. A unit already naming the Library
+    account — written by a previous, successful run of this tool, or by a
+    fresh install that never ran as `agents` — is left running and in
+    place, untouched, so a rerun after success changes nothing.
+
+    `supervise`, right after this step in `stand-up-backend`'s own
+    pipeline, renders and starts the Library account's own units fresh;
+    this only has to clear whatever stale definition would otherwise make
+    it find a live unit that "differs from its declaration and from what
+    this installer last wrote there" and skip it (the defect this closes).
+
+    Every file this removes is read whole into `removed`, keyed by its own
+    path, before it is deleted, so a caller whose run fails later can write
+    each one back byte for byte without re-deriving its contents.
+    """
+    for label in LIBRARY_UNIT_LABELS:
+        paths = unit_paths(label, platform, system_dir)
+        try:
+            primary_data = paths[0].read_bytes()
+        except FileNotFoundError:
+            continue
+        if not unit_names_agents(primary_data, platform, agents_home):
+            continue
+        if platform == "macos":
+            run(["launchctl", "bootout", f"system/{label}"], capture_output=True, check=False)
+        else:
+            for path in paths:
+                run(["systemctl", "disable", "--now", path.name], capture_output=True, check=False)
+        removed[paths[0]] = primary_data
+        paths[0].unlink()
+        for path in paths[1:]:
+            try:
+                removed[path] = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            path.unlink()
+    if platform == "linux" and removed and shutil.which("systemctl"):
+        run(["systemctl", "daemon-reload"], capture_output=True, check=False)
+
+
+def restore_agents_units(removed: dict[Path, bytes]) -> None:
+    """Write every unit `remove_agents_units` removed back to its original
+    path, byte for byte.
+
+    The reload and restart that follow are the same `start_library_units`
+    call `rollback` already makes for the state: `install-jobs --start`
+    reloads the supervisor and re-enables each unit itself, against
+    whichever file is on disk, so this only has to put the original bytes
+    back before that call runs.
+    """
+    for path, data in removed.items():
+        path.write_bytes(data)
+
+
+# --- the symlink-safe tree copy -------------------------------------------------
+
+
+def _open_dir(parent_fd: int, name: str, shown: str) -> int:
+    try:
+        return os.open(name, DIR_OPEN, dir_fd=parent_fd)
+    except OSError as exc:
+        raise Refused(f"refusing {shown}: {exc.strerror}. Nothing was migrated.") from exc
+
+
+def _read_hashing(fin, fout=None, chunk_size: int = 1 << 20) -> tuple[int, str]:
+    """Read all of `fin` in chunks, optionally copying each chunk to
+    `fout` as it is read, and return the total byte count and hex SHA-256
+    digest of what was read."""
+    hasher = hashlib.sha256()
+    size = 0
+    while True:
+        chunk = fin.read(chunk_size)
+        if not chunk:
+            break
+        hasher.update(chunk)
+        if fout is not None:
+            fout.write(chunk)
+        size += len(chunk)
+    return size, hasher.hexdigest()
+
+
+# --- extended attributes, fd to fd, never by path ----------------------------
+#
+# Python's `os` module exposes `getxattr`/`setxattr`/`listxattr` only on
+# Linux; macOS has no such thing in `os`, so the same three calls are made
+# through `ctypes` there, directly against libc's own `f*xattr` family. Both
+# sides take the already-open fd `copy_tree` opened under its own `O_NOFOLLOW`
+# dir-relative call, never a path, so nothing here can be redirected by a
+# symlink swapped in after that open.
+
+if sys.platform == "darwin":
+    import ctypes
+    import ctypes.util
+
+    _LIBC = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    _LIBC.flistxattr.restype = ctypes.c_ssize_t
+    _LIBC.flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    _LIBC.fgetxattr.restype = ctypes.c_ssize_t
+    _LIBC.fgetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    _LIBC.fsetxattr.restype = ctypes.c_int
+    _LIBC.fsetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+
+    def _fd_xattr_names(fd: int) -> list[str]:
+        size = _LIBC.flistxattr(fd, None, 0, 0)
+        if size < 0:
+            raise OSError(ctypes.get_errno(), "flistxattr")
+        if size == 0:
+            return []
+        buf = ctypes.create_string_buffer(size)
+        got = _LIBC.flistxattr(fd, buf, size, 0)
+        if got < 0:
+            raise OSError(ctypes.get_errno(), "flistxattr")
+        return [part.decode("utf-8") for part in buf.raw[:got].split(b"\0") if part]
+
+    def _fd_xattr_get(fd: int, name: str) -> bytes:
+        name_b = name.encode("utf-8")
+        size = _LIBC.fgetxattr(fd, name_b, None, 0, 0, 0)
+        if size < 0:
+            raise OSError(ctypes.get_errno(), "fgetxattr")
+        buf = ctypes.create_string_buffer(size)
+        got = _LIBC.fgetxattr(fd, name_b, buf, size, 0, 0)
+        if got < 0:
+            raise OSError(ctypes.get_errno(), "fgetxattr")
+        return buf.raw[:got]
+
+    def _fd_xattr_set(fd: int, name: str, value: bytes) -> None:
+        if _LIBC.fsetxattr(fd, name.encode("utf-8"), value, len(value), 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "fsetxattr")
+else:
+    def _fd_xattr_names(fd: int) -> list[str]:
+        return os.listxattr(fd)
+
+    def _fd_xattr_get(fd: int, name: str) -> bytes:
+        return os.getxattr(fd, name)
+
+    def _fd_xattr_set(fd: int, name: str, value: bytes) -> None:
+        os.setxattr(fd, name, value)
+
+
+def copy_xattrs(src_fd: int, dst_fd: int) -> None:
+    """Copy every extended attribute set on `src_fd` onto `dst_fd`. A no-op
+    when `src_fd` carries none."""
+    for name in _fd_xattr_names(src_fd):
+        _fd_xattr_set(dst_fd, name, _fd_xattr_get(src_fd, name))
+
+
+def copy_tree(src_fd: int, dst_fd: int, shown: str, uid: int, gid: int,
+              manifest: dict[str, tuple[int, str]] | None = None, rel: str = "",
+              *, preserve_mode: bool = False) -> None:
+    """Copy every entry under `src_fd` into `dst_fd`, owned by `(uid, gid)`.
+
+    Every directory is private (`0700`) regardless of `preserve_mode` — this
+    never shapes a destination tree any looser than the Library account's
+    own home already is. A regular file is private (`0600`) unless
+    `preserve_mode`, in which case it instead carries its own source mode
+    (the operator-run install's own store holds files — `tls/server.key` at
+    `0600` beside `tls/server.crt` at `0644` — whose mode is part of what is
+    being moved, not an accident of where it used to live). Every regular
+    file's extended attributes are copied alongside it either way.
+
+    **NEVER FOLLOWS A SYMLINK, AND REFUSES ANY SPECIAL FILE.** Every entry is
+    looked at with `lstat` against the directory descriptor and then opened
+    with `O_NOFOLLOW` under its own name, so a name swapped for a symlink
+    between the two is still refused rather than followed.
+
+    When `manifest` is given, every regular file's size and hex SHA-256 —
+    computed from the bytes read off its already-open source fd, while
+    they are copied — is recorded into it under its path relative to the
+    top call's own `rel` (empty at the top). `verify_tree_copy` checks the
+    destination against this manifest rather than re-reading the source by
+    path a second time, which an owner who can keep writing to the source
+    for the whole run could otherwise fool with a same-sized swap made
+    after this already read the real bytes.
+    """
+    for name in sorted(os.listdir(src_fd)):
+        info = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        entry_shown = f"{shown}/{name}"
+        entry_rel = f"{rel}/{name}" if rel else name
+        if stat.S_ISDIR(info.st_mode):
+            os.mkdir(name, 0o700, dir_fd=dst_fd)
+            child_dst = _open_dir(dst_fd, name, entry_shown)
+            try:
+                os.fchown(child_dst, uid, gid)
+                child_src = _open_dir(src_fd, name, entry_shown)
+                try:
+                    copy_tree(child_src, child_dst, entry_shown, uid, gid, manifest, entry_rel,
+                              preserve_mode=preserve_mode)
+                finally:
+                    os.close(child_src)
+            finally:
+                os.close(child_dst)
+        elif stat.S_ISREG(info.st_mode):
+            in_fd = os.open(name, FILE_OPEN, dir_fd=src_fd)
+            try:
+                out_fd = os.open(name, NEW_FILE, 0o600, dir_fd=dst_fd)
+                try:
+                    with os.fdopen(in_fd, "rb", closefd=False) as fin, \
+                            os.fdopen(out_fd, "wb", closefd=False) as fout:
+                        size, digest = _read_hashing(fin, fout)
+                    copy_xattrs(in_fd, out_fd)
+                    if preserve_mode:
+                        # Masked to the permission bits alone: a source file's
+                        # own setuid, setgid or sticky bit is never carried
+                        # over, so this never grants more than the plain
+                        # rwx mode the docstring above promises.
+                        os.fchmod(out_fd, stat.S_IMODE(info.st_mode) & 0o777)
+                    os.fchown(out_fd, uid, gid)
+                finally:
+                    os.close(out_fd)
+            finally:
+                os.close(in_fd)
+            if manifest is not None:
+                manifest[entry_rel] = (size, digest)
+        else:
+            kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "neither a regular file nor a directory"
+            raise Refused(
+                f"refusing {entry_shown}: it is {kind}, which this will not follow or copy. "
+                f"Nothing was migrated.")
+
+
+def hash_tree(root: Path) -> dict[str, tuple[int, str]]:
+    """Every regular file under `root`, by relative path, to its (size,
+    hex SHA-256).
+
+    Walked by path: by the time this runs, `root` holds only what this
+    tool itself just wrote under a directory it alone owns, so nothing
+    else can race this walk the way the source tree — left under
+    `agents`' own continued control for the whole run — could.
+    """
+    listing: dict[str, tuple[int, str]] = {}
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            path = Path(dirpath, name)
+            with open(path, "rb") as f:
+                size, digest = _read_hashing(f)
+            listing[str(path.relative_to(root))] = (size, digest)
+    return listing
+
+
+def verify_tree_copy(manifest: dict[str, tuple[int, str]], dst: Path) -> None:
+    """Refuse unless every file `copy_tree` recorded into `manifest` while
+    reading the source has a same-size, same-hash match under `dst`."""
+    after = hash_tree(dst)
+    if manifest != after:
+        missing = sorted(set(manifest) - set(after))
+        wrong = sorted(k for k in set(manifest) & set(after) if manifest[k] != after[k])
+        extra = sorted(set(after) - set(manifest))
+        raise Refused(
+            f"the copy at {dst} does not match what was read from its source: missing={missing[:5]} "
+            f"wrong={wrong[:5]} unexpected={extra[:5]}. Nothing was migrated.")
+
+
+# --- row counts, the same check bin/builder-backup's own copy_database makes --
+
+
+def ordinary_tables(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name")]
+
+
+def quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def count_rows(conn: sqlite3.Connection, tables: list[str]) -> dict[str, int]:
+    return {t: conn.execute(f"SELECT count(*) FROM {quoted(t)}").fetchone()[0] for t in tables}
+
+
+def db_row_counts(path: Path, *, deadline_seconds: float = ROW_COUNT_DEADLINE_SECONDS,
+                   progress_steps: int = ROW_COUNT_PROGRESS_STEPS) -> dict[str, int] | None:
+    """Every ordinary table's row count in the database at `path`, or None
+    when there is no database there to count.
+
+    Bounded by `deadline_seconds`, checked by SQLite's own progress
+    handler every `progress_steps` VM instructions — not just the
+    lock-wait `timeout=` on the connection already bounds — so a
+    `COUNT(*)` against a table its owner made enormous cannot run for as
+    long as that owner likes. Past the deadline, SQLite aborts the
+    running statement with `sqlite3.OperationalError`, which this lets
+    propagate rather than swallow: counting rows is only ever one leg of
+    a verification, and any failure here has to read as one too.
+    """
+    if not path.is_file():
+        return None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None, timeout=30)
+    try:
+        start = time.monotonic()
+        conn.set_progress_handler(
+            lambda: 1 if time.monotonic() - start > deadline_seconds else 0, progress_steps)
+        tables = ordinary_tables(conn)
+        return count_rows(conn, tables)
+    finally:
+        conn.close()
+
+
+def verify_row_counts(src: Path, dst: Path, name: str,
+                       agents_ids: tuple[int, int], library_ids: tuple[int, int]) -> None:
+    """Refuse unless `name`'s table row counts match between `src` and
+    `dst`.
+
+    Each side is counted in a child dropped to its own file's owner —
+    `agents_ids` for `src`, `library_ids` for the already-copied, already
+    Library-owned `dst` — so root itself never opens a SQLite file either
+    account built with the native engine, parsing attacker-shaped bytes
+    as root. `run_as_account`'s own deadline-bounded child already turns
+    a timeout or any other failure there into a `Refused`; this just adds
+    the row-count name to it.
+    """
+    try:
+        before = run_as_account(*agents_ids, lambda: db_row_counts(src / name))
+        after = run_as_account(*library_ids, lambda: db_row_counts(dst / name))
+    except Refused as exc:
+        raise Refused(f"counting {name}'s rows failed: {exc} Nothing was migrated.") from exc
+    if before != after:
+        raise Refused(
+            f"{name}'s row counts differ after the move: {before} before, {after} after. "
+            f"Nothing was migrated.")
+
+
+def databases_in_manifest(manifest: dict[str, tuple[int, str]]) -> list[str]:
+    """Every `*.db` file `copy_tree` recorded into `manifest`, by relative
+    path, sorted. Used so the operator-run install's own verification
+    checks row counts for every SQLite database the store actually holds,
+    rather than two names (`library.db`, `cold.db`) hardcoded for the
+    agents-to-shape move above."""
+    return sorted(name for name in manifest if name.endswith(".db"))
+
+
+def _reopen_rel_fd(store_fd: int, rel: str, store_shown: str) -> os.stat_result:
+    """Walk `rel` (a `/`-joined path under `store`) fresh, one component
+    at a time, each checked with `lstat` against the fd before it and
+    then opened under its own name with `O_NOFOLLOW` (`O_DIRECTORY` for
+    every component but the last) — the same discipline `_find_db_files`
+    already used to discover it, redone here rather than trusted from
+    that earlier walk. A symlink at any component — the leaf, or a
+    directory such as `vectors` above it — raises `Refused` naming that
+    component, instead of being opened. Returns the leaf's own `fstat`;
+    every fd this opens, leaf included, is closed before returning,
+    since the caller needs only the identity it names.
+    """
+    opened: list[int] = []
+    current_fd = store_fd
+    entry_shown = store_shown
+    components = rel.split("/")
+    try:
+        for i, name in enumerate(components):
+            is_leaf = i == len(components) - 1
+            entry_shown = f"{entry_shown}/{name}"
+            info = os.stat(name, dir_fd=current_fd, follow_symlinks=False)
+            wanted = stat.S_ISREG if is_leaf else stat.S_ISDIR
+            if not wanted(info.st_mode):
+                kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "neither a regular file nor a directory"
+                raise Refused(
+                    f"refusing {entry_shown}: it is {kind}, which this will not follow or "
+                    f"checkpoint. Nothing was migrated.")
+            flags = FILE_OPEN if is_leaf else DIR_OPEN
+            child_fd = os.open(name, flags, dir_fd=current_fd)
+            opened.append(child_fd)
+            current_fd = child_fd
+        return os.fstat(current_fd)
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def _checkpoint_one(store_fd: int, rel: str, path: Path, store_shown: str) -> None:
+    """Checkpoint `path`'s own `-wal` file into it.
+
+    `_reopen_rel_fd` re-walks `rel` fresh from `store_fd`, fd-relative and
+    `O_NOFOLLOW` at every component, immediately before this connects —
+    so a directory such as `vectors` swapped for a symlink after
+    discovery found it, not just the leaf file itself, refuses here
+    instead of being followed. That walk's fds are all closed once it
+    returns the leaf's own identity: `sqlite3.connect` still needs `path`
+    itself, not an fd, so it can find this database's own `-wal` and
+    `-shm` siblings beside it. Right after connecting, this re-stats
+    `path` and refuses unless it names the exact same device and inode
+    the fd-relative walk just verified, so a single swap landing between
+    that walk and `sqlite3.connect`'s own path-based open is caught before
+    the checkpoint pragma runs.
+
+    This narrows the window without closing it. A swap made just before
+    `sqlite3.connect` opens the path and undone before the re-stat passes,
+    and the `-wal` and `-shm` siblings SQLite opens by path are never
+    identity-checked. Neither crosses a privilege boundary: the caller
+    runs this as the source account's own uid and gid (`run_as_account`),
+    so whatever a swapped file leads SQLite to read or write, that account
+    could already read or write itself.
+    """
+    good = _reopen_rel_fd(store_fd, rel, store_shown)
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=30)
+    try:
+        now = os.stat(path, follow_symlinks=False)
+        if (now.st_dev, now.st_ino) != (good.st_dev, good.st_ino):
+            raise Refused(
+                f"refusing {store_shown}/{rel}: it was swapped for something else right as "
+                f"this reopened it by path to checkpoint. Nothing was migrated.")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def _find_db_files(fd: int, shown: str, rel: str = "") -> list[str]:
+    """Every `*.db` file under the directory opened as `fd`, by its own
+    path relative to the top call, found by the same fd-relative,
+    `O_NOFOLLOW` walk `copy_tree` already uses for this same tree — so a
+    symlink anywhere under the store refuses here, before any checkpoint
+    write, rather than only once `copy_tree` reaches the same symlink
+    afterwards.
+    """
+    found: list[str] = []
+    for name in sorted(os.listdir(fd)):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        entry_shown = f"{shown}/{name}"
+        entry_rel = f"{rel}/{name}" if rel else name
+        if stat.S_ISDIR(info.st_mode):
+            child_fd = _open_dir(fd, name, entry_shown)
+            try:
+                found.extend(_find_db_files(child_fd, entry_shown, entry_rel))
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode):
+            if name.endswith(".db"):
+                found.append(entry_rel)
+        else:
+            kind = "a symlink" if stat.S_ISLNK(info.st_mode) else "neither a regular file nor a directory"
+            raise Refused(
+                f"refusing {entry_shown}: it is {kind}, which this will not follow or "
+                f"checkpoint. Nothing was migrated.")
+    return found
+
+
+def checkpoint_databases(store: Path, uid: int, gid: int) -> None:
+    """Checkpoint every `*.db` file under `store`, merging any `-wal`
+    file's own unflushed contents into the main database file, so the
+    plain byte copy `copy_tree` makes right after this does not lose a
+    committed transaction sitting only in the WAL. Run dropped to
+    `(uid, gid)` — the store's own owner — the same boundary every other
+    SQLite open in this file already holds.
+
+    Every `*.db` file is found by `_find_db_files`'s fd-relative,
+    `O_NOFOLLOW` walk, never `Path.rglob`, which would follow a symlinked
+    directory: a symlink anywhere under `store` refuses here, before any
+    checkpoint write, the same guarantee `copy_tree` already holds for
+    the copy that follows this. `store_fd` stays open for the whole
+    loop, not just the discovery walk, because `_checkpoint_one` redoes
+    that same fd-relative walk itself, fresh, immediately before each
+    file's own checkpoint — closing the window between discovery and a
+    given file's turn down to that one re-walk, rather than leaving it to
+    grow with every earlier file in the sorted list.
+    """
+    store_fd = os.open(str(store), DIR_OPEN)
+    try:
+        names = _find_db_files(store_fd, str(store))
+        for name in sorted(names):
+            path = store / name
+            run_as_account(
+                uid, gid,
+                lambda name=name, path=path:
+                    _checkpoint_one(store_fd, name, path, str(store)))
+    finally:
+        os.close(store_fd)
+
+
+# --- credential files ------------------------------------------------------------
+
+
+def copy_credentials(src_dir: Path, dst_dir: Path, uid: int, gid: int, agents_uid: int,
+                      copied: list[str]) -> None:
+    """Copy every Library-minted credential file directly under `src_dir`
+    into `dst_dir`, owned by `(uid, gid)`, appending each name to `copied`
+    as it succeeds.
+
+    `copied` is the caller's own list, mutated in place rather than built
+    locally and returned only at the end — so a caller whose run fails
+    partway through this loop still holds, in that same list, every name
+    this already wrote, and can roll each one back. Returning a fresh list
+    only on a clean return left a raise partway through with nothing to
+    clean up, which rollback silently treated as "nothing was written."
+
+    Refuses a symlink, a special file, or a destination that already holds
+    the name — the last being exactly the ambiguous state a previous,
+    not-fully-finished migration would leave.
+    """
+    if not src_dir.is_dir():
+        return
+    src_fd = os.open(str(src_dir), DIR_OPEN)
+    try:
+        if os.fstat(src_fd).st_uid != agents_uid:
+            raise Refused(f"refusing {src_dir}: it is not owned by {AGENTS}. Nothing was migrated.")
+        dst_dir.mkdir(mode=0o700, exist_ok=True)
+        dst_fd = os.open(str(dst_dir), DIR_OPEN)
+        try:
+            os.fchown(dst_fd, uid, gid)
+            for name in sorted(os.listdir(src_fd)):
+                if not is_known_credential(name):
+                    continue
+                info = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise Refused(
+                        f"refusing {src_dir}/{name}: it is not a plain regular file. "
+                        f"Nothing was migrated.")
+                in_fd = os.open(name, FILE_OPEN, dir_fd=src_fd)
+                try:
+                    try:
+                        out_fd = os.open(name, NEW_FILE, 0o600, dir_fd=dst_fd)
+                    except FileExistsError as exc:
+                        raise Refused(
+                            f"refusing {dst_dir}/{name}: it already exists there. This looks "
+                            f"like a previous migration that did not finish cleanly. Resolve "
+                            f"by hand. Nothing was migrated.") from exc
+                    try:
+                        with os.fdopen(in_fd, "rb", closefd=False) as fin, \
+                                os.fdopen(out_fd, "wb", closefd=False) as fout:
+                            shutil.copyfileobj(fin, fout)
+                        os.fchown(out_fd, uid, gid)
+                    finally:
+                        os.close(out_fd)
+                finally:
+                    os.close(in_fd)
+                copied.append(name)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def remove_retired_credentials(source_dir: Path) -> list[str]:
+    """Remove every retired credential file (`RETIRED_CREDENTIAL_NAMES`)
+    directly under `source_dir` and return the names removed. `source_dir`
+    is opened with `DIR_OPEN` (`O_NOFOLLOW`), and each name is unlinked
+    relative to that descriptor, so a symlink at the directory or at an
+    entry is never followed. A missing `source_dir` holds nothing to remove.
+    """
+    try:
+        fd = os.open(str(source_dir), DIR_OPEN)
+    except FileNotFoundError:
+        return []
+    removed: list[str] = []
+    try:
+        for name in sorted(RETIRED_CREDENTIAL_NAMES):
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            os.unlink(name, dir_fd=fd)
+            removed.append(name)
+    finally:
+        os.close(fd)
+    return removed
+
+
+def move_sibling_log(agents_home: Path, library_home: Path, agents_uid: int,
+                      library_ids: tuple[int, int]) -> bool:
+    """Copy `{agents_home}/.local/state/library.log` to the same place under
+    the Library account, if it is there at all. Returns whether it copied.
+
+    Called only after the Library's state has already been promoted into
+    place: this is best-effort cleanup, not a condition of the migration's
+    correctness, so a failure here is reported by the caller rather than
+    rolled back — which is also why its own refusals below never say
+    "Nothing was migrated," unlike the rest of this file's: by the time
+    this runs, something always was.
+
+    Opens `src` with `O_NOFOLLOW` first and checks the resulting fd with
+    `fstat`, matching every other copy in this file, rather than checking
+    the path with `lstat` and then opening it a second time by name —
+    `O_NOFOLLOW` alone already fails a symlink-swap in that window safely,
+    but the check-then-open order was the one thing here that did not
+    match the rest of the module's own pattern.
+    """
+    src = agents_home / STATE_REL / LIBRARY_LOG_NAME
+    try:
+        in_fd = os.open(str(src), FILE_OPEN)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise Refused(f"refusing {src}: {exc.strerror}.") from exc
+    try:
+        info = os.fstat(in_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != agents_uid:
+            raise Refused(f"refusing {src}: it is not a plain file owned by {AGENTS}.")
+        dst_dir = library_home / STATE_REL
+        mkdir_owned(dst_dir, *library_ids)
+        dst = dst_dir / LIBRARY_LOG_NAME
+        if os.path.lexists(dst):
+            raise Refused(f"refusing {dst}: it already exists there.")
+        out_fd = os.open(str(dst), NEW_FILE, 0o600)
+        try:
+            with os.fdopen(in_fd, "rb", closefd=False) as fin, \
+                    os.fdopen(out_fd, "wb", closefd=False) as fout:
+                shutil.copyfileobj(fin, fout)
+            os.fchown(out_fd, *library_ids)
+        finally:
+            os.close(out_fd)
+    finally:
+        os.close(in_fd)
+    return True
+
+
+# --- the operator-run install: API tokens, knowledge root, depository --------
+
+
+def copy_api_tokens_file(src: Path, dst_dir: Path, uid: int, gid: int) -> Path:
+    """Copy the file an operator-run install's `LIBRARY_API_TOKENS` names
+    — the live one, outside the store — into `dst_dir` (the staging copy
+    of the new account's own store) as `api-tokens.json`, mode 0600,
+    owned by `(uid, gid)` — the same name `jobs/library.toml`'s own
+    `LIBRARY_API_TOKENS` convention already uses for
+    `{state}/library/api-tokens.json` on the agents-to-shape move.
+    Returns the path written, which the caller points the new daemon's
+    own `LIBRARY_API_TOKENS` at once `dst_dir` is promoted into place.
+
+    Overwrites whatever is already at that name: the store `copy_tree`
+    already copied into `dst_dir` wholesale may hold its own stale
+    `api-tokens.json`, and the file named by the old plist's own
+    `LIBRARY_API_TOKENS` — never the store's own copy — is always the
+    live, authoritative one.
+
+    Opened `O_NOFOLLOW` on both ends, like every other cross-account copy
+    in this file: a symlink at either path is refused rather than
+    followed.
+    """
+    in_fd = os.open(str(src), FILE_OPEN)
+    try:
+        info = os.fstat(in_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"refusing {src}: it is not a plain regular file. Nothing was migrated.")
+        dst = dst_dir / "api-tokens.json"
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(dst)
+        out_fd = os.open(str(dst), NEW_FILE, 0o600)
+        try:
+            with os.fdopen(in_fd, "rb", closefd=False) as fin, \
+                    os.fdopen(out_fd, "wb", closefd=False) as fout:
+                shutil.copyfileobj(fin, fout)
+            os.fchown(out_fd, uid, gid)
+        finally:
+            os.close(out_fd)
+    finally:
+        os.close(in_fd)
+    return dst
+
+
+def _load_token_store(store_root: Path, file: str) -> dict:
+    """The parsed contents of `store_root`'s own `api-tokens.json` or
+    `client-tokens.json` (`file` is `"agents"` or `"clients"`), or `{}` when
+    the file is absent or not a JSON object — never raised, since a store
+    with neither file yet (a fresh account, or a store this move has not
+    reached) has nothing here to recover from either way."""
+    try:
+        with open(store_root / TOKEN_STORE_FILES[file], "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _find_credential_entry(store: dict, name: str) -> tuple[str, dict] | None:
+    """The `(token, entry)` in `store` whose own `name` field is `name`, or
+    `None`. `store`'s own keys are the plain tokens (or, for an entry
+    minted `--hashed`, a hash of one — see `credential_entry_is_hashed`)."""
+    for token, entry in store.items():
+        if isinstance(entry, dict) and entry.get("name") == name:
+            return token, entry
+    return None
+
+
+def credential_entry_is_hashed(entry: dict) -> bool:
+    """Whether `entry` was minted with `mint_credential.py`'s own
+    `--hashed`: its own key, in the token store, is a hash of the
+    credential rather than the credential itself, so there is no plain
+    token here to write a credential file from."""
+    return bool(entry.get("hashed"))
+
+
+def recover_missing_credentials(store_root: Path, library_home: Path,
+                                 *, report=print) -> tuple[list[str], str | None]:
+    """For every name in `KNOWN_CREDENTIAL_RECOVERY` whose expected
+    credential file is still missing, after the store's own copy and
+    `copy_credentials` have already run, but whose entry already exists in
+    the moved store's own token files: write that file from the entry's
+    own token, never minted again. Once a name's file is in place —
+    whether this just wrote it or it was already there — write its
+    `-granted` marker too, empty, whenever that name's entry already
+    carries the grant the marker stands for, so `jobs/library.toml`'s own
+    `prepare` does not rotate a credential that already works.
+
+    Returns `(written, refusal)`. `written` is the bare filename of every
+    "home" entry this wrote (the file or its marker), the same shape
+    `copy_credentials`' own `copied` list already takes, for a caller to
+    extend that list with rather than mutate it directly: this runs inside
+    a forked child (`run_as_account`), and a mutation made there never
+    reaches the parent's own list, and that helper's own protocol carries
+    a failure back as a plain string, not the raising exception, so a
+    partial `written` could not ride on one either. A "store" entry is
+    only reported, never returned: it lives inside the store directory a
+    failed run's own cleanup already removes whole.
+
+    `refusal` is `None` unless a still-missing file's own entry was minted
+    `--hashed` — carrying no plain token to recover it from — in which
+    case this still finishes every other name in the table, so `written`
+    names everything this call actually wrote, and the caller raises
+    `Refused(refusal)` only once it has that list to roll back.
+
+    Called already dropped to the Library account's own ids, the same
+    boundary every other write under its home in this file already holds,
+    so every file this writes comes out owned by that account without a
+    separate chown.
+    """
+    written: list[str] = []
+    refusal: str | None = None
+    stores = {file: _load_token_store(store_root, file) for file in TOKEN_STORE_FILES}
+    for file, name, root_kind, rel, grant, granted_marker in KNOWN_CREDENTIAL_RECOVERY:
+        root = store_root if root_kind == "store" else library_home
+        dest = root / rel
+        found = _find_credential_entry(stores[file], name)
+        if found is None:
+            continue
+        token, entry = found
+        if not os.path.lexists(dest):
+            if credential_entry_is_hashed(entry):
+                if refusal is None:
+                    refusal = (
+                        f"refusing — {TOKEN_STORE_FILES[file]} already names {name!r}, but only "
+                        f"as a hash: there is no plain token to write {dest} from. Nothing was "
+                        f"migrated.")
+                continue
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(str(dest), NEW_FILE, 0o600)
+            try:
+                os.write(fd, token.encode("utf-8"))
+            finally:
+                os.close(fd)
+            report(f"{PROG}: recovered {dest} from the store's own {name!r} entry")
+            if root_kind == "home":
+                written.append(rel.name)
+        if grant and granted_marker and grant in (entry.get("grants") or []):
+            marker = root / granted_marker
+            if not os.path.lexists(marker):
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.close(os.open(str(marker), NEW_FILE, 0o600))
+                if root_kind == "home":
+                    written.append(granted_marker.name)
+    return written, refusal
+
+
+def network_share_kind(path: Path, run=subprocess.run) -> str | None:
+    """The filesystem type of the network share mounted at `path`, or `None`
+    when the volume there is a local one. Read from macOS's `mount`, which
+    lists `local` among a local volume's options and leaves it out for a
+    share. `None` on Linux, where `mount` prints no such option and no
+    operator-run Library exists to move."""
+    if sys.platform != "darwin":
+        return None
+    listing = run(["/sbin/mount"], capture_output=True, text=True, check=False).stdout or ""
+    for line in listing.splitlines():
+        _, found, options = line.partition(f" on {path} (")
+        if found:
+            kind, *rest = [option.strip() for option in options.rstrip(")").split(",")]
+            return None if "local" in rest else kind
+    return None
+
+
+def validate_depository_volume(path: Path, *, ismount=os.path.ismount,
+                                suffix: str = "Nothing was migrated.") -> None:
+    """Refuse, naming `path`, unless it is already a mounted volume — this
+    never mounts one itself — is not a symlink rather than the volume
+    itself, and is a local volume. A Depository kept on a NAS is a share
+    mounted in one account's login session, with that session's password:
+    changing the mount point's owner gives the Library's account no way
+    into it. `suffix` carries what the caller can truthfully say was
+    changed when this is checked again after `migrate_to_daemon` has
+    already promoted the store: this same check, run first before
+    anything is touched, uses the default, which is still true then.
+    """
+    if not ismount(str(path)):
+        raise Refused(
+            f"refusing — {path} is not a mounted volume. Mount the depository volume "
+            f"before handing it to the Library account. {suffix}")
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused(f"refusing — {path} is a symlink, not the depository volume itself. {suffix}")
+    share = network_share_kind(path)
+    if share is not None:
+        raise Refused(
+            f"refusing — {path} is a network share ({share}), mounted with one account's own "
+            f"login. Changing its owner does not let the Library's account use it. Move the "
+            f"Library without naming a depository volume; its depository jobs stay off until "
+            f"that account has a mount of its own. {suffix}")
+
+
+def handoff_depository_volume(path: Path, uid: int, gid: int, *, ismount=os.path.ismount) -> dict:
+    """Hand the depository volume at `path` to the Library account: owner
+    `(uid, gid)`, mode 700.
+
+    Repeats `validate_depository_volume`'s own checks right before this
+    writes, naming what `migrate_to_daemon` has already changed by this
+    point in its own refusal, rather than the "nothing was migrated" its
+    caller already checked before touching anything: a mount or a symlink
+    swapped in during the run between that earlier check and this one
+    still refuses rather than acting on it.
+
+    Returns the volume's own former owner, group and mode — `{"path",
+    "uid", "gid", "mode"}` — read before any of the three changes, for the
+    caller to carry into the `--from-operator` record so `--rollback` can
+    give the volume back later, even from a fresh process.
+    """
+    validate_depository_volume(
+        path, ismount=ismount,
+        suffix="The store has already been copied to the Library account's own home.")
+    info = os.stat(path)
+    former = {"path": str(path), "uid": info.st_uid, "gid": info.st_gid,
+              "mode": stat.S_IMODE(info.st_mode)}
+    os.chown(path, uid, gid)
+    os.chmod(path, 0o700)
+    return former
+
+
+def restore_depository_ownership(former: dict | None, *, ismount=os.path.ismount, report=print) -> None:
+    """Give the depository volume named by `former` (the `--from-operator`
+    record's own `"depository"` entry) back its former owner, group and
+    mode, before the operator's own LaunchAgents — the operator's own
+    Library included — are bootstrapped again. A no-op when `former` is
+    `None`: a run that named no depository volume left nothing here to
+    give back.
+
+    Repeats `validate_depository_volume`'s own checks first, naming the
+    volume: it refuses, rather than silently doing nothing, when the
+    volume is no longer mounted or is now a symlink, since the caller
+    would otherwise bootstrap the operator's Library believing this
+    already succeeded.
+    """
+    if former is None:
+        return
+    path = Path(former["path"])
+    validate_depository_volume(
+        path, ismount=ismount, suffix="The depository volume's former ownership was not restored.")
+    os.chown(path, former["uid"], former["gid"])
+    os.chmod(path, former["mode"])
+    report(f"{PROG}: gave {path} back to uid {former['uid']}, gid {former['gid']}, "
+           f"mode {former['mode']:04o}")
+
+
+# --- the operator-run install: the operator's own LaunchAgents ---------------
+
+
+def default_operator_launchagent_dir(source_home: Path) -> Path:
+    return source_home / "Library" / "LaunchAgents"
+
+
+def _plist_label(path: Path) -> str:
+    """`path`'s own `Label`, or `""` when it cannot be read as a property
+    list — never raises, since this is only ever used to decide whether a
+    file belongs to the Library, not to act on its contents.
+
+    ExpatError is neither OSError nor ValueError. plistlib raises it on a
+    plist that launchd and plutil accept but XML forbids, such as `--` inside
+    a comment, and other products' LaunchAgents in the operator's folder
+    carry exactly that."""
+    try:
+        label = plistlib.loads(path.read_bytes()).get("Label", "")
+    except (OSError, ValueError, ExpatError):
+        return ""
+    return label if isinstance(label, str) else ""
+
+
+def operator_launchagent_paths(launchagent_dir: Path) -> list[Path]:
+    """Every plist under `launchagent_dir` whose own `Label` names the
+    Library: its own job and its six scheduled jobs (deploy-watch,
+    cold-tier, cert-expiry-check, depository, depository-check,
+    discard-sweep) — found by `OPERATOR_LAUNCHAGENT_PREFIX` rather than
+    by six more names hardcoded here. Empty when `launchagent_dir` does
+    not exist."""
+    if not launchagent_dir.is_dir():
+        return []
+    return [path for path in sorted(launchagent_dir.glob("*.plist"))
+            if _plist_label(path).startswith(OPERATOR_LAUNCHAGENT_PREFIX)]
+
+
+def boot_out_operator_launchagents(paths: list[Path], uid: int, loaded: list[Path],
+                                    run=subprocess.run) -> None:
+    """Boot every one of `paths` out of the operator's own GUI domain,
+    appending to `loaded` — the caller's own list, mutated in place the
+    same reason `copy_credentials`' own `copied` is, so a spawn failure
+    partway through this loop still leaves every one already found loaded
+    in it — each path `launchctl bootout` actually found there: a label
+    present on disk but never loaded (a depository job off by default, on
+    this macOS 26 rehearsal) answers the same way `launchctl print`
+    already does for one that was never in the domain at all (see
+    `confirm_operator_launchagents_stopped`), with a non-zero exit and
+    nothing unloaded. The caller uses `loaded` rather than `paths` to
+    decide what it bootstraps again later: bootstrapping one that was
+    never loaded would turn on a job the operator never asked for.
+
+    Unlike `remove_agents_units`, the file itself is left on disk — see
+    the module docstring's own "nothing under the operator's own account
+    is ever removed".
+    """
+    for path in paths:
+        label = _plist_label(path) or path.stem
+        result = run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True, check=False)
+        if getattr(result, "returncode", 1) == 0:
+            loaded.append(path)
+
+
+def bootstrap_operator_launchagents(paths: list[Path], uid: int, run=subprocess.run) -> None:
+    """Load every one of `paths` back into the operator's own GUI domain,
+    for `--rollback`. Each is tried independently and never raises for
+    its own failure, the same forgiving spirit as `start_library_units`."""
+    for path in paths:
+        try:
+            run(["launchctl", "bootstrap", f"gui/{uid}", str(path)], capture_output=True, check=False)
+        except OSError:
+            pass
+
+
+# How long a booted-out LaunchAgent may take to leave the domain. The
+# Library's own property list gives it 60 seconds (`ExitTimeOut`) to finish
+# the requests it holds, and `launchctl bootout` can return before then.
+OPERATOR_STOP_SECONDS = 75
+
+
+def confirm_operator_launchagents_stopped(paths: list[Path], uid: int, run=subprocess.run,
+                                          *, sleep=time.sleep, clock=time.monotonic) -> None:
+    """Wait up to `OPERATOR_STOP_SECONDS` for every one of `paths`' own
+    labels to leave the operator's own GUI domain, and refuse, naming every
+    one still there, if any has not.
+
+    `boot_out_operator_launchagents` only asks launchd to remove each
+    job; this checks that it really has, before the store underneath it
+    is ever read, by asking launchd about each label directly —
+    `launchctl print` exits non-zero once a job is gone from the domain,
+    the same as it does for one that was never loaded there at all.
+    """
+    deadline = clock() + OPERATOR_STOP_SECONDS
+    still_there = [_plist_label(path) or path.stem for path in paths]
+    while True:
+        still_there = [
+            label for label in still_there
+            if run(["launchctl", "print", f"gui/{uid}/{label}"],
+                   capture_output=True, check=False).returncode == 0]
+        if not still_there:
+            return
+        if clock() >= deadline:
+            raise Refused(
+                f"refusing — {', '.join(still_there)} still answers launchctl print "
+                f"{OPERATOR_STOP_SECONDS} seconds after being booted out. Nothing was migrated.")
+        sleep(1)
+
+
+# --- the operator-run install: admitting the Library to the Individuator -----
+#
+# Moved to `individuator_admission.py`, shared with `bin/migrate-bosun-files`
+# (CQ-178): the checks and writes that admit a service account to the root
+# Individuator's config are the same for every account, and existed here
+# twice otherwise. Aliased back onto this module's own names, since this
+# file's own tests still call them at this module's top level.
+
+_load_individuator_config = ia._load_individuator_config
+individuator_already_admitted = ia.individuator_already_admitted
+individuator_admission_conflict = ia.individuator_admission_conflict
+_atomic_write_root_bytes = ia._atomic_write_root_bytes
+write_individuator_config = ia.write_individuator_config
+kickstart_individuator = ia.kickstart_individuator
+restore_individuator_config = ia.restore_individuator_config
+
+
+def admit_library_to_individuator(account_uid: int, platform: str, *, account: str = "_library",
+                                   path: Path = INDIVIDUATOR_CONFIG_PATH,
+                                   owner_uid: int = 0, owner_gid: int = 0,
+                                   run=subprocess.run, report=print) -> bytes | None:
+    """`individuator_admission.admit_account_to_individuator`, defaulting
+    `account` to `_library` — this file's own caller below always passes
+    `account=library_name` explicitly; the default exists only for a
+    caller, and this file's own tests, that do not."""
+    return ia.admit_account_to_individuator(account_uid, platform, account=account, path=path,
+                                            owner_uid=owner_uid, owner_gid=owner_gid, run=run,
+                                            report=report)
+
+
+# --- the operator-run install: the new system daemons -------------------------
+
+
+def new_daemon_paths(system_dir: Path, platform: str) -> list[Path]:
+    """Every system-scope unit installed for the Library under
+    `system_dir`, discovered by `OPERATOR_LAUNCHAGENT_PREFIX` rather than
+    by six more names hardcoded here — used by `--rollback` to boot each
+    one back out, by name, without uninstalling it."""
+    if not system_dir.is_dir():
+        return []
+    if platform == "macos":
+        return [path for path in sorted(system_dir.glob("*.plist"))
+                if _plist_label(path).startswith(OPERATOR_LAUNCHAGENT_PREFIX)]
+    return [path for path in sorted(system_dir.glob("*.service"))
+            if path.stem.startswith(OPERATOR_LAUNCHAGENT_PREFIX)]
+
+
+def boot_out_new_daemons(paths: list[Path], platform: str, run=subprocess.run) -> None:
+    """Boot every discovered new-daemon unit back out of the supervisor.
+    Never removes the file — `archive_daemon_units` does, once `--rollback`
+    has somewhere to move it to."""
+    for path in paths:
+        if platform == "macos":
+            label = _plist_label(path) or path.stem
+            run(["launchctl", "bootout", f"system/{label}"], capture_output=True, check=False)
+        else:
+            run(["systemctl", "disable", "--now", path.name], capture_output=True, check=False)
+
+
+def archive_daemon_units(paths: list[Path], bundle: Path, report=print) -> None:
+    """Move every system-scope unit `boot_out_new_daemons` just stopped out
+    of its live directory (`/Library/LaunchDaemons` or
+    `/etc/systemd/system`) into `bundle`'s own `daemons` subdirectory.
+
+    `boot_out_new_daemons` alone leaves the file where it was: on macOS,
+    `/Library/LaunchDaemons` is scanned again at the next boot, and a unit
+    left there loads again even though this stopped it — two Libraries
+    would then be running. Moving the file out, rather than leaving it
+    disabled in place, is also what lets a second move's own `supervise`
+    step render and install a fresh one at the same live path without
+    finding one already there, through its own normal steps and no extra
+    command. A no-op when `paths` is empty.
+    """
+    if not paths:
+        return
+    dest_dir = bundle / "daemons"
+    dest_dir.mkdir(mode=0o700, exist_ok=True)
+    for path in paths:
+        shutil.move(str(path), str(dest_dir / path.name))
+    report(f"{PROG}: moved {len(paths)} system daemon unit(s) into {dest_dir}")
+
+
+def list_orient_control(orient_control: Path) -> list[str]:
+    """Every name the Library account's own `.orient-control` holds, read
+    through a descriptor opened `O_NOFOLLOW`. That account owns the
+    directory and can replace it with a symlink; this refuses one (ELOOP or
+    ENOTDIR) rather than list the directory it points at. Empty when the
+    directory does not exist."""
+    try:
+        fd = os.open(str(orient_control), DIR_OPEN)
+    except FileNotFoundError:
+        return []
+    try:
+        return sorted(os.listdir(fd))
+    finally:
+        os.close(fd)
+
+
+def archive_credentials(orient_control: Path, credential_names: list[str], bundle: Path,
+                        report=print) -> None:
+    """Move every file named by `credential_names` out of the Library
+    account's own `.orient-control` and into `bundle`'s own
+    `orient-control` subdirectory, so a second move's own
+    `copy_credentials` finds nothing already there under those names and
+    does not refuse with "it already exists there". A name no longer
+    there is skipped rather than refused. A no-op when `credential_names`
+    is empty.
+
+    The caller, `rollback_to_launchagents`, does not pass the
+    `--from-operator` record's own `credential_names` here: that field
+    names only what `copy_credentials` itself carried at move time, and
+    the Library's first start mints further files into the same
+    directory (`reference-sync-token` among them) that the record never
+    learns about. It passes every name `.orient-control` currently holds,
+    which leaves that directory as the move found it, empty, whichever
+    side minted a given file: the Library account is created just before
+    the move, nothing earlier in `stand-up-backend` writes there, and a
+    second move after an undo finds it emptied by that undo.
+
+    Runs as root against a directory the Library account owns, so every
+    step goes through descriptors opened `O_NOFOLLOW`: `.orient-control`,
+    the bundle and its `orient-control` subdirectory are each opened that
+    way, and each entry is renamed between the two descriptors. A symlink
+    in place of either directory is refused, and an entry that is itself a
+    symlink is moved as the link, never followed.
+    """
+    if not credential_names:
+        return
+    dest_dir = bundle / "orient-control"
+    moved = 0
+    src_fd = os.open(str(orient_control), DIR_OPEN)
+    try:
+        bundle_fd = os.open(str(bundle), DIR_OPEN)
+        try:
+            dest_fd = None
+            try:
+                for name in credential_names:
+                    if os.sep in name or name in (".", ".."):
+                        raise Refused(f"refusing — {name!r} is not a plain file name")
+                    try:
+                        os.lstat(name, dir_fd=src_fd)
+                    except FileNotFoundError:
+                        continue
+                    if dest_fd is None:
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir("orient-control", 0o700, dir_fd=bundle_fd)
+                        dest_fd = os.open("orient-control", DIR_OPEN, dir_fd=bundle_fd)
+                    os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dest_fd)
+                    moved += 1
+            finally:
+                if dest_fd is not None:
+                    os.close(dest_fd)
+        finally:
+            os.close(bundle_fd)
+    finally:
+        os.close(src_fd)
+    if moved:
+        report(f"{PROG}: moved {moved} credential file(s) into {dest_dir}")
+
+
+def read_scope_token_present() -> bool:
+    """Whether `READ_SCOPE_DIR`/`READ_SCOPE_TOKEN_NAME` exists right now,
+    checked without following a link at the token's own path."""
+    try:
+        os.lstat(READ_SCOPE_DIR / READ_SCOPE_TOKEN_NAME)
+    except OSError:
+        return False
+    return True
+
+
+def archive_read_scope_token(bundle: Path, *, report=print) -> bool:
+    """Move the root-owned registry-scope token
+    (`READ_SCOPE_DIR`/`READ_SCOPE_TOKEN_NAME`, placed there by the move's
+    own `bin/seed-read-scopes` step) into `bundle`'s own `read-scope`
+    subdirectory, so a second move's `ensure_credential` finds no root file
+    and mints a fresh credential against the restored Library store instead
+    of returning a stale one as "present". A no-op, returning `False`, when
+    the directory or the token is not there — the move stopped before its
+    `read-scope` step, or an earlier rollback already archived it.
+
+    NO PRE-EXISTING EXCEPTION, the same reasoning `archive_credentials`
+    gives for `.orient-control`: an operator-run install is single-account,
+    where the scope token lives in the operator's own `.orient-control`,
+    and the Library account is created just before the move, so nothing
+    puts a file at this root path before the move's own `read-scope` step.
+    A second move after an undo finds the path emptied by that undo.
+
+    Runs as root against a root-owned directory, so it follows
+    `archive_credentials`'s descriptor discipline: the source directory,
+    bundle and destination subdirectory are each opened with `O_NOFOLLOW`,
+    and the token is renamed between descriptors, never followed.
+    """
+    try:
+        src_fd = os.open(str(READ_SCOPE_DIR), DIR_OPEN)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            os.lstat(READ_SCOPE_TOKEN_NAME, dir_fd=src_fd)
+        except FileNotFoundError:
+            return False
+        bundle_fd = os.open(str(bundle), DIR_OPEN)
+        try:
+            dest_fd = None
+            try:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir("read-scope", 0o700, dir_fd=bundle_fd)
+                dest_fd = os.open("read-scope", DIR_OPEN, dir_fd=bundle_fd)
+                os.rename(READ_SCOPE_TOKEN_NAME, READ_SCOPE_TOKEN_NAME,
+                          src_dir_fd=src_fd, dst_dir_fd=dest_fd)
+            finally:
+                if dest_fd is not None:
+                    os.close(dest_fd)
+        finally:
+            os.close(bundle_fd)
+    finally:
+        os.close(src_fd)
+    report(f"{PROG}: moved {READ_SCOPE_DIR / READ_SCOPE_TOKEN_NAME} into "
+           f"{bundle / 'read-scope'}")
+    return True
+
+
+# --- the operator-run install: a record for --rollback, written as root -----
+
+
+def write_from_operator_record(data: dict, *, path: Path = FROM_OPERATOR_RECORD,
+                               uid: int = 0, gid: int = 0) -> None:
+    """Write `path` atomically: a temp file in the same directory, mode
+    0600, owned by `(uid, gid)` — root in ordinary use — then rename over
+    the original, the same shape `individuator_admission.
+    _atomic_write_root_bytes` already writes its own root-owned file in.
+    `uid`/`gid` default to root and are overridden only so a test can
+    write and own the file as itself, the same seam
+    `write_individuator_config` already uses. Creates `path`'s own parent
+    (mode 0755, same owner) if this is the first run to need it.
+    """
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chown(path.parent, uid, gid)
+    payload = json.dumps(data).encode("utf-8")
+    tmp = path.parent / f".{path.name}.tmp-{os.getpid()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def read_from_operator_record(*, path: Path = FROM_OPERATOR_RECORD, owner_uid: int = 0) -> dict | None:
+    """The record `write_from_operator_record` wrote, or `None` when there
+    is none — a fresh install that never ran `--from-operator`, or a
+    `--rollback` that already consumed and cleared it. Refuses nothing: a
+    record that cannot be read as `owner_uid`'s own JSON object is
+    treated the same as no record at all, since `--rollback` still has to
+    be able to give back the store and bootstrap the operator's own
+    LaunchAgents even when this one piece is unreadable. `owner_uid`
+    defaults to root and is overridden only so a test can read a record
+    it wrote and owns as itself, the same seam `write_from_operator_record`
+    already uses.
+
+    `FILE_OPEN`'s own `O_NOFOLLOW` already refuses a symlink at `path`, by
+    failing the open outright; this also refuses a file not owned by
+    `owner_uid` or carrying a group- or other-write bit, the same trust a
+    caller treating this record as proof a move already completed needs —
+    a world- or group-writable file at this path could have been put there
+    by an account this process does not trust, never the move itself,
+    which always writes it at mode 0600.
+    """
+    try:
+        fd = os.open(str(path), FILE_OPEN)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != owner_uid or info.st_mode & 0o022:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return data if isinstance(data, dict) else None
+
+
+def clear_from_operator_record(*, path: Path = FROM_OPERATOR_RECORD) -> None:
+    """Remove the record, once `--rollback` has given back everything it named."""
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+def rollback_bundle_path(dst_state: Path) -> Path:
+    """The dated bundle name `rollback_promoted_store` moves `dst_state`
+    to, computed once so that `--rollback`'s own `archive_daemon_units`
+    and `archive_credentials` land the system daemon units and the
+    credential files they archive in that very same dated folder, never a
+    sibling one of their own."""
+    suffix = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}"
+    return dst_state.with_name(f"{dst_state.name}.rollback-{suffix}")
+
+
+def rollback_promoted_store(dst_state: Path, report=print) -> Path | None:
+    """Move the store `migrate_to_daemon` already promoted into the
+    Library account's own home aside, to a timestamped name beside it,
+    rather than deleting it: the source store this copies from is only
+    ever read, never touched by the copy itself, so the old Library stays
+    whole either way, and a later run does not need this cleaned up by
+    hand first. A no-op, returning `None`, when nothing is there — the
+    caller's own `None` check decides whether it still needs a bundle of
+    its own for anything else it archives. Used both by
+    `migrate_to_daemon` itself, on a failure after promotion, and by
+    `--rollback`, against whatever a previous, failed run already left
+    behind.
+    """
+    if not os.path.lexists(dst_state):
+        return None
+    moved = rollback_bundle_path(dst_state)
+    os.rename(dst_state, moved)
+    report(f"{PROG}: moved {dst_state} aside to {moved}")
+    return moved
+
+
+# --- the migration itself -------------------------------------------------------
+
+
+def migrate(agents_home: Path, shape: str, platform: str, *, run=subprocess.run,
+            report=print, system_dir: str | None = None) -> None:
+    """Move the Library's state and credentials from `agents` to its own
+    account. Raises `Refused` on any failure, after rolling back whatever
+    this run had already written under the Library account's own home,
+    restoring any unit this run removed, and restarting any unit this run
+    stopped. Nothing under `agents` is ever touched until the destination
+    is verified complete.
+
+    `system_dir` overrides where a system-scope unit lives, in place of
+    `/Library/LaunchDaemons` or `/etc/systemd/system` — a testability
+    override only, the same one `install-jobs` and `uninstall-builder`
+    already take, so a test never points this at a real machine's own
+    supervisor directory.
+    """
+    library_name = library_account_name(platform)
+    actual_system_dir = system_dir or (LAUNCHD_SYSTEM_DIR if platform == "macos" else SYSTEMD_SYSTEM_DIR)
+    created_account = False
+    root: str | None = None
+    stopped = False
+    staging: Path | None = None
+    copied_credentials: list[str] = []
+    dst_oc: Path | None = None
+    removed_units: dict[Path, bytes] = {}
+
+    def rollback(reason: Exception) -> None:
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if dst_oc is not None:
+            for name in copied_credentials:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(dst_oc / name)
+        if removed_units:
+            restore_agents_units(removed_units)
+        if stopped:
+            restart_problem = start_library_units(str(agents_home), root or "", platform, run=run)
+            if restart_problem:
+                raise Refused(
+                    f"{reason} Rolling back, but the Library's units could not be restarted "
+                    f"either: {restart_problem}. Start them by hand.") from reason
+
+    try:
+        created_account = ensure_library_account(shape, platform, run=run)
+        library_home_str = account_home(library_name)
+        if library_home_str is None:
+            raise Refused(f"{library_name} still does not exist. Nothing was migrated.")
+        library_home = Path(library_home_str)
+
+        library_ids = account_ids(library_name)
+        agents_ids = account_ids(AGENTS)
+        assert library_ids is not None and agents_ids is not None  # just resolved by name above
+
+        if not owned_by(str(agents_home), agents_ids[0]):
+            raise Refused(
+                f"refusing — {agents_home} (home of {AGENTS}) is not owned by its own "
+                f"account. Nothing was migrated.")
+        if not owned_by(str(library_home), library_ids[0]):
+            raise Refused(
+                f"refusing — {library_home} (home of {library_name}) is not owned by its "
+                f"own account. Nothing was migrated.")
+
+        root = agents_builder_root(str(agents_home), run=run)
+        # Set before the call, not after it returns: `install-jobs --stop`
+        # attempts each of the three units independently and can fail
+        # having stopped only some of them, and rollback has to try to
+        # restart all three either way rather than skip the restart
+        # entirely because the call that may have partly succeeded raised.
+        stopped = True
+        stop_library_units(str(agents_home), root, platform, run=run)
+
+        remove_agents_units(agents_home, platform, actual_system_dir, removed_units, run=run)
+
+        src_state = agents_library_state(agents_home)
+        dst_state_parent = library_home / STATE_REL
+        dst_state = dst_state_parent / LIBRARY_STATE_NAME
+        if os.path.lexists(dst_state):
+            raise Refused(
+                f"{dst_state} already exists, and {src_state} is still there too. This "
+                f"looks like a previous migration that did not finish cleanly. Resolve by "
+                f"hand. Nothing was migrated.")
+
+        dst_oc = library_home / ORIENT_CONTROL
+        copy_credentials(
+            agents_home / ORIENT_CONTROL, dst_oc, *library_ids, agents_ids[0], copied_credentials)
+
+        mkdir_owned(dst_state_parent, *library_ids)
+        staging = dst_state_parent / f".{LIBRARY_STATE_NAME}.migrating-{os.getpid()}"
+        manifest: dict[str, tuple[int, str]] = {}
+        src_fd = os.open(str(src_state), DIR_OPEN)
+        try:
+            if os.fstat(src_fd).st_uid != agents_ids[0]:
+                raise Refused(f"refusing {src_state}: it is not owned by {AGENTS}. Nothing was migrated.")
+            os.mkdir(staging, 0o700)
+            dst_fd = os.open(str(staging), DIR_OPEN)
+            try:
+                os.fchown(dst_fd, *library_ids)
+                copy_tree(src_fd, dst_fd, str(src_state), *library_ids, manifest)
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+
+        verify_tree_copy(manifest, staging)
+        verify_row_counts(src_state, staging, "library.db", agents_ids, library_ids)
+        verify_row_counts(src_state, staging, "cold.db", agents_ids, library_ids)
+
+        os.rename(staging, dst_state)
+        staging = None  # promoted: no longer a rollback candidate under that name
+    except Exception as exc:
+        rollback(exc)
+        if isinstance(exc, Refused):
+            raise
+        raise Refused(f"refusing — {exc}. Nothing was migrated.") from exc
+
+    # Past this point the new copy is verified and in place: removing what is
+    # left under `agents` is cleanup, not a condition of correctness, so a
+    # failure here is reported rather than unwound.
+    report(f"{PROG}: moved the Library's state to {dst_state}")
+    if created_account:
+        report(f"{PROG}: created the {library_name} account")
+
+    # Best-effort, run only after the state is already promoted: a failure
+    # here is reported, never rolled back, and never claims "Nothing was
+    # migrated" — the real data already moved by this point.
+    moved_log = False
+    try:
+        moved_log = move_sibling_log(agents_home, library_home, agents_ids[0], library_ids)
+    except Exception as exc:
+        report(f"{PROG}: migrated, but could not move the sibling log to "
+               f"{library_home / STATE_REL / LIBRARY_LOG_NAME}: {exc} "
+               f"Move {agents_home / STATE_REL / LIBRARY_LOG_NAME} there by hand.")
+
+    try:
+        shutil.rmtree(src_state)
+        src_log = agents_home / STATE_REL / LIBRARY_LOG_NAME
+        if moved_log and os.path.lexists(src_log):
+            os.remove(src_log)
+        for name in copied_credentials:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(agents_home / ORIENT_CONTROL / name)
+        for name in remove_retired_credentials(agents_home / ORIENT_CONTROL):
+            report(f"{PROG}: removed retired {name} from {agents_home / ORIENT_CONTROL}")
+        deploy = agents_home / DEPLOY_LIBRARY_REL
+        if os.path.lexists(deploy) and not os.path.islink(deploy):
+            shutil.rmtree(deploy, ignore_errors=True)
+    except OSError as exc:
+        report(f"{PROG}: migrated, but could not clean up {AGENTS}'s old copy: {exc}. "
+               f"Remove it by hand: {agents_library_state(agents_home)}")
+
+
+# --- the operator-run install, end to end ---------------------------------------
+
+
+def migrate_to_daemon(*, from_account: str, from_store: str | Path | None = None,
+                       shape: str, platform: str,
+                       api_tokens_file: str | Path | None = None,
+                       depository_volume: str | Path | None = None,
+                       system_dir: str | None = None,
+                       operator_launchagent_dir: str | Path | None = None,
+                       record_path: Path = FROM_OPERATOR_RECORD,
+                       run=subprocess.run, report=print) -> None:
+    """Move the Library's store and credentials from `from_account` —
+    today running it out of a LaunchAgent in the operator's own GUI
+    domain — onto its own service account's home. Raises `Refused` on any
+    failure.
+
+    **THIS NEVER INSTALLS A DAEMON.** It stops at the account holding the
+    moved store, with the operator's own LaunchAgents booted out and left
+    down: `bin/stand-up-backend`'s own `hand-library-inputs`, `place-library`
+    and `supervise` steps, right after this one in its pipeline, are what
+    render and start the Library's own units, exactly as they do for a
+    fresh install.
+
+    Unlike `migrate()`'s own agents-to-shape move, nothing under
+    `from_account` is ever removed: the store this copies from, and the
+    operator's own LaunchAgents, are left exactly where they are, so
+    `rollback_to_launchagents` can always undo the cutover later, even
+    from a fresh process.
+
+    Every validation that can refuse — the depository volume's mount and
+    symlink checks, here, included — runs before the operator's own
+    LaunchAgents are ever booted out. Once they are, and confirmed gone,
+    a failure at any later step up to and including the store's own
+    promotion bootstraps them again before this raises, so the function
+    never returns to its caller with the old Library down and nothing
+    serving in its place.
+    """
+    library_name = library_account_name(platform)
+
+    source_home_str = account_home(from_account)
+    if source_home_str is None:
+        raise Refused(f"refusing — no {from_account} account on this machine. Nothing was migrated.")
+    source_home = Path(source_home_str)
+    source_ids = account_ids(from_account)
+    assert source_ids is not None  # just resolved by name above
+
+    if not owned_by(str(source_home), source_ids[0]):
+        raise Refused(
+            f"refusing — {source_home} (home of {from_account}) is not owned by its own "
+            f"account. Nothing was migrated.")
+
+    if depository_volume is not None:
+        validate_depository_volume(Path(depository_volume))
+
+    raw_store = Path(from_store) if from_store is not None else default_store_path(source_home)
+    store = resolve_store_path(raw_store, report=report)
+
+    created_account = ensure_library_account(shape, platform, run=run)
+    library_home_str = account_home(library_name)
+    if library_home_str is None:
+        raise Refused(f"{library_name} still does not exist. Nothing was migrated.")
+    library_home = Path(library_home_str)
+    library_ids = account_ids(library_name)
+    assert library_ids is not None  # just resolved by name above
+
+    if not owned_by(str(library_home), library_ids[0]):
+        raise Refused(
+            f"refusing — {library_home} (home of {library_name}) is not owned by its own "
+            f"account. Nothing was migrated.")
+
+    dst_state_parent = library_home / STATE_REL
+    dst_state = dst_state_parent / LIBRARY_STATE_NAME
+    if os.path.lexists(dst_state):
+        raise Refused(
+            f"{dst_state} already exists. This looks like a previous migration that did not "
+            f"finish cleanly. Resolve by hand. Nothing was migrated.")
+
+    mkdir_owned(dst_state_parent, *library_ids)
+    staging = dst_state_parent / f".{LIBRARY_STATE_NAME}.migrating-{os.getpid()}"
+    individuator_original: bytes | None = None
+
+    launchagent_dir = Path(operator_launchagent_dir) if operator_launchagent_dir else \
+        default_operator_launchagent_dir(source_home)
+    operator_launchagents = operator_launchagent_paths(launchagent_dir)
+    # Which of `operator_launchagents` `boot_out_operator_launchagents` actually
+    # finds loaded, filled in as it runs — see that function's own docstring.
+    # Used below, once boot-out and confirm-stopped have both already
+    # succeeded, in place of `operator_launchagents` itself: a label on disk
+    # but never loaded (a depository job, off by default) must never be
+    # bootstrapped into the operator's domain by a restart that follows.
+    loaded_operator_launchagents: list[Path] = []
+
+    def restart_loaded_operator_launchagents() -> None:
+        bootstrap_operator_launchagents(loaded_operator_launchagents, source_ids[0], run=run)
+
+    # Stopped, and confirmed stopped, before the store underneath them is
+    # ever read: otherwise the still-running old Library can keep writing
+    # to it for the whole length of the checkpoint and the copy, and
+    # whatever it writes in that window is lost at cutover. A failure from
+    # here on restarts them before this function raises — including a
+    # spawn-level OSError from either call's own `launchctl`, the same
+    # class `kickstart_individuator` and the other `run()` callers in
+    # this file already guard against, not just a `Refused` from the
+    # second call's own count check. Every failure restarts only
+    # `loaded_operator_launchagents`, never a job the operator left off,
+    # such as a depository job. Boot-out appends to that list as it goes,
+    # so after a spawn failure partway through it names every job already
+    # stopped, and every job after the failure was never touched.
+    try:
+        boot_out_operator_launchagents(operator_launchagents, source_ids[0],
+                                        loaded_operator_launchagents, run=run)
+    except OSError as exc:
+        restart_loaded_operator_launchagents()
+        raise Refused(
+            f"refusing — booting the operator's own LaunchAgents out failed: {exc}. "
+            f"The operator's own LaunchAgents have been started again.") from exc
+    try:
+        confirm_operator_launchagents_stopped(operator_launchagents, source_ids[0], run=run)
+    except Refused:
+        restart_loaded_operator_launchagents()
+        raise
+    except OSError as exc:
+        restart_loaded_operator_launchagents()
+        raise Refused(
+            f"refusing — confirming the operator's own LaunchAgents were stopped failed: "
+            f"{exc}. The operator's own LaunchAgents have been started again.") from exc
+
+    dst_oc = library_home / ORIENT_CONTROL
+    copied_credentials: list[str] = []
+
+    def cleanup_staging(reason: Exception) -> None:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        for name in copied_credentials:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(dst_oc / name)
+        restart_loaded_operator_launchagents()
+        if isinstance(reason, Refused):
+            raise reason
+        raise Refused(f"refusing — {reason}. Nothing was migrated.") from reason
+
+    try:
+        copy_credentials(
+            source_home / ORIENT_CONTROL, dst_oc, *library_ids, source_ids[0], copied_credentials)
+
+        checkpoint_databases(store, *source_ids)
+
+        manifest: dict[str, tuple[int, str]] = {}
+        src_fd = os.open(str(store), DIR_OPEN)
+        try:
+            if os.fstat(src_fd).st_uid != source_ids[0]:
+                raise Refused(f"refusing {store}: it is not owned by {from_account}. Nothing was migrated.")
+            os.mkdir(staging, 0o700)
+            dst_fd = os.open(str(staging), DIR_OPEN)
+            try:
+                os.fchown(dst_fd, *library_ids)
+                copy_tree(src_fd, dst_fd, str(store), *library_ids, manifest, preserve_mode=True)
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+
+        verify_tree_copy(manifest, staging)
+        for name in databases_in_manifest(manifest):
+            verify_row_counts(store, staging, name, source_ids, library_ids)
+
+        if api_tokens_file is not None:
+            copy_api_tokens_file(Path(api_tokens_file), staging, *library_ids)
+
+        # Run dropped to the Library account's own ids, the same boundary
+        # `verify_row_counts` already holds for reading the staged store:
+        # a name recovered here, or a `-granted` marker written for one
+        # copy_credentials already carried, comes out owned by that
+        # account without a separate chown. The child's own return value
+        # is what reaches `copied_credentials`, never a mutation made
+        # inside the fork, which the parent would never see. `recovered`
+        # is extended into the rollback list, and the refusal (if any) is
+        # raised only once it is there, so a hashed entry's refusal still
+        # rolls back everything this recovered before reaching it.
+        recovered, refusal = run_as_account(
+            *library_ids, lambda: recover_missing_credentials(staging, library_home, report=report))
+        copied_credentials.extend(recovered)
+        if refusal is not None:
+            raise Refused(refusal)
+
+        # Promoting staging is still inside this same try: a failure here
+        # (e.g. a concurrent run that already claimed dst_state) is still
+        # "nothing was migrated" — staging holds the only copy, and
+        # cleanup_staging removes it and restarts the operator's own
+        # LaunchAgents the same as any earlier failure in this block.
+        os.rename(staging, dst_state)
+    except Exception as exc:
+        cleanup_staging(exc)
+
+    report(f"{PROG}: copied the Library's store from {store} to {dst_state}")
+    if created_account:
+        report(f"{PROG}: created the {library_name} account")
+
+    # From here on, the store has already been promoted: a failure no
+    # longer leaves "nothing was migrated" true, so every one of this
+    # function's own writes from this point is named in a rollback, moved
+    # aside rather than left for an operator to find and clean up by hand.
+    former_depository: dict | None = None
+    try:
+        if depository_volume is not None:
+            former_depository = handoff_depository_volume(Path(depository_volume), *library_ids)
+            report(f"{PROG}: handed {depository_volume} to {library_name}")
+
+        try:
+            individuator_original = admit_library_to_individuator(
+                library_ids[0], platform, account=library_name, run=run, report=report)
+        except Exception as exc:
+            # admit_library_to_individuator may have already written the
+            # new config before raising (the kickstart that reloads it is
+            # the last thing it does); it carries the original bytes on
+            # the exception itself for exactly this case, so the config
+            # is still restored below rather than left admitting the
+            # Library with nothing recorded to roll it back to.
+            individuator_original = getattr(exc, "individuator_original", None)
+            raise
+
+        # Written only now, once every write above has actually succeeded:
+        # `--rollback`, possibly from a fresh process on another day, reads
+        # this to know what to give back, so a record naming a credential
+        # file or a depository hand-over this run did not actually keep
+        # would be worse than no record at all. `individuator_original` is
+        # `None` when `admit_library_to_individuator` wrote nothing (not
+        # macOS, or already admitted) — `--rollback` then has nothing to
+        # restore either, the same no-op `restore_individuator_config`'s
+        # own caller here already treats it as. JSON holds no bytes, so
+        # the original config is carried base64-encoded.
+        write_from_operator_record({
+            "depository": former_depository,
+            "credential_names": sorted(set(copied_credentials)),
+            "individuator_original": (base64.b64encode(individuator_original).decode("ascii")
+                                      if individuator_original is not None else None),
+            "loaded_launchagents": sorted(str(p) for p in loaded_operator_launchagents),
+            # Named so `--retire-operator --delete-originals` (the
+            # operator-run migration plan, Slice 4) knows exactly which of
+            # the operator's own files this move copied, rather than
+            # recomputing `store` and `api_tokens_file` from
+            # `--library-store`/`--library-api-tokens` a second time: the
+            # Library's own store is never removed from `source_home` by
+            # this move (see this function's own docstring), and nor is the
+            # live credentials file `copy_api_tokens_file` reads from.
+            "source_account": from_account,
+            "source_home": str(source_home),
+            "store_source": str(store),
+            "api_tokens_file": str(api_tokens_file) if api_tokens_file is not None else None,
+        }, path=record_path)
+    except Exception as exc:
+        # No record was written, so `--rollback` would not know to give back
+        # the depository volume or the carried credential files: this does,
+        # before the operator's own Library starts and needs that volume.
+        depository_failure: Exception | None = None
+        try:
+            restore_depository_ownership(former_depository, report=report)
+        except Exception as depository_exc:
+            depository_failure = depository_exc
+        for name in copied_credentials:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(dst_oc / name)
+        restore_failure: Exception | None = None
+        if individuator_original is not None:
+            try:
+                restore_individuator_config(individuator_original, run=run)
+            except Exception as restore_exc:
+                restore_failure = restore_exc
+        restart_loaded_operator_launchagents()
+        rollback_failure: Exception | None = None
+        try:
+            rollback_promoted_store(dst_state, report=report)
+        except Exception as rollback_exc:
+            rollback_failure = rollback_exc
+
+        if isinstance(exc, Refused):
+            message = str(exc)
+        else:
+            message = f"refusing — {exc}. The operator's own LaunchAgents have been started again."
+        if restore_failure is not None:
+            message = (f"{message} Restoring the Individuator's own config also failed: "
+                        f"{restore_failure}.")
+        if rollback_failure is not None:
+            message = (f"{message} Moving the promoted store aside also failed: "
+                        f"{rollback_failure}.")
+        if depository_failure is not None:
+            message = (f"{message} Giving the depository volume back also failed: "
+                        f"{depository_failure}.")
+        if any((restore_failure, rollback_failure, depository_failure)):
+            raise Refused(message) from exc
+        if isinstance(exc, Refused):
+            raise
+        raise Refused(message) from exc
+
+    # A retired credential is the one thing removed from the operator's own
+    # account: nothing reads it any more, and leaving it behind would leave a
+    # copy that names no entity in the old account. Best-effort — the move
+    # has already succeeded.
+    try:
+        removed_retired = remove_retired_credentials(source_home / ORIENT_CONTROL)
+    except OSError as exc:
+        report(f"{PROG}: migrated, but could not remove retired credential(s) from "
+               f"{source_home / ORIENT_CONTROL}: {exc}")
+    else:
+        for name in removed_retired:
+            report(f"{PROG}: removed retired {name} from {source_home / ORIENT_CONTROL}")
+
+    report(f"{PROG}: the operator's own LaunchAgents stay booted out for good — "
+           f"hand-library-inputs, place-library and supervise start the Library fresh "
+           f"against {library_home}")
+
+
+def rollback_to_launchagents(*, from_account: str, platform: str,
+                              system_dir: str | None = None,
+                              operator_launchagent_dir: str | Path | None = None,
+                              record_path: Path = FROM_OPERATOR_RECORD,
+                              run=subprocess.run, report=print) -> None:
+    """Undo `migrate_to_daemon`: boot its system daemons back out and move
+    their own unit files aside so they do not load again at the next
+    boot, move whatever store it already promoted into the Library
+    account's own home aside, move every file its own `.orient-control`
+    holds that was not already there before the move aside, give the
+    depository volume back its former owner, group and mode, withdraw the
+    Individuator admission it granted, and only then bootstrap the
+    operator's own LaunchAgents — the operator's own Library included —
+    again.
+
+    Safe to run in a fresh process, possibly on another day: nothing
+    `migrate_to_daemon` writes under `from_account` is ever removed, so
+    every plist this bootstraps is still on disk, exactly where it was,
+    and the depository volume's former ownership, which names
+    `.orient-control` already held before the move, which of the
+    operator's own LaunchAgents were actually loaded, and the
+    Individuator's own config from before admission come from the
+    `--from-operator` record `migrate_to_daemon` itself wrote on success —
+    read here, and cleared once everything it names has been given back.
+    The system daemons are found by their shared label prefix, under
+    `system_dir`. Only a record with no `loaded_launchagents` at all —
+    none was ever written, or one from before this field existed — falls
+    back to every plist the same shared prefix finds under the operator's
+    own LaunchAgents directory, as `migrate_to_daemon` itself does before
+    it knows which are loaded.
+
+    What is archived out of `.orient-control` is read off that directory
+    itself at rollback time, never off the record's own `credential_names`
+    alone: the Library's first start, between `migrate_to_daemon` and this
+    running, mints further files there (`reference-sync-token` among
+    them) that `credential_names` — naming only what `copy_credentials`
+    itself carried — never learns about, and a name it leaves behind
+    there makes a later move's own `account-prepare` skip minting it
+    again, against a store that holds no matching entry.
+
+    Everything this moves aside — the store, the orient-control files, the
+    system daemons' own unit files, and the root-owned registry-scope token
+    the move's own `read-scope` step placed under `READ_SCOPE_DIR` — lands
+    in the one dated bundle `rollback_promoted_store` names from the store's
+    own path, so a second `--from-operator` move afterwards finds nothing
+    left in its way: `copy_credentials` refuses a destination name that
+    already exists, a daemon unit file left in place would load again at
+    the next boot, and a root scope token left in place makes
+    `bin/seed-read-scopes`'s `ensure_credential` return it as "present"
+    against the restored store that never minted it, so the Library answers
+    HTTP 401 for every entity.
+
+    **The operator's own LaunchAgents are always bootstrapped again,
+    whatever else fails.** Each give-back step below is tried on its own;
+    a failure in one is collected rather than left to stop the rest, the
+    same shape `migrate_to_daemon`'s own failure path already holds for
+    its post-promotion writes. Once every step has been tried, this
+    raises naming every one that failed — so the Library is never left
+    down on both sides, which a flat, unguarded sequence ending in
+    `bootstrap_operator_launchagents` could do: `restore_depository_ownership`
+    is designed to refuse, naming the depository volume, when it is no
+    longer mounted or is now a symlink at rollback time, and a caller
+    that stopped there before reaching the bootstrap would leave neither
+    Library running. The record stays — uncleared — when anything failed,
+    so a later retry still has what it needs to give back.
+    """
+    library_name = library_account_name(platform)
+
+    source_home_str = account_home(from_account)
+    if source_home_str is None:
+        raise Refused(f"refusing — no {from_account} account on this machine.")
+    source_home = Path(source_home_str)
+    source_ids = account_ids(from_account)
+    assert source_ids is not None  # just resolved by name above
+
+    record = read_from_operator_record(path=record_path)
+    encoded_individuator_original = (record or {}).get("individuator_original")
+    individuator_original = (base64.b64decode(encoded_individuator_original)
+                             if encoded_individuator_original is not None else None)
+
+    failures: list[str] = []
+
+    actual_system_dir = Path(system_dir or (LAUNCHD_SYSTEM_DIR if platform == "macos" else SYSTEMD_SYSTEM_DIR))
+    daemon_paths = new_daemon_paths(actual_system_dir, platform)
+    try:
+        boot_out_new_daemons(daemon_paths, platform, run=run)
+    except Exception as exc:
+        failures.append(f"booting the new system daemon(s) out failed: {exc}")
+
+    library_home_str = account_home(library_name)
+    if library_home_str is not None:
+        library_home = Path(library_home_str)
+        orient_control = library_home / ORIENT_CONTROL
+        # Every name the Library account's own .orient-control holds right
+        # now, so this also catches a file the Library's own first start
+        # minted after the move (reference-sync-token among them), which the
+        # record's own credential_names, naming only what copy_credentials
+        # itself carried, never learns about.
+        try:
+            credential_names_to_archive = list_orient_control(orient_control)
+        except OSError as exc:
+            credential_names_to_archive = []
+            failures.append(f"listing {orient_control} failed, so no credential file was "
+                            f"archived: {exc}")
+        dst_state = library_home / STATE_REL / LIBRARY_STATE_NAME
+        bundle: Path | None = None
+        try:
+            bundle = rollback_promoted_store(dst_state, report=report)
+        except Exception as exc:
+            failures.append(f"moving the promoted store aside failed: {exc}")
+        token_present = read_scope_token_present()
+        if bundle is None and (daemon_paths or credential_names_to_archive or token_present):
+            try:
+                bundle = rollback_bundle_path(dst_state)
+                os.mkdir(bundle, 0o700)
+            except Exception as exc:
+                failures.append(f"creating the rollback bundle failed: {exc}")
+                bundle = None
+        if bundle is not None:
+            try:
+                archive_daemon_units(daemon_paths, bundle, report=report)
+            except Exception as exc:
+                failures.append(f"archiving the system daemon unit(s) failed: {exc}")
+            try:
+                archive_credentials(orient_control, credential_names_to_archive, bundle, report=report)
+            except Exception as exc:
+                failures.append(f"archiving the carried credential file(s) failed: {exc}")
+            try:
+                archive_read_scope_token(bundle, report=report)
+            except Exception as exc:
+                failures.append(f"archiving the registry-scope token failed: {exc}")
+
+    try:
+        restore_depository_ownership((record or {}).get("depository"), report=report)
+    except Exception as exc:
+        failures.append(f"giving the depository volume back failed: {exc}")
+
+    if individuator_original is not None:
+        try:
+            restore_individuator_config(individuator_original, run=run)
+        except Exception as exc:
+            failures.append(f"restoring the Individuator's own config failed: {exc}")
+
+    launchagent_dir = Path(operator_launchagent_dir) if operator_launchagent_dir else \
+        default_operator_launchagent_dir(source_home)
+    # A record from a successful move names exactly which of the operator's
+    # own LaunchAgents `boot_out_operator_launchagents` actually found
+    # loaded — a depository job, present on disk but off by default and
+    # never loaded, is not among them, and must not be bootstrapped back in
+    # here. Only a record with no such list at all (none written, or one
+    # from before this field existed) falls back to every plist the shared
+    # label prefix finds on disk, the same as before this field existed.
+    recorded_loaded = (record or {}).get("loaded_launchagents")
+    paths = ([Path(p) for p in recorded_loaded] if recorded_loaded is not None
+             else operator_launchagent_paths(launchagent_dir))
+    bootstrap_operator_launchagents(paths, source_ids[0], run=run)
+
+    if failures:
+        raise Refused(
+            f"refusing — the undo could not give back everything, though the operator's own "
+            f"LaunchAgents have been started again: {'; '.join(failures)}. The record was kept "
+            f"so running --rollback again can retry what failed.")
+
+    clear_from_operator_record(path=record_path)
+    report(f"{PROG}: booted out {len(daemon_paths)} system daemon(s) and bootstrapped "
+           f"{len(paths)} of the operator's own LaunchAgents again")
+
+
+def main(argv: list[str]) -> int:
+    global AGENTS
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Move an existing install's Library to its own service account.",
+    )
+    parser.add_argument("--shape", required=True, choices=("two", "three"))
+    parser.add_argument("--system-dir", help="where a system-scope job's unit lives, "
+                        "instead of /Library/LaunchDaemons or /etc/systemd/system")
+    parser.add_argument("--from-operator", metavar="ACCOUNT",
+                        help="move the Library's store and credentials from this account's "
+                        "own LaunchAgent, as today's operator-run install runs it, onto the "
+                        "Library's own service account's home. Without this, the move is the "
+                        "agents-to-shape one above, from the agents account instead")
+    parser.add_argument("--from-store", help="the Library's own store, instead of "
+                        "{--from-operator's home}/.local/state/library — resolved once if it "
+                        "is itself a symlink")
+    parser.add_argument("--api-tokens-file", help="the file the old install's own "
+                        "LIBRARY_API_TOKENS names, copied into the new account's own store")
+    parser.add_argument("--depository-volume", help="the depository volume to hand to the "
+                        "Library account: owner changed, mode set to 700")
+    parser.add_argument("--operator-launchagent-dir", help="override where the operator's "
+                        "own LaunchAgents live (testing only)")
+    parser.add_argument("--from-operator-record", help="override where the record "
+                        "--from-operator writes for --rollback to read (testing only)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="say what would happen, change nothing")
+    mode.add_argument("--check", action="store_true", help="report only; 1 if migration is pending")
+    mode.add_argument("--status", action="store_true", help="the same report, changing nothing")
+    mode.add_argument("--rollback", action="store_true", help="boot the system daemons back "
+                      "out and bootstrap the operator's own LaunchAgents again — needs "
+                      "--from-operator too, naming the account the store was moved from")
+    args = parser.parse_args(argv)
+
+    if os.geteuid() != 0:
+        print(f"{PROG}: refusing — this needs root, to stop the Library's units and move "
+              f"both accounts' files. Nothing was migrated.", file=sys.stderr)
+        return 2
+
+    if args.rollback and not args.from_operator:
+        print(f"{PROG}: --rollback needs --from-operator ACCOUNT, naming the account the "
+              f"Library's store was moved from. Nothing was changed.", file=sys.stderr)
+        return 2
+
+    if args.shape == "three" and not args.from_operator:
+        # Only the agents-to-shape move below reads this: the operator-run
+        # move never names the bare `agents` account at all.
+        try:
+            entities = ae.read_entities(str(PRIVILEGED_PREFIX / "install.json"))
+        except ae.EntitiesInvalid as exc:
+            print(f"{PROG}: refusing — {exc}. Nothing was migrated.", file=sys.stderr)
+            return 2
+        AGENTS = ae.account_pairs(entities)[0][0]
+
+    platform = "macos" if sys.platform == "darwin" else "linux"
+
+    record_kwargs = {"record_path": Path(args.from_operator_record)} if args.from_operator_record else {}
+
+    if args.rollback:
+        try:
+            rollback_to_launchagents(
+                from_account=args.from_operator, platform=platform, system_dir=args.system_dir,
+                operator_launchagent_dir=args.operator_launchagent_dir, **record_kwargs)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.from_operator:
+        # THE OPERATOR-RUN INSTALL: a Library running out of a LaunchAgent
+        # in the operator's own GUI domain, moved onto its own service
+        # account's home — see the module docstring.
+        source_home_str = account_home(args.from_operator)
+        if source_home_str is None:
+            print(f"{PROG}: no {args.from_operator} account on this machine — nothing to migrate.")
+            return 0
+        source_home = Path(source_home_str)
+        raw_store = Path(args.from_store) if args.from_store else default_store_path(source_home)
+        store = resolve_store_path(raw_store)
+        # The move leaves the operator's old store in place, so that store
+        # alone cannot say whether the move is still owed. The record it
+        # writes last, beside the store it promoted, can: without this, running
+        # the same `stand-up-backend` command again after a later step failed
+        # was refused as a move that had not finished.
+        library_home_str = account_home(library_account_name(platform))
+        moved = library_home_str is not None and \
+            os.path.lexists(default_store_path(Path(library_home_str))) and \
+            read_from_operator_record(**(
+                {"path": Path(args.from_operator_record)} if args.from_operator_record else {})) is not None
+        pending = store_needs_migration(store) and not moved
+        why_not = (f"the Library already moved out of {args.from_operator}" if moved
+                   else f"{store} is not a Library store")
+
+        if args.check or args.status:
+            if pending:
+                print(f"{PROG}: the Library's store is still under {args.from_operator} — "
+                      f"migration is pending")
+            else:
+                print(f"{PROG}: nothing pending — {why_not}")
+            return 1 if (args.check and pending) else 0
+
+        if args.dry_run:
+            if pending:
+                print(f"{PROG}: would copy {store} to the {library_account_name(platform)} "
+                      f"account's own home and boot the operator's own LaunchAgents out for "
+                      f"good — hand-library-inputs, place-library and supervise start the "
+                      f"Library fresh from there")
+            else:
+                print(f"{PROG}: nothing to do — {why_not}")
+            return 0
+
+        if not pending:
+            print(f"{PROG}: nothing to migrate — {why_not}")
+            return 0
+
+        try:
+            migrate_to_daemon(
+                from_account=args.from_operator, from_store=args.from_store, shape=args.shape,
+                platform=platform, api_tokens_file=args.api_tokens_file,
+                depository_volume=args.depository_volume,
+                system_dir=args.system_dir, operator_launchagent_dir=args.operator_launchagent_dir,
+                **record_kwargs)
+        except Refused as exc:
+            print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    # THE ORIGINAL AGENTS-TO-SHAPE MOVE, unchanged.
+    agents_home_str = account_home(AGENTS)
+    if agents_home_str is None:
+        print(f"{PROG}: no {AGENTS} account on this machine — nothing to migrate.")
+        return 0
+    agents_home = Path(agents_home_str)
+
+    pending = needs_migration(agents_home)
+
+    if args.check or args.status:
+        if pending:
+            print(f"{PROG}: the Library's state is still under {AGENTS} — migration is pending")
+        else:
+            print(f"{PROG}: nothing pending — the Library is not running as {AGENTS}")
+        return 1 if (args.check and pending) else 0
+
+    if args.dry_run:
+        if pending:
+            print(f"{PROG}: would stop {', '.join(LIBRARY_UNIT_LABELS)}, move "
+                  f"{agents_library_state(agents_home)} and its credentials to the "
+                  f"{library_account_name(platform)} account, remove any of their unit "
+                  f"definitions still naming {AGENTS}, and remove the originals")
+        else:
+            print(f"{PROG}: nothing to do — the Library is not running as {AGENTS}")
+        return 0
+
+    if not pending:
+        print(f"{PROG}: nothing to migrate — the Library is not running as {AGENTS}")
+        return 0
+
+    try:
+        migrate(agents_home, args.shape, platform, system_dir=args.system_dir)
+    except Refused as exc:
+        print(f"{PROG}: refusing — {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

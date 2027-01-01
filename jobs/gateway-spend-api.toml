@@ -1,0 +1,41 @@
+name = "gateway-spend-api"
+description = "Serves one entity's gateway-spend socket, over which that entity's agents account reports and reads what it has spent through the model gateway. Every entity's own instance runs under the Bosun's shared account, so no entity can tamper with its own ledger."
+label = "com.convivy.gateway-spend-api"
+command = [
+  "{deploy}/agent-platform-shared/venv/bin/python3",
+  "{deploy}/agent-platform-shared/bin/gateway-spend-api",
+]
+platforms = ["macos", "linux"]
+scope = "system"
+# The Bosun's own shared-service account (platform decision 0113): every
+# entity's own instance runs under the account that owns the shared deploy
+# area, never that entity's own agents account, so no entity can tamper
+# with its own spend ledger. `_bosun` on macOS, `bosun` on Linux — see
+# jobs/bosun-server.toml's own account-macos comment.
+account = "bosun"
+account-macos = "_bosun"
+# THIS JOB'S TASK EXISTS ONLY BECAUSE ITS ACCOUNT IS SEPARATE FROM THE ONE
+# INSTALLING IT (see tools/jobs/FORMAT.md, "account-only"): isolating spend
+# tracking from the entity it tracks has nothing to isolate under
+# --single-account, where every entity's own agents account already is the
+# one account installing this, and `install-privileged` never makes the
+# root-owned socket directory `--entity`/`--socket` below need on that
+# shape either.
+account-only = true
+enabled-by-default = true
+working-directory = "{deploy}/agent-platform-shared"
+
+[log]
+stdout = "{state}/gateway-spend-api.log"
+stderr = "{state}/gateway-spend-api.log"
+
+[environment]
+HOME = "{home}"
+PATH = "{bin}:/usr/bin:/bin"
+
+[schedule]
+at-load = true
+
+[restart]
+policy = "always"
+delay-seconds = 10
